@@ -18,7 +18,8 @@ What the contract buys, in four properties:
    success or error, never a gap. Failures are queryable data, and healable.
 
 Plus one discipline: **record, never guess** — every written value is an observed fact
-(tokens from the API, latency we timed); dollar cost is a reader-side computation.
+(tokens from the API, latency we timed); saturate never estimates prices (provider-reported
+`usage.cost` is summed only in `Stats` when the endpoint supplies it, never written to data parts).
 
 Stability: additive changes are allowed within v1 (new columns, sidecar files, keys);
 renames, retypes and removals are not. The controller, transport and engine lifecycle are
@@ -234,10 +235,14 @@ caller has configured no logging handler, printed to stderr; a handler the calle
 stdout is the caller's choice. Stats keys (frozen, same additive
 rule): `rows_total`, `rows_done_prior`, `rows_errored_prior`, `rows_processed`, `rows_failed`, `rows_deduped`, `prompt_tokens`,
 `completion_tokens`, `elapsed_s`, `final_limit`, `input_bound`, `breaker_opens`, `retries`, `hints`,
-`tokens_per_sec`, `cut_reasons` (window reductions counted by telemetry `reason`, e.g.
+`tokens_per_sec`, `rows_per_sec`, `cut_reasons` (window reductions counted by telemetry `reason`, e.g.
 `{"cut:bp": 1, "cut:stall": 2}`; empty when the window never shrank), `bound_by` (ticks per
 telemetry `bound_by` verdict, e.g. `{"engine": 40, "prep": 3}`; inconclusive ticks are not
-counted). `input_bound` is true when any tick's `input_bound` was true.
+counted), `reported_cost` (sum of finite non-negative `usage.cost` values reported by the endpoint;
+`null` when no response reported a cost — never estimated, and not written to data parts),
+`finish_reasons` (counts of `choices[*].finish_reason` across responses that reported them; empty
+on routes without choices), `error_counts` (failed rows grouped by error class, e.g.
+`{"http 400": 3, "client: ValueError": 2, "schema": 1}`; sums to `rows_failed`). `input_bound` is true when any tick's `input_bound` was true.
 
 ## 8. Non-guarantees
 
@@ -254,4 +259,4 @@ written shape the pin — a row demoted to an error row never does;
 K shards writing one output dir concurrently each pin from their own first rows, so fan-out
 with a dynamic schema can leave parts that disagree — a declared schema is the fully stable
 option and the right one for fan-out) · one request per row (rollouts/trajectories are a different primitive) ·
-no dollar figures in the data.
+no price estimation or dollar columns in the data parts (`Stats.reported_cost` sums only endpoint-reported `usage.cost`).

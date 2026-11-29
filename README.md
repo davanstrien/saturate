@@ -118,7 +118,8 @@ Notes on what you didn't have to do:
 
 Not for: agent loops or multi-turn rollouts (one request per row), DAG authoring, or pacing to a
 hosted API's published rate limit — it backs off on 429s and errors, but it does not schedule
-requests against a quota. It records measured tokens and latency and leaves dollars to you.
+requests against a quota. It records measured tokens and latency (and sums provider-reported
+`usage.cost` in `Stats` when present) without estimating prices.
 Scaling is shards writing to storage, not a live cluster. `pump()` is deliberately the highest
 level here: task-shaped wrappers ("OCR this dataset with model X") belong a layer up, in recipe
 scripts built out of `pump()`.
@@ -447,6 +448,43 @@ with ProcessPoolExecutor(8, mp_context=multiprocessing.get_context("spawn")) as 
 Each tick of the telemetry names the bottleneck as `bound_by`: `engine`, `source`, `prep`,
 `sink` (the output fell behind), or `loop` (`parse` or other work blocked the event loop).
 Read it to find which side to scale before you change anything.
+
+## Hosted APIs (HF Inference Providers, OpenAI, …)
+
+Pass your bearer token through `headers=` and set `signal_source="none"` to skip the
+startup engine probe and `/metrics` scrapes (`signal_source="auto"` also stays quiet on a 404
+from `/metrics`):
+
+```python
+import os
+
+from saturate import Auto, dataset_rows, pump
+
+MODEL = "meta-llama/Llama-3.2-3B-Instruct"
+
+stats = pump(
+    dataset_rows("databricks/databricks-dolly-15k", columns=["instruction"], limit=100),
+    to_request=lambda row: {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": row["instruction"]}],
+        "max_tokens": 128,
+    },
+    parse=lambda row, body: {
+        "instruction": row["instruction"],
+        "response": body["choices"][0]["message"]["content"],
+    },
+    endpoint="https://router.huggingface.co/v1",
+    output="out",
+    headers={"Authorization": f"Bearer {os.environ['HF_TOKEN']}"},
+    window=Auto(initial=16, max_limit=64),
+    signal_source="none",
+)
+print(stats.rows_per_sec, stats.finish_reasons, stats.reported_cost)
+```
+
+If the endpoint includes a numeric `usage.cost` field (as the Hugging Face router does for
+OpenRouter-backed providers), `stats.reported_cost` sums the reported values; otherwise it stays
+`None`. It is never estimated and is not a billing statement.
 
 ## Other routes
 

@@ -23,7 +23,7 @@ import anyio
 from anyio.abc import TaskGroup
 
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
-from saturate.transport import FatalTransportError
+from saturate.transport import FatalTransportError, finish_reasons
 
 log = logging.getLogger(__name__)
 
@@ -354,21 +354,26 @@ async def _row(run: _Run, id_: str, row: dict) -> None:
             run.prepare.release()
             holding_prepare = False
 
+    usage: dict = {}
+    reasons: tuple[str, ...] = ()
     try:
         request = await _build_request(run, row)
         body, error = await run.client.post(request, run.route, on_admit=admitted)
         if body is None:  # the request failed: `error` says why
             run.publish(Done(id_, row, None, error))
             return
+        raw_usage = body.get("usage")
+        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        reasons = finish_reasons(body)
         out = run.parse(row, body)
         if not isinstance(out, dict):  # storage contract: rows are dicts
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
-        run.publish(Done(id_, row, out, None, body.get("usage") or {}))
+        run.publish(Done(id_, row, out, None, usage, reasons))
     except FatalTransportError as e:  # the run cannot go on: stop it, never a row error
         run.backlog.release()
         run.fail(e)
     except Exception as e:  # to_request/parse bugs are the row's error, not a lost row
-        run.publish(Done(id_, row, None, f"client: {type(e).__name__}: {e}"))
+        run.publish(Done(id_, row, None, f"client: {type(e).__name__}: {e}", usage, reasons))
     finally:
         admitted()  # never strand the prepare limit: a failed or cancelled row frees it too
 

@@ -64,6 +64,7 @@ class StubServer:
         self.status_for = status_for
         self.drop_for: Callable[[dict], bool] | None = None  # True: close without answering
         self.raw_for: Callable[[dict], bytes | None] | None = None  # a raw body for this status, e.g. HTML
+        self.body_for: Callable[[dict], dict | None] | None = None  # custom JSON body for a 2xx response
         self.json_routes: dict[str, dict] = {}  # extra GET paths answered with JSON (capacity reads)
         self.port = 0
         self.requests = 0  # completion requests served (any status), probes excluded
@@ -227,6 +228,9 @@ class StubServer:
         if not 200 <= status < 300:
             err = json.dumps({"error": {"message": f"stub returned {status}", "type": "stub"}})
             return status, "application/json", err.encode()
+        custom = self.body_for(request) if self.body_for else None
+        if custom is not None:
+            return status, "application/json", json.dumps(custom).encode()
         if path == "/v1/embeddings":
             texts = request.get("input") or []
             texts = [texts] if isinstance(texts, str) else texts

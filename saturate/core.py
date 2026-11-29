@@ -52,6 +52,7 @@ class Done:
     out: dict | None
     error: str | None
     usage: dict = dataclasses.field(default_factory=dict)
+    finish_reasons: tuple[str, ...] = ()
 
 
 class _Slot:

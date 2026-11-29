@@ -8,6 +8,35 @@ saturate is experimental. Before 1.0, any minor release (0.x) can change the API
 defaults or the output layout, often with no deprecation period. Pin an exact version
 (for example `saturate==0.3.3`) if you depend on current behaviour.
 
+## [Unreleased]
+
+### Added
+
+- `Stats.rows_per_sec` (included in `Stats.to_json()` and the run-end `done:` log line).
+- `Stats.finish_reasons`: counts `choices[*].finish_reason` across responses that report them
+  (empty on routes without choices), with a `TRUNCATED` advisor hint when any response stopped
+  with `finish_reason="length"`.
+- `Stats.error_counts`: groups failed rows by error class (`http <code>`, `transport: <Exc>`,
+  `client: <Exc>`, `schema`, `retry budget exhausted`, `engine limit`, `other`), including
+  flush-time schema demotions so `sum(stats.error_counts.values()) == stats.rows_failed`.
+- `Stats.reported_cost`: sums finite non-negative `usage.cost` values reported by the endpoint
+  (such as Hugging Face Inference Providers' OpenRouter-backed responses); stays `None` when
+  absent and is never estimated.
+- README section showing hosted-API authentication (`headers={"Authorization": ...}`) with
+  `signal_source="none"`.
+
+### Changed
+
+- The run-end `done:` log line now reports `rows/s`, omits `tok/s` when no tokens were reported
+  (for example Whisper transcription or pooling routes), prints `reported cost $...` when the
+  endpoint reported costs, and says `final window N` instead of `window settled at N`.
+
+### Fixed
+
+- Response `usage` (tokens and `reported_cost`) and `finish_reasons` are now recorded even when
+  `parse()` raises or returns a non-dict, so paid tokens from failed parses are no longer
+  dropped from `Stats`.
+
 ## [0.3.3] - 2026-11-27
 
 Slow-request evidence fix for `Auto`, the `saturate.labs.compile_cache` helper, quieter

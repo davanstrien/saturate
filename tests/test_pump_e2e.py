@@ -57,8 +57,12 @@ STATS_KEYS = {
     "breaker_opens",
     "hints",
     "tokens_per_sec",
+    "rows_per_sec",
     "cut_reasons",
     "bound_by",
+    "reported_cost",
+    "finish_reasons",
+    "error_counts",
 }  # CONTRACT §7
 
 

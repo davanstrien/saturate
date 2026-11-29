@@ -89,6 +89,10 @@ def test_finish_reasons(body, expected):
         ('http 400: {"error": "bad model"}', "http 400"),
         ("http 429 after retries: slow down", "http 429"),
         ("http 503 after retries: down (first attempt: http 429 after retries: busy)", "http 503"),
+        (
+            "http 503 after retries: down (first attempt: http 200: response is not a JSON object: <html>)",
+            "http 503",
+        ),
         ("http 200: response is not a JSON object: <html>", "http 200 (not json)"),
         ("http 302: endpoint redirects — use the final URL", "http 302"),
         ("http ", "http"),
@@ -122,6 +126,9 @@ def test_done_line_formatting():
     assert line == "done: 20 ok, 1 failed, 5.0 rows/s, final window 8"
     assert "tok/s" not in line
     assert "settled" not in line
+
+    tiny_cost = Stats(rows_processed=1, elapsed_s=1.0, reported_cost=4e-7, final_limit=4)
+    assert "reported cost $4.00e-07" in _done_line(tiny_cost)
 
     small_cost = Stats(rows_processed=10, elapsed_s=2.0, reported_cost=0.00118662, final_limit=4)
     assert "reported cost $0.001187" in _done_line(small_cost)
@@ -170,7 +177,7 @@ def test_pump_counts_reported_cost_finish_reasons_and_truncation_hint(stub, tmp_
     assert stats.error_counts == {}
     assert stats.rows_per_sec > 0
     assert any(
-        h.startswith("TRUNCATED: 3 responses stopped with finish_reason='length'") for h in stats.hints
+        h.startswith("TRUNCATED: 3 completions stopped with finish_reason='length'") for h in stats.hints
     )
     assert "reported cost $0.004500" in caplog.text
     assert "rows/s" in caplog.text
@@ -253,7 +260,7 @@ def test_parse_failure_preserves_usage_cost_and_finish_reason(stub, tmp_path):
     assert stats.completion_tokens == 5 * 22
     assert stats.reported_cost == pytest.approx(5 * 0.001)
     assert stats.finish_reasons == {"stop": 4, "length": 1}
-    assert any(h.startswith("TRUNCATED: 1 response stopped") for h in stats.hints)
+    assert any(h.startswith("TRUNCATED: 1 completion stopped") for h in stats.hints)
     assert stats.error_counts == {"client: ValueError": 1, "client: TypeError": 1}
     assert sum(stats.error_counts.values()) == stats.rows_failed
 

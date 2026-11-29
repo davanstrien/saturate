@@ -68,12 +68,12 @@ hf jobs uv run --image vllm/vllm-openai:v0.22.1 --flavor a10g-small \
     --secrets HF_TOKEN examples/quickstart.py
 ```
 
-What a run prints (a 10-page OCR smoke run on HF Jobs, LightOnOCR-2-1B on an A10G):
+What a run prints (a 20-page OCR smoke run on HF Jobs, LightOnOCR-2-1B on an A10G):
 
 ```
 [pump] engine: vllm serve lightonai/LightOnOCR-2-1B --port 8000 --max-model-len 8192 …
 [pump] engine ready (health x3 + trial 404)
-[pump] done: 10 ok, 0 failed, 1461.0 tok/s, window settled at 8
+[pump] done: 20 ok, 0 failed, 0.54 rows/s, 1507.9 tok/s, final window 32
 ```
 
 The *window* is the limit on requests in flight. At the end of a run saturate can also print
@@ -482,8 +482,8 @@ stats = pump(
 print(stats.rows_per_sec, stats.finish_reasons, stats.reported_cost)
 ```
 
-If the endpoint includes a numeric `usage.cost` field (as the Hugging Face router does for
-OpenRouter-backed providers), `stats.reported_cost` sums the reported values; otherwise it stays
+If the endpoint includes a numeric `usage.cost` field (as the Hugging Face router does when an
+upstream provider reports it), `stats.reported_cost` sums the reported values; otherwise it stays
 `None`. It is never estimated and is not a billing statement.
 
 ## Other routes

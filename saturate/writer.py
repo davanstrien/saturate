@@ -278,7 +278,7 @@ def error_class(error: str) -> str:
         parts = error.removeprefix("http ").split(":", 1)[0].split()
         code = parts[0] if parts else ""
         if code.isdigit():
-            if ": response is not a JSON object:" in error:
+            if error.startswith(f"http {code}: response is not a JSON object:"):
                 return f"http {code} (not json)"
             return f"http {code}"
         return "http"

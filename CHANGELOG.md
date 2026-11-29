@@ -16,11 +16,11 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
 - `Stats.finish_reasons`: counts `choices[*].finish_reason` across responses that report them
   (empty on routes without choices), with a `TRUNCATED` advisor hint when any response stopped
   with `finish_reason="length"`.
-- `Stats.error_counts`: groups failed rows by error class (`http <code>`, `transport: <Exc>`,
-  `client: <Exc>`, `schema`, `retry budget exhausted`, `engine limit`, `other`), including
-  flush-time schema demotions so `sum(stats.error_counts.values()) == stats.rows_failed`.
+- `Stats.error_counts`: groups failed rows by error class (`http <code>`, `http <code> (not json)`,
+  `transport: <Exc>`, `client: <Exc>`, `schema`, `retry budget exhausted`, `engine limit`, `other`),
+  including flush-time schema demotions so `sum(stats.error_counts.values()) == stats.rows_failed`.
 - `Stats.reported_cost`: sums finite non-negative `usage.cost` values reported by the endpoint
-  (such as Hugging Face Inference Providers' OpenRouter-backed responses); stays `None` when
+  (such as the Hugging Face router when an upstream provider reports it); stays `None` when
   absent and is never estimated.
 - README section showing hosted-API authentication (`headers={"Authorization": ...}`) with
   `signal_source="none"`.

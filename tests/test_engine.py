@@ -147,3 +147,188 @@ def test_python_with_falls_back_to_this_python(tmp_path, monkeypatch):
     _fake_python(tmp_path / "script-env", has_module=False)
     monkeypatch.setenv("PATH", str(tmp_path / "script-env"))
     assert python_with("no_such_module_here") == sys.executable
+
+
+def test_wait_for_health_supports_custom_health_route_and_get_trial_over_http(caplog):
+    """A server exposing /livez (not /health) and GET /v1/models (returning 405 on POST) passes
+    readiness over real HTTP with health_route='/livez' and method='GET'."""
+    import http.server
+    import threading
+
+    from saturate import wait_for_health
+
+    seen: list[tuple[str, str, str | None, str | None, str | None]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(
+                (
+                    "GET",
+                    self.path,
+                    self.headers.get("x-saturate-probe"),
+                    self.headers.get("authorization"),
+                    self.headers.get("content-type"),
+                )
+            )
+            if self.path in ("/livez", "/v1/models"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            seen.append(
+                (
+                    "POST",
+                    self.path,
+                    self.headers.get("x-saturate-probe"),
+                    self.headers.get("authorization"),
+                    self.headers.get("content-type"),
+                )
+            )
+            self.send_response(405)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    endpoint = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    try:
+        with pytest.raises(TimeoutError):
+            wait_for_health(endpoint, timeout_s=1, poll_interval=0.05)
+
+        seen.clear()
+        caplog.clear()
+        with caplog.at_level("INFO", logger="saturate.engine"):
+            wait_for_health(
+                endpoint,
+                timeout_s=5,
+                consecutive=2,
+                poll_interval=0.02,
+                headers={"Authorization": "Bearer tok"},
+                health_route="/livez",
+                route="/models",
+                method="get",
+                accept=lambda r: r.status_code == 200,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert seen == [
+        ("GET", "/livez", None, "Bearer tok", None),
+        ("GET", "/livez", None, "Bearer tok", None),
+        ("GET", "/v1/models", "breaker", "Bearer tok", None),
+    ]
+    assert "engine ready (/livez x2 + trial 200)" in caplog.text
+
+
+def test_engine_forwards_health_route_and_get_ready_method(monkeypatch):
+    """Engine forwards health_route and ready_method, and omits the default POST body on GET."""
+    import saturate.engine as engmod
+
+    seen: list[dict] = []
+
+    class DummyProc:
+        pid = 12345
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(engmod, "_port_in_use", lambda port: False)
+    monkeypatch.setattr(engmod.subprocess, "Popen", lambda *a, **k: DummyProc())
+    monkeypatch.setattr(engmod, "wait_for_health", lambda *a, **k: seen.append(k))
+
+    eng = Engine(
+        model="org/my-model",
+        cmd=["true"],
+        port=59996,
+        health_route="/healthz",
+        ready_route="/models",
+        ready_method="get",
+    )
+    eng.__enter__()
+    assert seen[-1]["health_route"] == "/healthz"
+    assert seen[-1]["route"] == "/models"
+    assert seen[-1]["method"] == "GET"
+    assert seen[-1]["payload"] is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "engine_match", "wfh_match"),
+    [
+        (
+            {"health_route": "healthz"},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"health_route": ""},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"health_route": "/healthz "},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"health_route": "/héalth"},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"ready_route": "models"},
+            "ready_route must be a printable ASCII path starting with '/'",
+            "route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"ready_route": "/models\n"},
+            "ready_route must be a printable ASCII path starting with '/'",
+            "route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"ready_method": "DELETE"},
+            "ready_method must be 'GET' or 'POST'",
+            "method must be 'GET' or 'POST'",
+        ),
+        (
+            {"ready_method": "GET", "ready_payload": {"a": 1}},
+            "payload cannot be sent with ready_method='GET'",
+            "payload cannot be sent with method='GET'",
+        ),
+        (
+            {"ready_method": "get", "ready_payload": {}},
+            "payload cannot be sent with ready_method='GET'",
+            "payload cannot be sent with method='GET'",
+        ),
+    ],
+)
+def test_engine_and_wait_for_health_reject_invalid_readiness_args(kwargs, engine_match, wfh_match):
+    from saturate import wait_for_health
+
+    with pytest.raises(ValueError, match=engine_match):
+        Engine(model="x", cmd=["true"], **kwargs)
+
+    rename = {"ready_method": "method", "ready_payload": "payload", "ready_route": "route"}
+    wfh_kwargs = {rename.get(k, k): v for k, v in kwargs.items()}
+    with pytest.raises(ValueError, match=wfh_match):
+        wait_for_health("http://127.0.0.1:1/v1", timeout_s=1, **wfh_kwargs)
+
+
+def test_wait_for_health_fails_fast_on_malformed_endpoint():
+    """A malformed endpoint raises InvalidURL immediately instead of polling until timeout_s."""
+    import http.client
+
+    from saturate import wait_for_health
+
+    with pytest.raises(http.client.InvalidURL):
+        wait_for_health("http://127.0.0.1:1/v 1", timeout_s=60, poll_interval=1.0)

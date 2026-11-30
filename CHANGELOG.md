@@ -8,6 +8,21 @@ saturate is experimental. Before 1.0, any minor release (0.x) can change the API
 defaults or the output layout, often with no deprecation period. Pin an exact version
 (for example `saturate==0.3.3`) if you depend on current behaviour.
 
+## [Unreleased]
+
+### Added
+
+- `Engine(health_route=..., ready_method=...)` and `wait_for_health(health_route=..., method=...)`:
+  allow non-`/health` health paths (such as `/healthz` or `/livez`) and `GET` trial probes (such as
+  `GET /v1/models` with `ready_accept=` / `accept=lambda r: r.status_code == 200`) instead of
+  hard-coding `/health` and `POST`.
+
+### Changed
+
+- `advise_input()` now requires at least `MIN_INPUT_ADVICE_ROWS` (8) measured rows/calls before
+  emitting `SOURCE-BOUND` or `PREP-BOUND` hints, so tiny smoke runs dominated by dataset startup
+  no longer print misleading prefetch advice.
+
 ## [0.3.3] - 2026-11-27
 
 Slow-request evidence fix for `Auto`, the `saturate.labs.compile_cache` helper, quieter

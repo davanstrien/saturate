@@ -238,6 +238,31 @@ def test_advisor_names_the_source_and_a_blocked_loop():
     )
 
 
+def test_advisor_skips_source_and_prep_hints_on_tiny_smoke_runs():
+    """A 3-row smoke dominated by dataset/model startup must not emit SOURCE-BOUND or PREP-BOUND
+    hints; once at least MIN_INPUT_ADVICE_ROWS rows/calls are measured over >= 3 ticks, the hints
+    fire."""
+    from saturate.telemetry import MIN_INPUT_ADVICE_ROWS
+
+    # 3 ticks, 1 row/call per tick -> below row floor: no advice
+    assert advise_input(ticks("source", 3, 1.8, ok=1)) == []
+    assert advise_input(ticks("prep", 3, 1.0, ok=1, prep_n=1)) == []
+    # Just below row floor (7 rows/calls) -> still suppressed
+    assert advise_input(ticks("source", 7, 0.5, ok=1)) == []
+    assert advise_input(ticks("prep", 7, 0.5, prep_n=1)) == []
+    # Enough rows/calls, but under 3 ticks -> suppressed by tick floor
+    assert advise_input(ticks("source", 2, 0.5, ok=MIN_INPUT_ADVICE_ROWS)) == []
+    assert advise_input(ticks("prep", 2, 0.5, prep_n=MIN_INPUT_ADVICE_ROWS)) == []
+    # At both floors -> fires with expected prefix
+    (src_hint,) = advise_input(ticks("source", 3, 0.5, ok=3))
+    assert src_hint.startswith("SOURCE-BOUND:")
+    (prep_hint,) = advise_input(ticks("prep", 3, 0.5, prep_n=3))
+    assert prep_hint.startswith("PREP-BOUND:")
+    # LOOP-BOUND does not require completed rows
+    (loop_hint,) = advise_input(ticks("loop", 4, lag=1.5))
+    assert loop_hint.startswith("LOOP-BOUND:")
+
+
 class _EchoClient:
     def __init__(self, limiter):
         self.limiter = limiter

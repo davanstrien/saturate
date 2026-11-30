@@ -99,18 +99,22 @@ def bound_by_counts(telemetry: Telemetry) -> dict[str, int]:
     return dict(Counter(t["bound_by"] for t in telemetry if t.get("bound_by")))
 
 
+MIN_INPUT_ADVICE_ROWS = 8  # tiny smoke runs are dominated by dataset/source startup
+
+
 def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
     """Client-side bottlenecks: when at least 30% of ticks were bound by `to_request` (prep),
     by the source iterator, or by a blocked event loop, say so with what was measured and
     the remedy. A run under three ticks is too short to diagnose (start-up and the sink's
-    first flushes dominate it)."""
+    first flushes dominate it), and source/prep advice additionally requires at least
+    `MIN_INPUT_ADVICE_ROWS` measured rows/calls so tiny smoke runs do not trigger false advice."""
     if len(telemetry) < 3:
         return []
     counts = bound_by_counts(telemetry)
     hints = []
-    if counts.get("prep", 0) / len(telemetry) >= 0.3:
-        calls = max(1, sum(t.get("prep_n", 0) for t in telemetry))
-        ms = 1000 * sum(t.get("prep_s", 0.0) for t in telemetry) / calls
+    prep_calls = sum(t.get("prep_n", 0) for t in telemetry)
+    if counts.get("prep", 0) / len(telemetry) >= 0.3 and prep_calls >= MIN_INPUT_ADVICE_ROWS:
+        ms = 1000 * sum(t.get("prep_s", 0.0) for t in telemetry) / prep_calls
         if prepare_workers >= 4:
             hints.append(
                 f"PREP-BOUND: prep is still the bottleneck at {prepare_workers} workers "
@@ -123,9 +127,9 @@ def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
                 "GIL (Pillow, ffmpeg, I/O) set pump(prepare_workers=4), otherwise prepare rows "
                 "ahead of the pump with prepare_ahead(rows, fn, executor=ProcessPoolExecutor())"
             )
-    if counts.get("source", 0) / len(telemetry) >= 0.3:
-        rows = max(1, sum(t.get("ok", 0) + t.get("bp", 0) for t in telemetry))
-        ms = 1000 * sum(t.get("source_s", 0.0) for t in telemetry) / rows
+    source_rows = sum(t.get("ok", 0) + t.get("bp", 0) for t in telemetry)
+    if counts.get("source", 0) / len(telemetry) >= 0.3 and source_rows >= MIN_INPUT_ADVICE_ROWS:
+        ms = 1000 * sum(t.get("source_s", 0.0) for t in telemetry) / source_rows
         hints.append(
             f"SOURCE-BOUND: the source took {ms:.0f} ms/row; prefetch it "
             "(prepare_ahead / bucket_rows(prefetch=)), select fewer columns, or shard the input"

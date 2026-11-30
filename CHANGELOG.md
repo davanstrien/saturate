@@ -8,6 +8,15 @@ saturate is experimental. Before 1.0, any minor release (0.x) can change the API
 defaults or the output layout, often with no deprecation period. Pin an exact version
 (for example `saturate==0.3.4`) if you depend on current behaviour.
 
+## [Unreleased]
+
+### Added
+
+- `usage_tokens()` now falls back to `usage.input_tokens` and `usage.output_tokens` when
+  `prompt_tokens` / `completion_tokens` are absent or `null`, so endpoints such as OpenAI's
+  `/v1/responses`, Anthropic's `/v1/messages`, and Flide's `/v1/systemone` populate
+  `Stats.prompt_tokens`, `Stats.completion_tokens`, `tokens_per_sec`, and controller `tok_s`.
+
 ## [0.3.4] - 2026-11-30
 
 Faster single-call `hf://` flushes (`batch_bucket_files` for buckets, single-commit `create_commit`

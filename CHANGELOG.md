@@ -34,7 +34,9 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
 - `ParquetSink` flushes to `hf://buckets/...` now upload part and manifest together via a single
   `HfApi.batch_bucket_files()` call (~4× faster per flush than two `HfFileSystem` writes), and
   flushes to `hf://datasets/...` land both files in a single `HfApi.create_commit()` call instead
-  of two commits.
+  of two commits. Because part and manifest travel together on `hf://`, a failed batch/commit
+  raises after retries rather than continuing without a manifest, and `existing_ids()` now ignores
+  any manifest whose matching part is absent.
 - The run-end `done:` log line now reports `rows/s`, omits `tok/s` when no tokens were reported
   (for example Whisper transcription or pooling routes), and says `final window N` instead of
   `window settled at N`.

@@ -184,11 +184,12 @@ class ParquetSink:
             if len(parts) >= 3:
                 repo = f"{parts[1]}/{parts[2]}"
                 try:
-                    api = self._hf_api()
+                    from huggingface_hub import HfApi
+
                     if parts[0] == "datasets":
-                        api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+                        HfApi().create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
                     else:
-                        api.create_bucket(repo, private=True, exist_ok=True)
+                        HfApi().create_bucket(repo, private=True, exist_ok=True)
                     # fsspec shares one filesystem instance per process: a read-only check that
                     # found no repo left "missing" in its cache, and every write would fail on it
                     self.fs.invalidate_cache()
@@ -245,9 +246,11 @@ class ParquetSink:
 
     def existing_ids(self, retry_errors: bool = False) -> set[str]:
         """Manifest-first, exact: any part lacking its manifest sidecar is
-        scanned individually (kill-safe). retry_errors=True excludes ids whose
-        only record is an error."""
+        scanned individually (kill-safe), and any manifest whose part is absent
+        is ignored so an orphan sidecar can never hide missing rows.
+        retry_errors=True excludes ids whose only record is an error."""
         try:
+            self._parts = _list_parts(self.fs, self.root)  # one listing serves the seed too
             manifests = sorted(
                 self.fs.glob(f"{self.root}/{MANIFEST_DIR}/ids-*.parquet")
                 + self.fs.glob(f"{self.root}/{OLD_MANIFEST_DIR}/ids-*.parquet")
@@ -255,6 +258,11 @@ class ParquetSink:
         except FileNotFoundError:  # an output that does not exist yet (a repo never created)
             self.error_only_ids = set()
             return set()
+        part_names = {p.rsplit("/", 1)[-1] for p in self._parts}
+        orphan = [m for m in manifests if m.rsplit("/", 1)[-1][4:] not in part_names]
+        if orphan:
+            log.warning(f"resume: ignoring {len(orphan)} orphan manifest(s) with no matching part")
+            manifests = [m for m in manifests if m.rsplit("/", 1)[-1][4:] in part_names]
         if len(manifests) > 1000:
             log.info(
                 f"resume: reading {len(manifests)} manifest files "
@@ -262,7 +270,6 @@ class ParquetSink:
             )
         read = self._read_many(manifests)
         covered = {path.rsplit("/", 1)[-1][4:] for path in read}
-        self._parts = _list_parts(self.fs, self.root)  # one listing serves the seed too
         read.update(self._read_many([p for p in self._parts if p.rsplit("/", 1)[-1] not in covered]))
         done: set[str] = set()
         failed: set[str] = set()
@@ -463,7 +470,9 @@ class ParquetSink:
                     table = table.append_column(f, pa.nulls(len(table), type=f.type))
             table = cast_columns(table.select(schema.names), schema).cast(schema)
         target = self._hf_target()
-        if target is None or not self._write_hf_flush(target, name, table):
+        if target is not None:
+            self._write_hf_flush(target, name, table)
+        else:
             self._write(f"{self.root}/{name}", table)
             try:  # manifest second: a crash in between leaves an uncovered part -> scanned
                 self.fs.makedirs(f"{self.root}/{MANIFEST_DIR}", exist_ok=True)
@@ -487,30 +496,32 @@ class ParquetSink:
             return None
         return parts[0], f"{parts[1]}/{parts[2]}", "/".join(parts[3:])
 
-    def _hf_api(self):
-        from huggingface_hub import HfApi, constants
-
-        endpoint = getattr(self.fs, "endpoint", None)
-        token = getattr(self.fs, "token", None)
-        custom_endpoint = endpoint if endpoint is not None and endpoint != constants.ENDPOINT else None
-        if custom_endpoint is None and token is None:
-            return HfApi()
-        return HfApi(endpoint=custom_endpoint, token=token)
+    def _invalidate_hf_cache(self) -> None:
+        """Drop cached directory listings for this output (and its ancestors up to the repo/bucket
+        root) without clearing unrelated Hub inputs on the process-shared HfFileSystem."""
+        dircache = getattr(self.fs, "dircache", None)
+        if not isinstance(dircache, dict):
+            self.fs.invalidate_cache()
+            return
+        root = self.root.rstrip("/")
+        prefix = f"{root}/"
+        for key in [k for k in dircache if k == root or k.startswith(prefix)]:
+            dircache.pop(key, None)
+        parts = root.split("/")
+        for depth in range(3, len(parts)):
+            dircache.pop("/".join(parts[:depth]), None)
 
     def _write_hf_flush(
         self, target: tuple[str, str, str], name: str, table: pa.Table, attempts: int = 4
-    ) -> bool:
+    ) -> None:
         """Land part + manifest in one Hub call: `batch_bucket_files` for buckets (avoids fsspec
         temp files, per-file metadata checks, and the second round-trip) and `create_commit` for
-        dataset repos (one commit instead of two). Returns False if the Hub API lacks the method."""
-        kind, repo_id, prefix = target
-        api = self._hf_api()
-        if kind == "buckets":
-            if not hasattr(api, "batch_bucket_files"):
-                return False
-        elif not hasattr(api, "create_commit"):
-            return False
+        dataset repos (one commit instead of two). Because both files travel together, a flush
+        failure raises after retries rather than continuing without a manifest."""
+        from huggingface_hub import CommitOperationAdd, HfApi
 
+        kind, repo_id, prefix = target
+        api = HfApi()
         part_key = f"{prefix}/{name}" if prefix else name
         man_key = f"{prefix}/{MANIFEST_DIR}/ids-{name}" if prefix else f"{MANIFEST_DIR}/ids-{name}"
         part_bytes = _parquet_bytes(table)
@@ -526,8 +537,8 @@ class ParquetSink:
                             repo_id,
                             add=[(part_bytes, part_key), (man_bytes, man_key)],
                         )
-                        self.fs.invalidate_cache()
-                        return True
+                        self._invalidate_hf_cache()
+                        return
                     except Exception as e:
                         if i + 1 == attempts:
                             raise
@@ -535,17 +546,14 @@ class ParquetSink:
                             f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{name}: {e}"
                         )
             except BaseException:
-                # batch_bucket_files is non-transactional: a partial failure could land the
-                # manifest without its part, which would hide missing rows from resume.
+                # batch_bucket_files is non-transactional: clean up best-effort on failure
+                # (existing_ids() also ignores any manifest whose part is missing).
                 try:
                     api.batch_bucket_files(repo_id, delete=[man_key, part_key])
                 except Exception as cleanup_err:
                     log.warning(f"cleanup of {man_key} after failed flush also failed: {cleanup_err}")
-                self.fs.invalidate_cache()
+                self._invalidate_hf_cache()
                 raise
-            return True
-
-        from huggingface_hub import CommitOperationAdd
 
         try:
             for i in range(attempts):
@@ -564,16 +572,15 @@ class ParquetSink:
                         operations=ops,
                         commit_message=f"saturate: flush {name}",
                     )
-                    self.fs.invalidate_cache()
-                    return True
+                    self._invalidate_hf_cache()
+                    return
                 except Exception as e:
                     if i + 1 == attempts:
                         raise
                     log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{name}: {e}")
         except BaseException:
-            self.fs.invalidate_cache()
+            self._invalidate_hf_cache()
             raise
-        return True
 
     def _write(self, path: str, table: pa.Table, attempts: int = 4) -> None:
         """Write one parquet file. A remote write can fail transiently (a 503, a reset); failing

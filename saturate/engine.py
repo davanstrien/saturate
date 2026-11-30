@@ -86,6 +86,31 @@ def _boot(engine: str, model: str, port: int, extra: list[str]) -> list[str]:
     raise ValueError(f"no boot template for engine {engine!r} — pass cmd= instead")
 
 
+def _check_route(name: str, route: str) -> None:
+    if not route.startswith("/") or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in route):
+        raise ValueError(f"{name} must be a printable ASCII path starting with '/', got {route!r}")
+
+
+def _check_readiness_args(
+    health_route: str,
+    route: str,
+    method: str,
+    payload: dict | None,
+    *,
+    route_name: str,
+    method_name: str,
+) -> str:
+    """Validate readiness probe settings and return the normalised HTTP method ('GET' or 'POST')."""
+    _check_route("health_route", health_route)
+    _check_route(route_name, route)
+    normalized = method.upper()
+    if normalized not in ("GET", "POST"):
+        raise ValueError(f"{method_name} must be 'GET' or 'POST', got {method!r}")
+    if normalized == "GET" and payload is not None:
+        raise ValueError(f"payload cannot be sent with {method_name}='GET'")
+    return normalized
+
+
 class Engine:
     """Spawn a serving engine in its own process group; health-gate; kill on exit."""
 
@@ -100,11 +125,22 @@ class Engine:
         ready_route: str = "/chat/completions",
         ready_payload: dict | None = None,
         ready_accept=None,
+        health_route: str = "/health",
+        ready_method: str = "POST",
     ):
+        self.ready_method = _check_readiness_args(
+            health_route,
+            ready_route,
+            ready_method,
+            ready_payload,
+            route_name="ready_route",
+            method_name="ready_method",
+        )
         self.model, self.engine, self.port = model, engine, port
         self.extra_args = extra_args or []
         self.boot_timeout = boot_timeout
         self.cmd = cmd  # full command override (e.g. sgl-omni, vendor images)
+        self.health_route = health_route
         self.ready_route, self.ready_payload = ready_route, ready_payload  # workload probe
         self.ready_accept = ready_accept  # response validator, e.g. lambda r: r.status_code == 200
         self.proc: subprocess.Popen | None = None
@@ -124,13 +160,20 @@ class Engine:
         # own process group; stdout=2 -> engine chatter to stderr, protecting the CONTRACT §7 stdout line
         self.proc = subprocess.Popen(cmd, start_new_session=True, stdout=2)
         try:
+            trial_payload = (
+                None
+                if self.ready_method == "GET"
+                else (self.ready_payload if self.ready_payload is not None else probe_body(self.model))
+            )
             wait_for_health(
                 self.endpoint,
                 self.boot_timeout,
                 proc=self.proc,
                 route=self.ready_route,
-                payload=self.ready_payload if self.ready_payload is not None else probe_body(self.model),
+                payload=trial_payload,
                 accept=self.ready_accept,
+                health_route=self.health_route,
+                method=self.ready_method,
             )
         except BaseException:
             self.__exit__()  # a failed boot must not orphan the server process group
@@ -185,37 +228,52 @@ def wait_for_health(
     route: str = "/chat/completions",
     payload: dict | None = None,
     accept=None,
+    health_route: str = "/health",
+    method: str = "POST",
 ) -> None:
-    """Readiness = N consecutive health 200s + one server-generated response on
-    the API route. The default acceptance (<500) means ALIVE, deliberately not
-    "this workload works" — a 404/400 is a live server. To gate on the workload
-    itself, pass route=/payload= AND accept= (a response predicate, e.g.
-    `lambda r: r.status_code == 200`) — readiness then requires YOUR route to
-    answer the way you expect."""
+    """Readiness = N consecutive 200s on `health_route` (under `server_root(endpoint)`, without
+    `/v1`) + one server-generated response on `route` (appended to `endpoint`). The default
+    acceptance (<500) means ALIVE, deliberately not "this workload works" — a 404/400 is a live
+    server. To gate on the workload itself, pass route=/payload= (or method="GET") AND accept= (a
+    response predicate, e.g. `lambda r: r.status_code == 200`) — readiness then requires YOUR route
+    to answer the way you expect."""
+    trial_method = _check_readiness_args(
+        health_route, route, method, payload, route_name="route", method_name="method"
+    )
     base = server_root(endpoint)
+    health_label = "health" if health_route == "/health" else health_route
     deadline = time.monotonic() + timeout_s
     ok_streak = 0
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             raise RuntimeError(f"engine died during boot (exit {proc.returncode})")
         try:
-            if _get(f"{base}/health", timeout=5, headers=headers).status_code == 200:
+            if _get(f"{base}{health_route}", timeout=5, headers=headers).status_code == 200:
                 ok_streak += 1
             else:
                 ok_streak = 0
+        except http.client.InvalidURL:
+            raise
         except _UNANSWERED:
             ok_streak = 0
         if ok_streak >= consecutive:
             try:  # trial request: even a 400 proves the API path is alive
-                r = _post(
-                    f"{endpoint.rstrip('/')}{route}",
-                    payload if payload is not None else probe_body(None),
-                    timeout=30,
-                    headers={**(headers or {}), **PROBE_HEADERS},
-                )
+                trial_url = f"{endpoint.rstrip('/')}{route}"
+                trial_headers = {**(headers or {}), **PROBE_HEADERS}
+                if trial_method == "GET":
+                    r = _get(trial_url, timeout=30, headers=trial_headers)
+                else:
+                    r = _post(
+                        trial_url,
+                        payload if payload is not None else probe_body(None),
+                        timeout=30,
+                        headers=trial_headers,
+                    )
                 if accept(r) if accept is not None else r.status_code < 500:
-                    log.info(f"engine ready (health x{consecutive} + trial {r.status_code})")
+                    log.info(f"engine ready ({health_label} x{consecutive} + trial {r.status_code})")
                     return
+            except http.client.InvalidURL:
+                raise
             except _UNANSWERED:
                 pass
             ok_streak = 0  # trial failed: not actually ready

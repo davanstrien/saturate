@@ -225,10 +225,12 @@ model server and the pump share one process/Job: it boots the server in its own 
 group, health-gates it, and kills it on exit. SGLang starts with the first Python that has
 sglang (this one, else a `python3` on PATH), so a script run with `uv run` on the SGLang image
 needs no `cmd=`.
-Health checks lie during warm-up, so readiness also POSTs a trial request — but the default
+Health checks lie during warm-up, so readiness also sends a trial request — but the default
 acceptance is **alive-only**: any response below 500, including 404, counts, because it
 proves the API path parses requests. To gate readiness on your actual workload, pass
-`ready_route=`/`ready_payload=` and `ready_accept=lambda r: r.status_code == 200`.
+`ready_route=`/`ready_payload=` (or `ready_method="GET"` for a GET route such as `/models`)
+and `ready_accept=lambda r: r.status_code == 200`. For servers whose health endpoint is not
+`/health` (such as `/healthz` or `/livez`), pass `health_route=`.
 
 ### Lab: keep the engine's compile cache in a Bucket
 

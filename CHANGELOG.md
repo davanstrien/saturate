@@ -21,17 +21,26 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   including flush-time schema demotions so `sum(stats.error_counts.values()) == stats.rows_failed`.
 - README section showing hosted-API authentication (`headers={"Authorization": ...}`) with
   `signal_source="none"`.
+- `Engine(health_route=..., ready_method=...)` and `wait_for_health(health_route=..., method=...)`:
+  allow non-`/health` health paths (such as `/healthz` or `/livez`) and `GET` trial probes (such as
+  `GET /v1/models` with `ready_accept=` / `accept=lambda r: r.status_code == 200`) instead of
+  hard-coding `/health` and `POST`.
 
 ### Changed
 
 - The run-end `done:` log line now reports `rows/s`, omits `tok/s` when no tokens were reported
   (for example Whisper transcription or pooling routes), and says `final window N` instead of
   `window settled at N`.
+- `advise_input()` now requires at least `MIN_INPUT_ADVICE_ROWS` (8) measured rows/calls before
+  emitting `SOURCE-BOUND` or `PREP-BOUND` hints, so tiny smoke runs dominated by dataset startup
+  no longer print misleading prefetch advice.
 
 ### Fixed
 
 - Response `usage` tokens and `finish_reasons` are now recorded even when `parse()` raises or
   returns a non-dict, so paid tokens from failed parses are no longer dropped from `Stats`.
+- `wait_for_health()` now raises `http.client.InvalidURL` immediately on a malformed endpoint
+  instead of swallowing it and polling until `timeout_s`.
 
 ## [0.3.3] - 2026-11-27
 

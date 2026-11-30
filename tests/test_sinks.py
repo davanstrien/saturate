@@ -1689,6 +1689,7 @@ def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
             batch_calls.append((bucket_id, add, delete))
 
     monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    invalidated: list[str | None] = []
     for uri, expected_prefix in (
         ("hf://buckets/owner/buck", ""),
         ("hf://buckets/owner/buck/runs/out", "runs/out/"),
@@ -1696,12 +1697,11 @@ def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
         batch_calls.clear()
         sink = ParquetSink(uri, flush_every=2)
         monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+        monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: invalidated.append(path))
         monkeypatch.setattr(
             sink.fs, "open", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not use fs.open"))
         )
-        sink.fs.dircache[sink.root] = []
-        sink.fs.dircache[f"{sink.root}/__saturate/manifest"] = []
-        sink.fs.dircache["buckets/other/input"] = [{"name": "keep"}]
+        invalidated.clear()
         sink.append({"id": "r0", "text": "a", "error": None})
         sink.append({"id": "r1", "text": None, "error": "http 400"})
         assert len(batch_calls) == 1
@@ -1719,9 +1719,7 @@ def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
         ]
         assert man_table.column_names == ["id", "error"]
         assert man_table.to_pylist() == [{"id": "r0", "error": None}, {"id": "r1", "error": "http 400"}]
-        assert sink.root not in sink.fs.dircache
-        assert f"{sink.root}/__saturate/manifest" not in sink.fs.dircache
-        assert sink.fs.dircache.pop("buckets/other/input") == [{"name": "keep"}]
+        assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"]
         assert sink.rows_written == 2
 
 
@@ -1777,14 +1775,16 @@ def test_hf_bucket_flush_retries_and_cleans_up_on_failure(monkeypatch, caplog):
     monkeypatch.setattr(huggingface_hub, "HfApi", BrokenBucketApi)
     sink = ParquetSink("hf://buckets/owner/buck/out", flush_every=1)
     monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
-    sink.fs.dircache[sink.root] = []
+    invalidated: list[str | None] = []
+    monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: invalidated.append(path))
     with pytest.raises(OSError, match="partial batch failure"):
         sink.append({"id": "r0", "text": "x", "error": None})
     assert len(attempts) == 4
     part_key, man_key = attempts[0]
+    part_name = part_key.rsplit("/", 1)[-1]
     assert deletes == [("owner/buck", [man_key, part_key])]
     assert "cleanup of" in caplog.text and "cleanup 503" in caplog.text
-    assert sink.root not in sink.fs.dircache and sink.rows_written == 0
+    assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"] and sink.rows_written == 0
     assert len(sink._buf) == 1 and sink.buffered_since() is not None
 
     # 3. Non-Exception interrupt during retry backoff sleep still cleans up immediately
@@ -1839,11 +1839,11 @@ def test_hf_dataset_flush_uses_single_create_commit(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "HfApi", FlakyDatasetApi)
     sink = ParquetSink("hf://datasets/owner/ds/data", flush_every=1)
     monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+    invalidated: list[str | None] = []
+    monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: invalidated.append(path))
     monkeypatch.setattr(
         sink.fs, "open", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not use fs.open"))
     )
-    sink.fs.dircache[sink.root] = []
-    sink.fs.dircache["datasets/other/input"] = [{"name": "keep"}]
     sink.append({"id": "r0", "text": "hello", "error": None})
     assert len(commits) == 2
     repo_id, repo_type, ops_first, msg = commits[0]
@@ -1861,10 +1861,10 @@ def test_hf_dataset_flush_uses_single_create_commit(monkeypatch):
     assert pq.read_table(pa.BufferReader(ops_second[1].path_or_fileobj)).to_pylist() == [
         {"id": "r0", "error": None}
     ]
-    assert sink.root not in sink.fs.dircache and sink.rows_written == 1
-    assert sink.fs.dircache.pop("datasets/other/input") == [{"name": "keep"}]
+    assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"] and sink.rows_written == 1
 
-    # Persistent failure exhausts retries, invalidates cache, and leaves buffer intact
+    # Persistent failure exhausts retries, invalidates cache (falling back to full clear on error),
+    # and leaves buffer intact
     commits.clear()
 
     class BrokenDatasetApi:
@@ -1878,10 +1878,17 @@ def test_hf_dataset_flush_uses_single_create_commit(monkeypatch):
     monkeypatch.setattr(huggingface_hub, "HfApi", BrokenDatasetApi)
     sink = ParquetSink("hf://datasets/owner/ds/data", flush_every=1)
     monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
-    sink.fs.dircache[sink.root] = []
+    invalidated.clear()
+
+    def flaky_invalidate(path=None):
+        invalidated.append(path)
+        if path is not None:
+            raise OSError("network down during resolve_path")
+
+    monkeypatch.setattr(sink.fs, "invalidate_cache", flaky_invalidate)
     with pytest.raises(OSError, match="503 Service Unavailable"):
         sink.append({"id": "r1", "text": "fail", "error": None})
-    assert len(commits) == 4 and sink.root not in sink.fs.dircache
+    assert len(commits) == 4 and len(invalidated) == 2 and invalidated[1] is None
     assert len(sink._buf) == 1 and sink.buffered_since() is not None
 
 

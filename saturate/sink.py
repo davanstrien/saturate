@@ -496,20 +496,13 @@ class ParquetSink:
             return None
         return parts[0], f"{parts[1]}/{parts[2]}", "/".join(parts[3:])
 
-    def _invalidate_hf_cache(self) -> None:
-        """Drop cached directory listings for this output (and its ancestors up to the repo/bucket
-        root) without clearing unrelated Hub inputs on the process-shared HfFileSystem."""
-        dircache = getattr(self.fs, "dircache", None)
-        if not isinstance(dircache, dict):
+    def _invalidate_hf_cache(self, name: str) -> None:
+        """Drop cached directory listings for this output's part and manifest paths via the public
+        fsspec API without clearing unrelated Hub inputs on the process-shared HfFileSystem."""
+        try:
+            self.fs.invalidate_cache(f"{self.root}/{MANIFEST_DIR}/ids-{name}")
+        except Exception:
             self.fs.invalidate_cache()
-            return
-        root = self.root.rstrip("/")
-        prefix = f"{root}/"
-        for key in [k for k in dircache if k == root or k.startswith(prefix)]:
-            dircache.pop(key, None)
-        parts = root.split("/")
-        for depth in range(3, len(parts)):
-            dircache.pop("/".join(parts[:depth]), None)
 
     def _write_hf_flush(
         self, target: tuple[str, str, str], name: str, table: pa.Table, attempts: int = 4
@@ -537,7 +530,7 @@ class ParquetSink:
                             repo_id,
                             add=[(part_bytes, part_key), (man_bytes, man_key)],
                         )
-                        self._invalidate_hf_cache()
+                        self._invalidate_hf_cache(name)
                         return
                     except Exception as e:
                         if i + 1 == attempts:
@@ -552,7 +545,7 @@ class ParquetSink:
                     api.batch_bucket_files(repo_id, delete=[man_key, part_key])
                 except Exception as cleanup_err:
                     log.warning(f"cleanup of {man_key} after failed flush also failed: {cleanup_err}")
-                self._invalidate_hf_cache()
+                self._invalidate_hf_cache(name)
                 raise
 
         try:
@@ -572,14 +565,14 @@ class ParquetSink:
                         operations=ops,
                         commit_message=f"saturate: flush {name}",
                     )
-                    self._invalidate_hf_cache()
+                    self._invalidate_hf_cache(name)
                     return
                 except Exception as e:
                     if i + 1 == attempts:
                         raise
                     log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{name}: {e}")
         except BaseException:
-            self._invalidate_hf_cache()
+            self._invalidate_hf_cache(name)
             raise
 
     def _write(self, path: str, table: pa.Table, attempts: int = 4) -> None:

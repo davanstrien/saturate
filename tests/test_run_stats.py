@@ -347,3 +347,36 @@ def test_error_counts_across_fail_fast_release_resume_and_retry_errors(stub, tmp
     assert (retried.rows_processed, retried.rows_failed) == (1, 1)
     assert retried.error_counts == {"http 400": 1}
     assert sum(retried.error_counts.values()) == retried.rows_failed
+
+
+def test_input_and_output_tokens_count_in_stats_and_telemetry(stub, tmp_path):
+    """Endpoints that report usage as input_tokens/output_tokens (e.g. OpenAI /v1/responses,
+    Anthropic /v1/messages, Flide /v1/systemone) populate Stats tokens, tok/s, and controller
+    telemetry."""
+    stub.latency_s = 0.05
+    stub.body_for = lambda req: {
+        "answers": {"spam": {"type": "noul", "noul": 0.1}},
+        "usage": {"input_tokens": 100, "output_tokens": 8},
+    }
+
+    data = [{"id": str(i)} for i in range(8)]
+    stats = pump(
+        data,
+        to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["id"]}]},
+        parse=lambda r, b: {"spam": b["answers"]["spam"]["noul"]},
+        endpoint=stub.endpoint,
+        output=str(tmp_path),
+        window=Fixed(2),
+        id_key="id",
+    )
+
+    assert (stats.rows_processed, stats.rows_failed) == (8, 0)
+    assert stats.prompt_tokens == 800
+    assert stats.completion_tokens == 64
+    assert stats.tokens_per_sec > 0
+    assert stats.finish_reasons == {}
+
+    files = sorted((tmp_path / "__saturate" / "telemetry").glob("telemetry-*.jsonl"))
+    ticks = [json.loads(line) for f in files for line in f.read_text().splitlines() if line]
+    assert ticks, "expected at least one telemetry tick"
+    assert any(t["tok_s"] > 0 for t in ticks)

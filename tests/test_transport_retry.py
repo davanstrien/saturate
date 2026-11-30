@@ -562,3 +562,24 @@ def test_a_success_with_malformed_usage_still_counts_and_resets_the_breaker():
 )
 def test_a_token_count_is_a_non_negative_int_or_zero(value, expected):
     assert transport.usage_tokens({"usage": {"prompt_tokens": value}}) == (expected, 0)
+    assert transport.usage_tokens({"usage": {"input_tokens": value}}) == (expected, 0)
+
+
+@pytest.mark.internals
+@pytest.mark.parametrize(
+    "usage, expected",
+    [
+        ({"input_tokens": 120, "output_tokens": 8}, (120, 8)),
+        ({"input_tokens": 120}, (120, 0)),
+        ({"output_tokens": 8}, (0, 8)),
+        # prompt/completion take precedence over input/output, including an explicit 0
+        ({"prompt_tokens": 50, "completion_tokens": 10, "input_tokens": 999, "output_tokens": 999}, (50, 10)),
+        ({"prompt_tokens": 0, "completion_tokens": 0, "input_tokens": 999, "output_tokens": 999}, (0, 0)),
+        # null primary fields fall back to input/output
+        ({"prompt_tokens": None, "completion_tokens": None, "input_tokens": 42, "output_tokens": 7}, (42, 7)),
+        # malformed primary values stay 0 instead of silently pulling from fallback
+        ({"prompt_tokens": "bad", "input_tokens": 42}, (0, 0)),
+    ],
+)
+def test_usage_tokens_accepts_input_and_output_tokens(usage, expected):
+    assert transport.usage_tokens({"usage": usage}) == expected

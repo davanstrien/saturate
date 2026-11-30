@@ -318,13 +318,26 @@ def _row_error(errors: list[str]) -> str:
 
 
 def usage_tokens(body: dict) -> tuple[int, int]:
-    """(prompt, completion) tokens a response reports. A count that is missing or not an
-    integer (a server that sends null) is 0: usage is accounting, and a malformed count must not
-    fail a row whose result is fine, or skip the success and breaker reset that come with it."""
+    """(prompt, completion) tokens a response reports. Reads `prompt_tokens`/`completion_tokens`
+    (OpenAI chat/completions, embeddings) and falls back to `input_tokens`/`output_tokens`
+    (OpenAI `/v1/responses`, Anthropic `/v1/messages`, Flide `/v1/systemone`). A count that is
+    missing or not a finite non-negative number (a server that sends null) is 0: usage is
+    accounting, and a malformed count must not fail a row whose result is fine, or skip the
+    success and breaker reset that come with it."""
     usage = body.get("usage")
     if not isinstance(usage, dict):
         return 0, 0
-    return _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
+    return (
+        _token_field(usage, "prompt_tokens", "input_tokens"),
+        _token_field(usage, "completion_tokens", "output_tokens"),
+    )
+
+
+def _token_field(usage: dict, primary: str, fallback: str) -> int:
+    value = usage.get(primary)
+    if value is None:
+        value = usage.get(fallback)
+    return _count(value)
 
 
 def finish_reasons(body: dict) -> tuple[str, ...]:

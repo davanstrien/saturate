@@ -253,11 +253,14 @@ def test_advisor_skips_source_and_prep_hints_on_tiny_smoke_runs():
     # Enough rows/calls, but under 3 ticks -> suppressed by tick floor
     assert advise_input(ticks("source", 2, 0.5, ok=MIN_INPUT_ADVICE_ROWS)) == []
     assert advise_input(ticks("prep", 2, 0.5, prep_n=MIN_INPUT_ADVICE_ROWS)) == []
-    # At both floors -> fires with expected prefix
-    (src_hint,) = advise_input(ticks("source", 3, 0.5, ok=3))
+    # Exactly at both floors (8 rows/calls across 4 ticks) -> fires with expected prefix
+    (src_hint,) = advise_input(ticks("source", 4, 0.5, ok=2))
     assert src_hint.startswith("SOURCE-BOUND:")
-    (prep_hint,) = advise_input(ticks("prep", 3, 0.5, prep_n=3))
+    (prep_hint,) = advise_input(ticks("prep", 4, 0.5, prep_n=2))
     assert prep_hint.startswith("PREP-BOUND:")
+    # Above floor (9 rows/calls) -> also fires
+    assert advise_input(ticks("source", 3, 0.5, ok=3))[0].startswith("SOURCE-BOUND:")
+    assert advise_input(ticks("prep", 3, 0.5, prep_n=3))[0].startswith("PREP-BOUND:")
     # LOOP-BOUND does not require completed rows
     (loop_hint,) = advise_input(ticks("loop", 4, lag=1.5))
     assert loop_hint.startswith("LOOP-BOUND:")

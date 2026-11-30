@@ -229,12 +229,10 @@ def test_wait_for_health_supports_custom_health_route_and_get_trial_over_http(ca
 
 
 def test_engine_forwards_health_route_and_get_ready_method(monkeypatch):
-    """Engine forwards health_route and ready_method, omits the default POST body on GET, and
-    re-validates readiness settings before spawning if mutated after __init__."""
+    """Engine forwards health_route and ready_method, and omits the default POST body on GET."""
     import saturate.engine as engmod
 
     seen: list[dict] = []
-    spawned = 0
 
     class DummyProc:
         pid = 12345
@@ -245,13 +243,8 @@ def test_engine_forwards_health_route_and_get_ready_method(monkeypatch):
         def wait(self, timeout=None):
             return 0
 
-    def fake_popen(*a, **k):
-        nonlocal spawned
-        spawned += 1
-        return DummyProc()
-
     monkeypatch.setattr(engmod, "_port_in_use", lambda port: False)
-    monkeypatch.setattr(engmod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(engmod.subprocess, "Popen", lambda *a, **k: DummyProc())
     monkeypatch.setattr(engmod, "wait_for_health", lambda *a, **k: seen.append(k))
 
     eng = Engine(
@@ -268,36 +261,74 @@ def test_engine_forwards_health_route_and_get_ready_method(monkeypatch):
     assert seen[-1]["method"] == "GET"
     assert seen[-1]["payload"] is None
 
-    # Mutating ready_method to lowercase 'get' + setting a payload fails before spawning.
-    eng.ready_method = "get"
-    eng.ready_payload = {}
-    before = spawned
-    with pytest.raises(ValueError, match="ready payload cannot be sent with GET"):
-        eng.__enter__()
-    assert spawned == before
-
 
 @pytest.mark.parametrize(
-    ("kwargs", "match"),
+    ("kwargs", "engine_match", "wfh_match"),
     [
-        ({"health_route": "healthz"}, "health_route must be a printable ASCII path starting with '/'"),
-        ({"health_route": ""}, "health_route must be a printable ASCII path starting with '/'"),
-        ({"health_route": "/healthz "}, "health_route must be a printable ASCII path starting with '/'"),
-        ({"health_route": "/héalth"}, "health_route must be a printable ASCII path starting with '/'"),
-        ({"ready_route": "models"}, "route must be a printable ASCII path starting with '/'"),
-        ({"ready_route": "/models\n"}, "route must be a printable ASCII path starting with '/'"),
-        ({"ready_method": "DELETE"}, "ready method must be 'GET' or 'POST'"),
-        ({"ready_method": "GET", "ready_payload": {"a": 1}}, "ready payload cannot be sent with GET"),
-        ({"ready_method": "get", "ready_payload": {}}, "ready payload cannot be sent with GET"),
+        (
+            {"health_route": "healthz"},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"health_route": ""},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"health_route": "/healthz "},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"health_route": "/héalth"},
+            "health_route must be a printable ASCII path starting with '/'",
+            "health_route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"ready_route": "models"},
+            "ready_route must be a printable ASCII path starting with '/'",
+            "route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"ready_route": "/models\n"},
+            "ready_route must be a printable ASCII path starting with '/'",
+            "route must be a printable ASCII path starting with '/'",
+        ),
+        (
+            {"ready_method": "DELETE"},
+            "ready_method must be 'GET' or 'POST'",
+            "method must be 'GET' or 'POST'",
+        ),
+        (
+            {"ready_method": "GET", "ready_payload": {"a": 1}},
+            "payload cannot be sent with ready_method='GET'",
+            "payload cannot be sent with method='GET'",
+        ),
+        (
+            {"ready_method": "get", "ready_payload": {}},
+            "payload cannot be sent with ready_method='GET'",
+            "payload cannot be sent with method='GET'",
+        ),
     ],
 )
-def test_engine_and_wait_for_health_reject_invalid_readiness_args(kwargs, match):
+def test_engine_and_wait_for_health_reject_invalid_readiness_args(kwargs, engine_match, wfh_match):
     from saturate import wait_for_health
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=engine_match):
         Engine(model="x", cmd=["true"], **kwargs)
 
     rename = {"ready_method": "method", "ready_payload": "payload", "ready_route": "route"}
     wfh_kwargs = {rename.get(k, k): v for k, v in kwargs.items()}
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=wfh_match):
         wait_for_health("http://127.0.0.1:1/v1", timeout_s=1, **wfh_kwargs)
+
+
+def test_wait_for_health_fails_fast_on_malformed_endpoint():
+    """A malformed endpoint raises InvalidURL immediately instead of polling until timeout_s."""
+    import http.client
+
+    from saturate import wait_for_health
+
+    with pytest.raises(http.client.InvalidURL):
+        wait_for_health("http://127.0.0.1:1/v 1", timeout_s=60, poll_interval=1.0)

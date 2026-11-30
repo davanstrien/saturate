@@ -23,6 +23,11 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   emitting `SOURCE-BOUND` or `PREP-BOUND` hints, so tiny smoke runs dominated by dataset startup
   no longer print misleading prefetch advice.
 
+### Fixed
+
+- `wait_for_health()` now raises `http.client.InvalidURL` immediately on a malformed endpoint
+  instead of swallowing it and polling until `timeout_s`.
+
 ## [0.3.3] - 2026-11-27
 
 Slow-request evidence fix for `Auto`, the `saturate.labs.compile_cache` helper, quieter

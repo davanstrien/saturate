@@ -87,23 +87,27 @@ def _boot(engine: str, model: str, port: int, extra: list[str]) -> list[str]:
 
 
 def _check_route(name: str, route: str) -> None:
-    if (
-        not isinstance(route, str)
-        or not route.startswith("/")
-        or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in route)
-    ):
+    if not route.startswith("/") or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in route):
         raise ValueError(f"{name} must be a printable ASCII path starting with '/', got {route!r}")
 
 
-def _check_readiness_args(health_route: str, route: str, method: str, payload: dict | None) -> str:
+def _check_readiness_args(
+    health_route: str,
+    route: str,
+    method: str,
+    payload: dict | None,
+    *,
+    route_name: str,
+    method_name: str,
+) -> str:
     """Validate readiness probe settings and return the normalised HTTP method ('GET' or 'POST')."""
     _check_route("health_route", health_route)
-    _check_route("route", route)
-    normalized = method.upper() if isinstance(method, str) else ""
+    _check_route(route_name, route)
+    normalized = method.upper()
     if normalized not in ("GET", "POST"):
-        raise ValueError(f"ready method must be 'GET' or 'POST', got {method!r}")
+        raise ValueError(f"{method_name} must be 'GET' or 'POST', got {method!r}")
     if normalized == "GET" and payload is not None:
-        raise ValueError("ready payload cannot be sent with GET")
+        raise ValueError(f"payload cannot be sent with {method_name}='GET'")
     return normalized
 
 
@@ -124,7 +128,14 @@ class Engine:
         health_route: str = "/health",
         ready_method: str = "POST",
     ):
-        self.ready_method = _check_readiness_args(health_route, ready_route, ready_method, ready_payload)
+        self.ready_method = _check_readiness_args(
+            health_route,
+            ready_route,
+            ready_method,
+            ready_payload,
+            route_name="ready_route",
+            method_name="ready_method",
+        )
         self.model, self.engine, self.port = model, engine, port
         self.extra_args = extra_args or []
         self.boot_timeout = boot_timeout
@@ -139,9 +150,6 @@ class Engine:
         return f"http://127.0.0.1:{self.port}/v1"
 
     def __enter__(self) -> str:
-        ready_method = _check_readiness_args(
-            self.health_route, self.ready_route, self.ready_method, self.ready_payload
-        )
         if _port_in_use(self.port):  # readiness would be answered by that server, not ours
             raise RuntimeError(
                 f"engine: port {self.port} is already in use — another server would answer "
@@ -154,7 +162,7 @@ class Engine:
         try:
             trial_payload = (
                 None
-                if ready_method == "GET"
+                if self.ready_method == "GET"
                 else (self.ready_payload if self.ready_payload is not None else probe_body(self.model))
             )
             wait_for_health(
@@ -165,7 +173,7 @@ class Engine:
                 payload=trial_payload,
                 accept=self.ready_accept,
                 health_route=self.health_route,
-                method=ready_method,
+                method=self.ready_method,
             )
         except BaseException:
             self.__exit__()  # a failed boot must not orphan the server process group
@@ -229,7 +237,9 @@ def wait_for_health(
     server. To gate on the workload itself, pass route=/payload= (or method="GET") AND accept= (a
     response predicate, e.g. `lambda r: r.status_code == 200`) — readiness then requires YOUR route
     to answer the way you expect."""
-    trial_method = _check_readiness_args(health_route, route, method, payload)
+    trial_method = _check_readiness_args(
+        health_route, route, method, payload, route_name="route", method_name="method"
+    )
     base = server_root(endpoint)
     health_label = "health" if health_route == "/health" else health_route
     deadline = time.monotonic() + timeout_s

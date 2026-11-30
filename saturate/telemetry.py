@@ -107,7 +107,8 @@ def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
     by the source iterator, or by a blocked event loop, say so with what was measured and
     the remedy. A run under three ticks is too short to diagnose (start-up and the sink's
     first flushes dominate it), and source/prep advice additionally requires at least
-    `MIN_INPUT_ADVICE_ROWS` measured rows/calls so tiny smoke runs do not trigger false advice."""
+    `MIN_INPUT_ADVICE_ROWS` measured rows/calls so tiny smoke runs do not trigger false advice
+    (a very short run with a genuinely slow source still appears in `stats.bound_by`)."""
     if len(telemetry) < 3:
         return []
     counts = bound_by_counts(telemetry)

@@ -118,8 +118,7 @@ Notes on what you didn't have to do:
 
 Not for: agent loops or multi-turn rollouts (one request per row), DAG authoring, or pacing to a
 hosted API's published rate limit — it backs off on 429s and errors, but it does not schedule
-requests against a quota. It records measured tokens and latency (and sums provider-reported
-`usage.cost` in `Stats` when present) without estimating prices.
+requests against a quota. It records measured tokens and latency and leaves dollars to you.
 Scaling is shards writing to storage, not a live cluster. `pump()` is deliberately the highest
 level here: task-shaped wrappers ("OCR this dataset with model X") belong a layer up, in recipe
 scripts built out of `pump()`.
@@ -479,12 +478,8 @@ stats = pump(
     window=Auto(initial=16, max_limit=64),
     signal_source="none",
 )
-print(stats.rows_per_sec, stats.finish_reasons, stats.reported_cost)
+print(stats.rows_per_sec, stats.finish_reasons)
 ```
-
-If the endpoint includes a numeric `usage.cost` field (as the Hugging Face router does when an
-upstream provider reports it), `stats.reported_cost` sums the reported values; otherwise it stays
-`None`. It is never estimated and is not a billing statement.
 
 ## Other routes
 

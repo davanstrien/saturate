@@ -327,24 +327,6 @@ def usage_tokens(body: dict) -> tuple[int, int]:
     return _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
 
 
-def usage_cost(body: dict) -> float | None:
-    """Provider-reported cost from response `usage.cost`, or None when absent or invalid.
-    Never estimated: only a finite, non-negative number reported by the endpoint counts."""
-    usage = body.get("usage")
-    if not isinstance(usage, dict):
-        return None
-    value = usage.get("cost")
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        cost = float(value)
-    except OverflowError:
-        return None
-    if not math.isfinite(cost) or cost < 0:
-        return None
-    return 0.0 if cost == 0 else cost
-
-
 def finish_reasons(body: dict) -> tuple[str, ...]:
     """Non-empty `finish_reason` strings reported on `choices` (chat/completions routes)."""
     choices = body.get("choices")

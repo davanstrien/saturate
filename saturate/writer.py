@@ -22,7 +22,7 @@ import anyio
 from saturate.core import Done
 from saturate.sink import UNSTORABLE, Shard, Sink, error_row
 from saturate.stats import Stats
-from saturate.transport import usage_cost, usage_tokens
+from saturate.transport import usage_tokens
 
 log = logging.getLogger(__name__)
 
@@ -296,20 +296,17 @@ def error_class(error: str) -> str:
 
 
 def _record_usage(done: Done, stats: Stats) -> None:
-    """Add tokens, provider-reported cost and finish reasons from a received response to `stats`."""
+    """Add tokens and finish reasons from a received response to `stats`."""
     prompt, completion = usage_tokens({"usage": done.usage})
     stats.prompt_tokens += prompt
     stats.completion_tokens += completion
-    cost = usage_cost({"usage": done.usage})
-    if cost is not None:
-        stats.reported_cost = cost if stats.reported_cost is None else stats.reported_cost + cost
     for reason in done.finish_reasons:
         stats.finish_reasons[reason] = stats.finish_reasons.get(reason, 0) + 1
 
 
 def _record(done: Done, probe, stats: Stats) -> dict:
     """The record one finished row leaves in the sink, with its counts added to `stats`."""
-    # tokens, reported cost and finish reasons were spent on any response the server returned,
+    # tokens and finish reasons were spent on any response the server returned,
     # even when parse() raised or the sink rejected the output
     _record_usage(done, stats)
     if done.error is not None:

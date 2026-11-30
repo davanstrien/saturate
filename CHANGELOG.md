@@ -19,23 +19,19 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
 - `Stats.error_counts`: groups failed rows by error class (`http <code>`, `http <code> (not json)`,
   `transport: <Exc>`, `client: <Exc>`, `schema`, `retry budget exhausted`, `engine limit`, `other`),
   including flush-time schema demotions so `sum(stats.error_counts.values()) == stats.rows_failed`.
-- `Stats.reported_cost`: sums finite non-negative `usage.cost` values reported by the endpoint
-  (such as the Hugging Face router when an upstream provider reports it); stays `None` when
-  absent and is never estimated.
 - README section showing hosted-API authentication (`headers={"Authorization": ...}`) with
   `signal_source="none"`.
 
 ### Changed
 
 - The run-end `done:` log line now reports `rows/s`, omits `tok/s` when no tokens were reported
-  (for example Whisper transcription or pooling routes), prints `reported cost $...` when the
-  endpoint reported costs, and says `final window N` instead of `window settled at N`.
+  (for example Whisper transcription or pooling routes), and says `final window N` instead of
+  `window settled at N`.
 
 ### Fixed
 
-- Response `usage` (tokens and `reported_cost`) and `finish_reasons` are now recorded even when
-  `parse()` raises or returns a non-dict, so paid tokens from failed parses are no longer
-  dropped from `Stats`.
+- Response `usage` tokens and `finish_reasons` are now recorded even when `parse()` raises or
+  returns a non-dict, so paid tokens from failed parses are no longer dropped from `Stats`.
 
 ## [0.3.3] - 2026-11-27
 

@@ -379,15 +379,6 @@ async def _periodic_telemetry(
             await writer  # never two writers on one file, even when exiting on error
 
 
-def _format_cost(cost: float) -> str:
-    """Format a non-negative reported cost without rounding tiny non-zero totals to zero."""
-    if cost == 0 or cost >= 0.01:
-        return f"{cost:.4f}"
-    if cost >= 1e-5:
-        return f"{cost:.6f}"
-    return f"{cost:.2e}"
-
-
 def _done_line(stats: Stats) -> str:
     """Human-facing one-line summary logged at the end of pump()."""
     parts = [
@@ -397,8 +388,6 @@ def _done_line(stats: Stats) -> str:
     ]
     if stats.prompt_tokens or stats.completion_tokens:
         parts.append(f"{stats.tokens_per_sec} tok/s")
-    if stats.reported_cost is not None:
-        parts.append(f"reported cost ${_format_cost(stats.reported_cost)}")
     parts.append(f"final window {stats.final_limit}")
     return "done: " + ", ".join(parts)
 

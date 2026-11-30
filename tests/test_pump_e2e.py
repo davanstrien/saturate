@@ -60,7 +60,6 @@ STATS_KEYS = {
     "rows_per_sec",
     "cut_reasons",
     "bound_by",
-    "reported_cost",
     "finish_reasons",
     "error_counts",
 }  # CONTRACT §7

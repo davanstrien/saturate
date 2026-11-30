@@ -1,10 +1,9 @@
 """Tests for run-level stats: rows/s, finish_reasons + TRUNCATED hint, error_counts,
-provider-reported usage.cost, usage preservation across parse() failures, and done: formatting."""
+usage preservation across parse() failures, and done: formatting."""
 
 from __future__ import annotations
 
 import json
-import math
 
 import pyarrow as pa
 import pytest
@@ -12,7 +11,7 @@ from stub_server import StubServer
 
 import saturate.core
 from saturate import Fixed, Stats, _done_line, pump
-from saturate.transport import finish_reasons, usage_cost
+from saturate.transport import finish_reasons
 from saturate.writer import error_class
 
 
@@ -35,37 +34,9 @@ def test_rows_per_sec_and_json_fields():
     assert stats.rows_per_sec == 3.75
     payload = json.loads(stats.to_json())
     assert payload["rows_per_sec"] == 3.75
-    assert payload["reported_cost"] is None
     assert payload["finish_reasons"] == {}
     assert payload["error_counts"] == {}
     assert Stats(rows_processed=10, elapsed_s=0.0).rows_per_sec == 0.0
-
-
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        ({"usage": {"cost": 0.00125}}, 0.00125),
-        ({"usage": {"cost": 0}}, 0.0),
-        ({"usage": {"cost": 0.0}}, 0.0),
-        ({"usage": {"cost": 2}}, 2.0),
-        ({"usage": {}}, None),
-        ({"usage": {"cost": None}}, None),
-        ({"usage": {"cost": True}}, None),
-        ({"usage": {"cost": "0.01"}}, None),
-        ({"usage": {"cost": -0.5}}, None),
-        ({"usage": {"cost": -0.0}}, 0.0),
-        ({"usage": {"cost": 10**400}}, None),
-        ({"usage": {"cost": math.nan}}, None),
-        ({"usage": {"cost": math.inf}}, None),
-        ({"usage": None}, None),
-        ({}, None),
-    ],
-)
-def test_usage_cost(body, expected):
-    got = usage_cost(body)
-    assert got == expected
-    if expected == 0.0:
-        assert got is not None and not math.copysign(1.0, got) < 0
 
 
 @pytest.mark.parametrize(
@@ -127,23 +98,11 @@ def test_done_line_formatting():
     assert "tok/s" not in line
     assert "settled" not in line
 
-    tiny_cost = Stats(rows_processed=1, elapsed_s=1.0, reported_cost=4e-7, final_limit=4)
-    assert "reported cost $4.00e-07" in _done_line(tiny_cost)
-
-    small_cost = Stats(rows_processed=10, elapsed_s=2.0, reported_cost=0.00118662, final_limit=4)
-    assert "reported cost $0.001187" in _done_line(small_cost)
-
-    larger_cost = Stats(rows_processed=10, elapsed_s=2.0, reported_cost=1.25, final_limit=4)
-    assert "reported cost $1.2500" in _done_line(larger_cost)
-
-    zero_cost = Stats(rows_processed=10, elapsed_s=2.0, reported_cost=0.0, final_limit=4)
-    assert "reported cost $0.0000" in _done_line(zero_cost)
-
 
 # --- end-to-end tests against StubServer ------------------------------------------------------
 
 
-def test_pump_counts_reported_cost_finish_reasons_and_truncation_hint(stub, tmp_path, caplog):
+def test_pump_counts_finish_reasons_and_truncation_hint(stub, tmp_path, caplog):
     def body_for(req: dict) -> dict:
         text = req["messages"][0]["content"]
         idx = int(text.split()[-1])
@@ -154,7 +113,7 @@ def test_pump_counts_reported_cost_finish_reasons_and_truncation_hint(stub, tmp_
             "choices": [
                 {"index": 0, "message": {"role": "assistant", "content": f"ok {idx}"}, "finish_reason": fr}
             ],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 20, "cost": 0.0005},
+            "usage": {"prompt_tokens": 10, "completion_tokens": 20},
         }
 
     stub.latency_s = 0.01
@@ -173,24 +132,21 @@ def test_pump_counts_reported_cost_finish_reasons_and_truncation_hint(stub, tmp_
     assert stats.rows_processed == 9
     assert stats.rows_failed == 0
     assert stats.finish_reasons == {"length": 3, "stop": 6}
-    assert stats.reported_cost == pytest.approx(9 * 0.0005)
     assert stats.error_counts == {}
     assert stats.rows_per_sec > 0
     assert any(
         h.startswith("TRUNCATED: 3 completions stopped with finish_reason='length'") for h in stats.hints
     )
-    assert "reported cost $0.004500" in caplog.text
     assert "rows/s" in caplog.text
     assert "final window 4" in caplog.text
 
     written = json.loads((tmp_path / "__saturate" / "completions" / "stats-0.json").read_text())
     assert written["finish_reasons"] == {"length": 3, "stop": 6}
-    assert written["reported_cost"] == pytest.approx(0.0045)
     assert written["error_counts"] == {}
     assert written["rows_per_sec"] == stats.rows_per_sec
 
 
-def test_pump_without_usage_or_choices_omits_tok_s_and_keeps_cost_none(stub, tmp_path, caplog):
+def test_pump_without_usage_or_choices_omits_tok_s(stub, tmp_path, caplog):
     stub.body_for = lambda req: {"text": f"transcribed {req['clip']}"}
     data = [{"id": f"c{i}", "clip": i} for i in range(6)]
     stats = pump(
@@ -205,17 +161,15 @@ def test_pump_without_usage_or_choices_omits_tok_s_and_keeps_cost_none(stub, tmp
 
     assert stats.rows_processed == 6
     assert (stats.prompt_tokens, stats.completion_tokens) == (0, 0)
-    assert stats.reported_cost is None
     assert stats.finish_reasons == {}
     assert not any(h.startswith("TRUNCATED:") for h in stats.hints)
     done_lines = [rec.message for rec in caplog.records if rec.message.startswith("done: ")]
     assert len(done_lines) == 1
     assert "rows/s" in done_lines[0]
     assert "tok/s" not in done_lines[0]
-    assert "reported cost" not in done_lines[0]
 
 
-def test_parse_failure_preserves_usage_cost_and_finish_reason(stub, tmp_path):
+def test_parse_failure_preserves_usage_and_finish_reason(stub, tmp_path):
     def body_for(req: dict) -> dict:
         idx = int(req["messages"][0]["content"])
         return {
@@ -226,7 +180,7 @@ def test_parse_failure_preserves_usage_cost_and_finish_reason(stub, tmp_path):
                     "finish_reason": "length" if idx == 1 else "stop",
                 }
             ],
-            "usage": {"prompt_tokens": 11, "completion_tokens": 22, "cost": 0.001},
+            "usage": {"prompt_tokens": 11, "completion_tokens": 22},
         }
 
     stub.latency_s = 0.01
@@ -235,7 +189,6 @@ def test_parse_failure_preserves_usage_cost_and_finish_reason(stub, tmp_path):
     def flaky_parse(row: dict, body: dict):
         # Mutating body["usage"] inside parse must not affect accounting either.
         body["usage"]["prompt_tokens"] = 999999
-        body["usage"]["cost"] = 999.0
         if row["id"] == "1":
             raise ValueError("bad json inside content")
         if row["id"] == "2":
@@ -255,10 +208,9 @@ def test_parse_failure_preserves_usage_cost_and_finish_reason(stub, tmp_path):
     )
 
     assert (stats.rows_processed, stats.rows_failed) == (3, 2)
-    # All 5 rows received a 200 response, so all 5 count toward tokens, cost, and finish_reasons.
+    # All 5 rows received a 200 response, so all 5 count toward tokens and finish_reasons.
     assert stats.prompt_tokens == 5 * 11
     assert stats.completion_tokens == 5 * 22
-    assert stats.reported_cost == pytest.approx(5 * 0.001)
     assert stats.finish_reasons == {"stop": 4, "length": 1}
     assert any(h.startswith("TRUNCATED: 1 completion stopped") for h in stats.hints)
     assert stats.error_counts == {"client: ValueError": 1, "client: TypeError": 1}

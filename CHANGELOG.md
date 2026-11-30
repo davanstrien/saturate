@@ -53,6 +53,9 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
 - `_Writer` now syncs its quiet-buffer flush clock to `ParquetSink.buffered_since()` after each
   batch, preventing spurious early timer flushes of tiny buffers right after a size-triggered
   `flush_every` flush.
+- `Auto` (`cut_for_backpressure`) no longer ratchets down by 1/8 per cut when server capacity
+  drops below a previously recorded ceiling; after one 1/8 step below a ceiling while holding,
+  continued backpressure now halves the window instead of taking 10+ consecutive backpressure cuts.
 
 ## [0.3.3] - 2026-11-27
 

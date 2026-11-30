@@ -594,6 +594,58 @@ def test_re_meeting_a_known_ceiling_steps_under_it():
     assert (ctrl.last_reason, new) == ("cut:bp", 49)
 
 
+def test_continued_backpressure_after_stepping_under_a_ceiling_halves():
+    """#122: after stepping an eighth below a ceiling while holding (56 -> 49), continued
+    backpressure means real capacity dropped: the next cuts halve (49 -> 24 -> 12) instead of
+    ratcheting down by 1/8 per cut."""
+    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    limit = ceiling_at_64(ctrl)
+    traj, _ = climb(ctrl, limit, 100, knee(512), latency_s=1.0)
+    assert traj[-1] == 56
+    limit = ctrl.decide(healthy(56, backpressure=64, latency_s=1.0), 56)
+    assert (ctrl.last_reason, limit) == ("cut:bp", 49)
+    # drain settling cooldown while backpressure continues at 49
+    for _ in range(5):
+        limit = ctrl.decide(healthy(limit, backpressure=limit, latency_s=1.0), limit)
+        if ctrl.last_reason == "cut:bp":
+            break
+    assert (ctrl.last_reason, limit) == ("cut:bp", 24)
+    for _ in range(5):
+        limit = ctrl.decide(healthy(limit, backpressure=limit, latency_s=1.0), limit)
+        if ctrl.last_reason == "cut:bp":
+            break
+    assert (ctrl.last_reason, limit) == ("cut:bp", 12)
+
+
+def test_probing_up_into_a_stepped_ceiling_steps_back_instead_of_halving():
+    """When a ceiling has stepped=True (after 56 -> 49), a later upward trial climbing back into
+    [_below(ceiling), ceiling) still steps back to origin rather than halving, and a clean
+    BP_CEILING_RELEASE_S clears `stepped` on `seen_ceiling`."""
+    ctrl = Auto(target_waiting=8, initial=64, step=STEP, seed=0)
+    limit = ceiling_at_64(ctrl)
+    traj, _ = climb(ctrl, limit, 100, knee(512), latency_s=1.0)
+    assert traj[-1] == 56
+    limit = ctrl.decide(healthy(56, backpressure=64, latency_s=1.0), 56)
+    assert (ctrl.last_reason, limit) == ("cut:bp", 49) and ctrl.state.ceiling is not None
+    assert ctrl.state.ceiling.stepped is True
+
+    # A queue cut drops below 49, then a trial:up climbs back to 49 (< ceiling.limit=56) and hits BP:
+    # probing_up keeps it from halving 49 -> 24.
+    traj, _ = climb(ctrl, limit, 10, knee(512), latency_s=1.0)  # settle cooldown
+    dropped = ctrl.decide(healthy(traj[-1], waiting=30, latency_s=1.0), traj[-1])
+    assert ctrl.last_reason == "cut:queue" and dropped < 49
+    _, probed, _, _ = climb_until(ctrl, dropped, "trial:up", knee(512), latency_s=1.0)
+    assert probed == 49  # capped at _below(56)
+    back = ctrl.decide(healthy(probed, backpressure=probed, latency_s=1.0), probed)
+    assert (ctrl.last_reason, back) == ("cut:bp", dropped)
+
+    # Running cleanly past BP_CEILING_RELEASE_S releases ceiling with stepped=False on seen_ceiling
+    ticks = int(BP_CEILING_RELEASE_S / TICK_S)
+    traj, _ = climb(ctrl, back, ticks + 5, knee(512), latency_s=1.0)
+    assert ctrl.state.ceiling is None and ctrl.state.seen_ceiling is not None
+    assert ctrl.state.seen_ceiling.stepped is False
+
+
 def test_a_ceiling_is_released_after_the_release_time():
     """With no backpressure for BP_CEILING_RELEASE_S, growth past the old ceiling resumes, and
     meeting that same limit again steps under it rather than halving."""

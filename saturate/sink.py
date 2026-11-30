@@ -435,6 +435,7 @@ class ParquetSink:
             return
         name = f"part-{int(time.time() * 1000)}-{self._seq:06d}-{uuid.uuid4().hex[:8]}.parquet"
         self._seq += 1
+        pinned_schema: pa.Schema | None = None
         if self._declared is not None:  # declared mode: exact frame — missing fields null, extras raise
             extra = set()
             for r in self._buf:
@@ -455,10 +456,9 @@ class ParquetSink:
             if pa.types.is_null(table.schema.field("error").type):  # error is required: pin to string
                 i = table.schema.get_field_index("error")
                 table = table.set_column(i, pa.field("error", pa.string()), table["error"].cast(pa.string()))
-            # pin seen columns at first sight; pinned columns already conform, so the unify
-            # only ever appends new columns and new struct fields — a pinned type never moves,
-            # since retyping only the NEW part would break multi-part reads
-            schema = self._pin(
+            # compute the next pin without mutating self._schema yet: a failed write must not
+            # leave unlanded columns pinned on the sink
+            schema = without_untyped_schema(
                 table.schema if self._schema is None else pa.unify_schemas([self._schema, table.schema])
             )
             # every part carries the FULL pinned schema — absent or all-null columns become
@@ -469,6 +469,7 @@ class ParquetSink:
                 if f.name not in table.schema.names:
                     table = table.append_column(f, pa.nulls(len(table), type=f.type))
             table = cast_columns(table.select(schema.names), schema).cast(schema)
+            pinned_schema = schema
         target = self._hf_target()
         if target is not None:
             self._write_hf_flush(target, name, table)
@@ -479,6 +480,8 @@ class ParquetSink:
                 self._write(f"{self.root}/{MANIFEST_DIR}/ids-{name}", table.select(["id", "error"]))
             except Exception as e:
                 log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
+        if pinned_schema is not None:
+            self._pin(pinned_schema)
         self.rows_written += len(self._buf)
         self._buf.clear()
         self._buf_schema = None

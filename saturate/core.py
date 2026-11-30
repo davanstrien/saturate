@@ -448,19 +448,22 @@ class AdaptiveClient:
         endpoint: str,
         window: Fixed | Auto | None = None,
         headers: dict | None = None,
-        read_timeout: float = 1800.0,
+        read_timeout: float | None = 1800.0,
         signal_source: str = "auto",
         on_tick: Callable[[Tick], None] | None = None,
         retry_budget_s: float | None = None,
-        timeouts: dict[str, float] | None = None,
+        timeouts: dict[str, float | None] | None = None,
         proxy: str | bool | None = None,
     ):
         self.base = endpoint.rstrip("/")
         # a row's attempts share one wall-clock budget; it must hold a retry of a long request,
         # so by default it grows with the read timeout (300 s floor: 3600 s at the default 1800)
-        self.retry_budget_s = (
-            retry_budget_s if retry_budget_s is not None else max(transport.RETRY_BUDGET_S, 2 * read_timeout)
-        )
+        if retry_budget_s is not None:
+            self.retry_budget_s = retry_budget_s
+        elif read_timeout is None:
+            raise ValueError("AdaptiveClient requires retry_budget_s when read_timeout is None")
+        else:
+            self.retry_budget_s = max(transport.RETRY_BUDGET_S, 2 * read_timeout)
         unknown = set(timeouts or {}) - {"connect", "write", "pool"}
         if unknown:
             raise ValueError(

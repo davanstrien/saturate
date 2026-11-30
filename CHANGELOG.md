@@ -26,6 +26,13 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   `KeyboardInterrupt` arrives during the 30 s graceful `SIGTERM` wait.
 - `multipart()` now sends one form field per item for `list` and `tuple` values in `data`
   (restoring pre-0.3 `httpx` behaviour instead of serialising `str(value)`).
+- `Timeouts.capped(math.inf)` and retry sends with `retry_budget_s=math.inf` no longer pass
+  `inf` to `aiohttp` (which raised `OverflowError` on the first retry when `read_timeout=None`
+  or `0`).
+- `AdaptiveClient(read_timeout=None)` now raises `ValueError` asking for `retry_budget_s`
+  (matching `pump()`) instead of a bare `TypeError`.
+- `ParquetSink.flush()` now commits the updated dynamic schema pin only after the part write
+  succeeds.
 
 ## [0.3.4] - 2026-11-30
 

@@ -25,9 +25,16 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   allow non-`/health` health paths (such as `/healthz` or `/livez`) and `GET` trial probes (such as
   `GET /v1/models` with `ready_accept=` / `accept=lambda r: r.status_code == 200`) instead of
   hard-coding `/health` and `POST`.
+- `SINK-BOUND` hint in `advise_input()` when at least 30% of ticks are bound by the writer,
+  reporting the share of the run stalled on the sink and suggesting larger `flush_every` or a
+  bucket / local output.
 
 ### Changed
 
+- `ParquetSink` flushes to `hf://buckets/...` now upload part and manifest together via a single
+  `HfApi.batch_bucket_files()` call (~4× faster per flush than two `HfFileSystem` writes), and
+  flushes to `hf://datasets/...` land both files in a single `HfApi.create_commit()` call instead
+  of two commits.
 - The run-end `done:` log line now reports `rows/s`, omits `tok/s` when no tokens were reported
   (for example Whisper transcription or pooling routes), and says `final window N` instead of
   `window settled at N`.
@@ -41,6 +48,9 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   returns a non-dict, so paid tokens from failed parses are no longer dropped from `Stats`.
 - `wait_for_health()` now raises `http.client.InvalidURL` immediately on a malformed endpoint
   instead of swallowing it and polling until `timeout_s`.
+- `_Writer` now syncs its quiet-buffer flush clock to `ParquetSink.buffered_since()` after each
+  batch, preventing spurious early timer flushes of tiny buffers right after a size-triggered
+  `flush_every` flush.
 
 ## [0.3.3] - 2026-11-27
 

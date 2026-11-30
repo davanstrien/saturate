@@ -199,6 +199,7 @@ def ticks(verdict, n, stage_s=0.0, ok=0, bp=0, prep_n=0, t0=0.0, lag=0.0):
             "prep_n": prep_n,
             "prep_s": stage_s if verdict == "prep" else 0.0,
             "source_s": stage_s if verdict == "source" else 0.0,
+            "sink_s": stage_s if verdict == "sink" else 0.0,
             "loop_lag_s": lag,
         }
         for i in range(n)
@@ -264,6 +265,20 @@ def test_advisor_skips_source_and_prep_hints_on_tiny_smoke_runs():
     # LOOP-BOUND does not require completed rows
     (loop_hint,) = advise_input(ticks("loop", 4, lag=1.5))
     assert loop_hint.startswith("LOOP-BOUND:")
+
+
+def test_advisor_names_a_slow_sink():
+    run = ticks("sink", 4, stage_s=1.5) + ticks("engine", 4, t0=8.0)  # 6 s of sink wait over a 16 s run
+    (hint,) = advise_input(run)
+    assert hint == (
+        "SINK-BOUND: the writer stalled admission for 38% of the run; raise flush_every, "
+        "or, if writing to a dataset repo, use a bucket (hf://buckets/...) or local disk instead"
+    )
+    assert advise_input(ticks("sink", 2, stage_s=1.5) + ticks("engine", 8, t0=4.0)) == []  # 20% < 30%
+    assert advise_input(ticks("sink", 2, stage_s=1.5)) == []  # under three ticks: too short to diagnose
+    # Exactly at the 30% threshold (3 of 10 ticks), with no completed rows required
+    (boundary_hint,) = advise_input(ticks("sink", 3, stage_s=1.0) + ticks("engine", 7, t0=6.0))
+    assert boundary_hint.startswith("SINK-BOUND:")
 
 
 class _EchoClient:

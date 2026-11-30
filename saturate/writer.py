@@ -42,6 +42,7 @@ class SinkHooks:
     write_stats: Callable[[Shard, str], None] | None  # the run's Stats as JSON
     write_marker: Callable[[Shard], None] | None  # the shard is complete
     telemetry_every_ticks: int
+    buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
 
 
 def sink_hooks(sink: Sink) -> SinkHooks:
@@ -54,6 +55,7 @@ def sink_hooks(sink: Sink) -> SinkHooks:
         write_stats=getattr(sink, "write_stats", None),
         write_marker=getattr(sink, "write_marker", None),
         telemetry_every_ticks=max(1, getattr(sink, "telemetry_every_ticks", 30)),
+        buffered_since=getattr(sink, "buffered_since", None),
     )
 
 
@@ -161,7 +163,6 @@ class _Writer:
         self._next_row: asyncio.Future | None = None  # a get waiting for the next row
         self._ended = False  # drain said there are no more rows
         self._run_failed = False
-        self._appended_since_flush = 0
         self._oldest_unflushed: float | None = None  # monotonic time of the oldest row not yet flushed
         self._demoted_before = getattr(sink, "rows_demoted", 0)
 
@@ -193,7 +194,7 @@ class _Writer:
                     continue
                 if batch:
                     await self._call(self._append, batch)
-                elif self._appended_since_flush:  # the oldest buffered row reached the interval
+                elif self._oldest_unflushed is not None:  # the oldest buffered row reached the interval
                     await self._call(self._flush)
         finally:
             if self._next_row is not None:
@@ -252,11 +253,13 @@ class _Writer:
             self._oldest_unflushed = time.monotonic()
         for done in batch:
             self.sink.append(_record(done, self.hooks.probe, self.stats))
-        self._appended_since_flush += len(batch)
+        if self.hooks.buffered_since is not None:
+            # ParquetSink can flush internally on flush_every during append(): mirror its real
+            # buffer clock so the quiet-buffer timer does not fire early on a freshly emptied buffer.
+            self._oldest_unflushed = self.hooks.buffered_since()
 
     def _flush(self) -> None:
         self.sink.flush()
-        self._appended_since_flush = 0
         self._oldest_unflushed = None
 
     def _finish(self) -> None:

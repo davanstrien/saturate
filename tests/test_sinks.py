@@ -305,6 +305,24 @@ def test_dynamic_type_change_becomes_error_row_at_flush(tmp_path):
         assert pq.read_schema(part).field("score").type == pa.int64()
 
 
+def test_failed_dynamic_flush_does_not_pin_unlanded_schema(tmp_path, monkeypatch):
+    """If a dynamic ParquetSink flush fails to write, self._schema / self._pinned must stay
+    unchanged so an unlanded batch cannot poison later writes on the same sink."""
+    from saturate import ParquetSink
+
+    sink = ParquetSink(str(tmp_path), flush_every=10)
+    sink.append({"id": "a", "score": 1, "error": None})
+    assert sink._schema is None
+
+    def fail_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sink, "_write", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        sink.flush()
+    assert sink._schema is None and sink._pinned == {} and sink.rows_written == 0
+
+
 def test_dynamic_type_conflict_becomes_error_row_under_drain(tmp_path):
     """Under drain, a row whose type conflicts with the pinned dynamic schema becomes a
     durable error row: probe() checks the pinned types before the row is buffered, not only

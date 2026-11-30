@@ -102,3 +102,39 @@ def test_a_phase_of_0_or_none_leaves_no_total_limit(phases):
     timeouts = Timeouts(**phases)
     assert timeouts.for_aiohttp().total is None
     assert timeouts.capped(5.0).for_aiohttp().total == 15.0  # a capped retry still has a total
+    assert timeouts.capped(math.inf) == timeouts
+    assert timeouts.capped(math.inf).for_aiohttp().total is None
+
+
+def test_infinite_retry_budget_with_no_read_timeout_retries_cleanly(tmp_path, monkeypatch):
+    """pump(read_timeout=None, retry_budget_s=math.inf) must not hand inf to aiohttp on retry."""
+    import saturate.transport as transport
+
+    monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.01)
+    seen = 0
+
+    def fail_first(body):
+        nonlocal seen
+        seen += 1
+        return 503 if seen == 1 else 200
+
+    with StubServer(status_for=fail_first) as stub:
+        stats = call(
+            tmp_path / "out",
+            endpoint=stub.endpoint,
+            rows=2,
+            read_timeout=None,
+            retry_budget_s=math.inf,
+        )
+    assert (stats.rows_processed, stats.rows_failed, stats.retries) == (2, 0, 1)
+
+
+def test_adaptive_client_requires_retry_budget_when_read_timeout_is_none():
+    """AdaptiveClient matches pump(): read_timeout=None needs an explicit retry_budget_s
+    instead of crashing with TypeError on 2 * None."""
+    from saturate import AdaptiveClient
+
+    with pytest.raises(ValueError, match="retry_budget_s when read_timeout is None"):
+        AdaptiveClient("http://localhost:8000/v1", read_timeout=None)
+    client = AdaptiveClient("http://localhost:8000/v1", read_timeout=None, retry_budget_s=60.0)
+    assert client.retry_budget_s == 60.0

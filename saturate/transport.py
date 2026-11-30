@@ -294,7 +294,7 @@ async def _send(client: HttpClient, url: str, req: Request, retry: bool, left: f
     timeouts and wall-clock are capped to what is left of the row's budget; a first attempt
     gets the client's full windows (long generations are legitimate)."""
     form = multipart(req.data, req.files or {}) if req.kind == "multipart" else None
-    if retry and RETRY_ACTIVE:
+    if retry and RETRY_ACTIVE and not math.isinf(left):
         capped = client.timeouts.capped(left)
         return await asyncio.wait_for(client.post(url, json=req.json, form=form, timeouts=capped), left)
     return await client.post(url, json=req.json, form=form)

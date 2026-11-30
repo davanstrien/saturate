@@ -13,6 +13,7 @@ import dataclasses
 import functools
 import io
 import json as jsonlib
+import math
 import os
 import urllib.request
 from collections.abc import Mapping
@@ -52,7 +53,10 @@ class Timeouts:
     write: float | None = 30.0
 
     def capped(self, cap: float) -> Timeouts:
-        """Each phase limited to `cap` seconds, a phase without a limit included."""
+        """Each phase limited to `cap` seconds, a phase without a limit included. An infinite
+        `cap` leaves every phase untouched (aiohttp raises OverflowError on `inf`)."""
+        if math.isinf(cap):
+            return self
 
         def phase(limit: float | None) -> float:
             return cap if limit is None or limit == 0 else min(limit, cap)

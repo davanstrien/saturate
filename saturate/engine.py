@@ -187,6 +187,7 @@ class Engine:
             pgid = os.getpgid(self.proc.pid)
         except ProcessLookupError:
             pgid = self.proc.pid
+        interrupted: BaseException | None = None
         if self.proc.poll() is None:
             log.info("engine: stopping the server; shutdown may produce engine error logs")
             try:
@@ -199,17 +200,28 @@ class Engine:
                     os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-        self.proc.wait()  # reap the leader so a zombie can't hold the group open below
-        for _ in range(50):  # the GROUP is the teardown unit: a leader that exited on
-            try:  # SIGTERM can leave children behind; kill and confirm they're gone
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                return  # group empty: teardown verified
-            time.sleep(0.1)
-        log.warning(
-            f"engine: process group {pgid} still has members after SIGKILL sweep; "
-            "usually zombies waiting for PID 1 to reap them, which are harmless"
-        )
+            except BaseException as e:
+                # a second Ctrl-C during the graceful SIGTERM wait must still kill the group
+                interrupted = e
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        try:
+            self.proc.wait()  # reap the leader so a zombie can't hold the group open below
+            for _ in range(50):  # the GROUP is the teardown unit: a leader that exited on
+                try:  # SIGTERM can leave children behind; kill and confirm they're gone
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return  # group empty: teardown verified
+                time.sleep(0.1)
+            log.warning(
+                f"engine: process group {pgid} still has members after SIGKILL sweep; "
+                "usually zombies waiting for PID 1 to reap them, which are harmless"
+            )
+        finally:
+            if interrupted is not None:
+                raise interrupted
 
 
 def _port_in_use(port: int) -> bool:

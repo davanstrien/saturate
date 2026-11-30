@@ -17,6 +17,13 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   `/v1/responses`, Anthropic's `/v1/messages`, and Flide's `/v1/systemone` populate
   `Stats.prompt_tokens`, `Stats.completion_tokens`, `tokens_per_sec`, and controller `tok_s`.
 
+### Fixed
+
+- `Engine.__exit__()` now still `SIGKILL`s and reaps the server process group if a second
+  `KeyboardInterrupt` arrives during the 30 s graceful `SIGTERM` wait.
+- `multipart()` now sends one form field per item for `list` and `tuple` values in `data`
+  (restoring pre-0.3 `httpx` behaviour instead of serialising `str(value)`).
+
 ## [0.3.4] - 2026-11-30
 
 Faster single-call `hf://` flushes (`batch_bucket_files` for buckets, single-commit `create_commit`

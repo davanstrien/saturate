@@ -186,6 +186,30 @@ def test_a_multipart_form_carries_its_fields_and_files():
     assert b'name="model"' in body and b'filename="page.png"' in body and b"PNGDATA" in body
 
 
+def test_a_multipart_form_expands_list_and_tuple_values():
+    """List and tuple form values send one field per item rather than stringifying the sequence."""
+
+    async def ok(writer):
+        writer.write(OK)
+        await writer.drain()
+
+    async def go():
+        async with RawServer(ok) as server, HttpClient() as client:
+            form = multipart(
+                {"formats": ["markdown", "json"], "tags": ("a", "b"), "empty": [], "single": "ok"},
+                {"file": ("page.png", b"PNG", "image/png")},
+            )
+            await client.post(f"{server.url}/v1/upload", form=form)
+            return server.received[0]
+
+    body = run(go())
+    assert body.count(b'name="formats"') == 2
+    assert b"markdown" in body and b"json" in body and b"['markdown'" not in body
+    assert body.count(b'name="tags"') == 2
+    assert b'name="empty"' not in body
+    assert body.count(b'name="single"') == 1
+
+
 def test_a_boot_check_reads_an_error_status_as_a_reply():
     async def not_found(writer):
         writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")

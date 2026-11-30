@@ -88,6 +88,30 @@ def test_group_members_killed_when_leader_exits():
         os.killpg(eng.proc.pid, 0)  # the child is gone too
 
 
+def test_keyboard_interrupt_during_sigterm_wait_still_sigkills_group(monkeypatch):
+    """A second Ctrl-C during the 30 s graceful SIGTERM wait must still SIGKILL and reap
+    the process group instead of leaving the server orphaned."""
+    import subprocess
+
+    cmd = ["sh", "-c", "trap '' TERM; sleep 60"]
+    eng = Engine(model="x", cmd=cmd, boot_timeout=5, port=59995)
+    proc = subprocess.Popen(cmd, start_new_session=True, stdout=2)
+    eng.proc = proc
+    real_wait = proc.wait
+
+    def interrupt_on_graceful_wait(timeout=None):
+        if timeout == 30:
+            raise KeyboardInterrupt
+        return real_wait(timeout=timeout)
+
+    monkeypatch.setattr(proc, "wait", interrupt_on_graceful_wait)
+    with pytest.raises(KeyboardInterrupt):
+        eng.__exit__(None, None, None)
+    assert proc.poll() is not None  # reaped, not orphaned
+    with pytest.raises(ProcessLookupError):
+        os.killpg(proc.pid, 0)  # whole group gone
+
+
 def test_a_port_already_in_use_is_refused_before_anything_is_spawned():
     """Another server on the port would answer the readiness checks for this one (a stale
     vLLM from an earlier run), and the run would talk to it."""

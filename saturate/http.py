@@ -234,12 +234,17 @@ def resendable(files: Mapping) -> bool:
 
 
 def multipart(data: Mapping | None, files: Mapping) -> aiohttp.FormData:
-    """Form fields and files as one multipart body. A file is bytes or a file object, or a
+    """Form fields and files as one multipart body. A list or tuple form value sends one field
+    per item (matching httpx/requests). A file is bytes or a file object, or a
     (filename, file[, content type]) tuple. A BytesIO is sent whole and a seekable file from its
     start, wherever either was left (a BytesIO just written to sits at its end)."""
     form = aiohttp.FormData()
     for name, value in (data or {}).items():
-        form.add_field(name, str(value))
+        if isinstance(value, list | tuple):
+            for item in value:
+                form.add_field(name, str(item))
+        else:
+            form.add_field(name, str(value))
     for name, value in files.items():
         filename, fileobj, content_type = _file_parts(name, value)
         if getattr(fileobj, "seekable", lambda: False)():

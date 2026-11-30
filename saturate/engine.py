@@ -187,29 +187,43 @@ class Engine:
             pgid = os.getpgid(self.proc.pid)
         except ProcessLookupError:
             pgid = self.proc.pid
+        interrupted: BaseException | None = None
         if self.proc.poll() is None:
             log.info("engine: stopping the server; shutdown may produce engine error logs")
             try:
                 os.killpg(pgid, signal.SIGTERM)
                 self.proc.wait(timeout=30)
-            except ProcessLookupError:
-                pass  # the group exited between poll() and the signal: that is teardown
+            except (ProcessLookupError, PermissionError):
+                # the group exited between poll() and the signal (macOS raises EPERM on an
+                # unreaped zombie leader); wait() and the sweep below finish teardown
+                pass
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
-        self.proc.wait()  # reap the leader so a zombie can't hold the group open below
-        for _ in range(50):  # the GROUP is the teardown unit: a leader that exited on
-            try:  # SIGTERM can leave children behind; kill and confirm they're gone
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                return  # group empty: teardown verified
-            time.sleep(0.1)
-        log.warning(
-            f"engine: process group {pgid} still has members after SIGKILL sweep; "
-            "usually zombies waiting for PID 1 to reap them, which are harmless"
-        )
+            except BaseException as e:
+                # a second Ctrl-C during the graceful SIGTERM wait must still kill the group
+                interrupted = e
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        try:
+            self.proc.wait()  # reap the leader so a zombie can't hold the group open below
+            for _ in range(50):  # the GROUP is the teardown unit: a leader that exited on
+                try:  # SIGTERM can leave children behind; kill and confirm they're gone
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return  # group empty: teardown verified
+                time.sleep(0.1)
+            log.warning(
+                f"engine: process group {pgid} still has members after SIGKILL sweep; "
+                "usually zombies waiting for PID 1 to reap them, which are harmless"
+            )
+        finally:
+            if interrupted is not None:
+                raise interrupted
 
 
 def _port_in_use(port: int) -> bool:

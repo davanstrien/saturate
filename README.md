@@ -1,17 +1,18 @@
 # saturate
 
-**Data → model → nicer data.** Run every row of a dataset — or every file in a bucket —
-through a model: OCR a corpus of page scans, embed 10M texts, classify, extract,
+**Data → model → nicer data.** A Python library for crash-safe, self-tuning batch inference
+against any OpenAI-compatible endpoint. Run every row of a dataset — or every file in a
+bucket — through a model: OCR a corpus of page scans, embed 10M texts, classify, extract,
 translate, synthesize. What comes out is a dataset (resumable parquet you can publish),
-not a pile of responses. Any OpenAI-compatible endpoint in the middle.
+not a pile of responses.
 
-You point it at an endpoint you control — a vLLM server you just started, a SGLang Job,
-TEI, an Inference Endpoint — and give it two functions: one that turns a row into a
-request, one that turns a response into output columns. It handles everything between:
-how many requests to keep in flight (congestion-aware, like TCP — it finds the endpoint's
-sustainable throughput and holds it there; you never pick a concurrency number), retries,
-crash-safe output, and resume. Killing it at any point is fine. Re-running the same
-command is always safe.
+Point it at a server you run (vLLM, SGLang, llama.cpp, TEI), an Inference Endpoint, or a
+hosted OpenAI-compatible API (HF Inference Providers, OpenAI, …), and give it two functions:
+one that turns a row into a request, one that turns a response into output columns. It
+handles everything between: how many requests to keep in flight (congestion-aware, like TCP
+— it finds the endpoint's sustainable throughput and holds it there; you never pick a
+concurrency number), retries, crash-safe output, and resume. Killing it at any point is
+fine. Re-running the same command is always safe.
 
 ```bash
 uv pip install 'saturate[hf]'   # or: pip install 'saturate[hf]'
@@ -19,6 +20,11 @@ uv pip install 'saturate[hf]'   # or: pip install 'saturate[hf]'
 
 The `[hf]` extra adds `huggingface_hub` and `datasets`, for `hf://` outputs and `dataset_rows`.
 Plain `saturate` works with your own iterables and local output.
+
+Jump to: [Quickstart](#quickstart-one-model-one-job-one-dataset) ·
+[Hosted APIs (no GPU)](#hosted-apis) ·
+[What you get](#what-you-get) · [Scaling](#scaling-fan-out-to-storage) ·
+[Other routes](#other-routes) · [Composable layer](#the-composable-layer-for-building-on-top)
 
 > **Experimental.** The API and behaviour can change in any 0.x release, often with no
 > deprecation period. Pin an exact version (`saturate==0.3.3`) if you rely on how it behaves
@@ -56,8 +62,9 @@ with Engine(MODEL, engine="vllm") as endpoint:  # needs a GPU and `vllm` on PATH
 print(stats.rows_processed, stats.tokens_per_sec)
 ```
 
-`pump()` is a plain blocking call. Already have a server running? Skip `Engine` and pass its URL:
-`endpoint="http://localhost:8000/v1"`.
+`pump()` is a plain blocking call. Already have a server running — or want to try it with no GPU
+against a hosted API (HF Inference Providers, OpenAI, …)? Skip `Engine` and pass its URL directly
+(`endpoint="http://localhost:8000/v1"` or see [Hosted APIs](#hosted-apis)).
 
 The runnable version is
 [examples/quickstart.py](https://github.com/davanstrien/saturate/blob/main/examples/quickstart.py)
@@ -72,13 +79,14 @@ What a run prints (a 20-page OCR smoke run on HF Jobs, LightOnOCR-2-1B on an A10
 
 ```
 [pump] engine: vllm serve lightonai/LightOnOCR-2-1B --port 8000 --max-model-len 8192 …
-[pump] engine ready (health x3 + trial 404)
+[pump] engine ready (health x3 + trial 200)
 [pump] done: 20 ok, 0 failed, 0.54 rows/s, 1507.9 tok/s, final window 32
 ```
 
 The *window* is the limit on requests in flight. At the end of a run saturate can also print
-an *advisor* line when it measured that something other than the model limited throughput — slow input, slow
-request preparation, or a server cap — with what to change.
+an *advisor* line when it measured that something other than the model limited throughput —
+slow input, slow request preparation, slow sink writes, a server cap, or responses truncated
+at `max_tokens` — with what to change.
 
 Output is append-only parquet, read back with `read_output` (or `load_dataset`, given a
 `schema=`); a failed row is a durable *error row*, not a gap (see [What you get](#what-you-get)).
@@ -210,11 +218,11 @@ image, array) needs one of the id options above, or load the column undecoded (`
 
 ### Choosing the output path
 
-Parts stream incrementally to `hf://datasets/…` and `hf://buckets/…` alike, but dataset repos
-are git-backed — every flush is a commit, so several shards flushing concurrently means commit
-contention — while buckets are object storage with no commit path. Rule of thumb: buckets
-while a multi-shard run is hot, dataset repos for single-writer runs and as the final publish
-target.
+Parts stream incrementally to `hf://datasets/…` and `hf://buckets/…` alike (each flush lands part
+and manifest together — one batch upload on buckets, one commit on dataset repos). Dataset repos
+are git-backed, so several shards flushing concurrently means commit contention, while buckets are
+object storage with no commit path. Rule of thumb: buckets while a multi-shard or high-throughput
+run is hot, dataset repos for single-writer runs and as the final publish target.
 
 ## About `Engine` (an optional helper)
 
@@ -230,47 +238,9 @@ acceptance is **alive-only**: any response below 500, including 404, counts, bec
 proves the API path parses requests. To gate readiness on your actual workload, pass
 `ready_route=`/`ready_payload=` (or `ready_method="GET"` for a GET route such as `/models`)
 and `ready_accept=lambda r: r.status_code == 200`. For servers whose health endpoint is not
-`/health` (such as `/healthz` or `/livez`), pass `health_route=`.
-
-### Lab: keep the engine's compile cache in a Bucket
-
-Lab helpers: not part of the contract; may change or be removed in any release, without
-deprecation.
-
-`saturate.labs.compile_cache` keeps vLLM's or SGLang's start-up caches (compiled graphs,
-Triton and FlashInfer kernels, autotune results) as one archive in a Bucket, so the next Job
-on the same model, engine version and GPU can reuse them:
-
-```python
-from saturate.labs.compile_cache import compile_cache
-
-with compile_cache(engine="vllm", model=MODEL) as cache:
-    with Engine(MODEL, engine="vllm") as endpoint:
-        cache.save()  # keep the boot's compiled kernels even if pump() fails later
-        pump(...)
-print(cache.report.to_json())  # what was restored, refused, new, saved; errors as text
-```
-
-The short form keeps the archive in `hf://buckets/<you>/compile-cache` (`<you>` from the
-token) under `default_key(engine, model)`: the engine, the model, the GPUs and the engine
-version installed. The long form names both, e.g. to add the image to the key (coarse on
-purpose; the engine checks its own hashes):
-`compile_cache("hf://buckets/<you>/jobs-cache", engine="vllm", key=default_key("vllm", MODEL, image=IMAGE))`.
-
-It restores the archive before the engine starts (so it goes outside `Engine`; any server
-works, and `cache.restore()` / `cache.save()` / `cache.close()` do the same without a with
-block). It uploads a new archive only when a cache file is new or changed size; whether the
-engine reuses a restored file is the engine's own decision. `skip={"deep_gemm"}` leaves a group of
-folders out (groups: `compile`, `triton`, `flashinfer`, `deep_gemm`, and `jit` for SGLang).
-The CUDA driver's PTX cache is not archived: restoring it gave no measured gain and it grew
-the archive on every run. Archives measured 25–120 MB; the warm runs that saved found
-nothing new or one changed file.
-Each engine version gets its own archive; delete old ones by hand (`hf buckets rm`), which is
-also how to start cold again. One writer per key at a time: the last save wins, with a
-warning. A failed download or upload is logged and recorded, never raised, and an archive that
-could not be read is never replaced. It needs `saturate[hf]` and a token that can write to the
-bucket. The archive holds code (`.py`, `.so`, cubins) that the engine runs: keep it in your
-own private bucket.
+`/health` (such as `/healthz` or `/livez`), pass `health_route=`. On HF Jobs, see
+[Lab: compile cache in a Bucket](#lab-keep-the-engines-compile-cache-in-a-bucket) to reuse
+vLLM/SGLang startup caches across runs.
 
 ## The composable layer (for building on top)
 
@@ -450,11 +420,11 @@ Each tick of the telemetry names the bottleneck as `bound_by`: `engine`, `source
 `sink` (the output fell behind), or `loop` (`parse` or other work blocked the event loop).
 Read it to find which side to scale before you change anything.
 
-## Hosted APIs (HF Inference Providers, OpenAI, …)
+## Hosted APIs
 
-Pass your bearer token through `headers=` and set `signal_source="none"` to skip the
-startup engine probe and `/metrics` scrapes (`signal_source="auto"` also stays quiet on a 404
-from `/metrics`):
+Works with HF Inference Providers, OpenAI, OpenRouter, or any OpenAI-compatible API. Pass your
+bearer token through `headers=` and set `signal_source="none"` to skip the startup engine probe
+and `/metrics` scrapes (`signal_source="auto"` also stays quiet on a 404 from `/metrics`):
 
 ```python
 import os
@@ -586,6 +556,46 @@ Everything on disk is specified in [CONTRACT.md](https://github.com/davanstrien/
 manifest sidecar, error rows (a failed row is a durable record, never a gap), the healing
 reader rule, telemetry. Any process that can read parquet and glob a directory can consume
 or resume saturate output without importing saturate.
+
+## Lab: keep the engine's compile cache in a Bucket
+
+Lab helpers: not part of the contract; may change or be removed in any release, without
+deprecation.
+
+`saturate.labs.compile_cache` keeps vLLM's or SGLang's start-up caches (compiled graphs,
+Triton and FlashInfer kernels, autotune results) as one archive in a Bucket, so the next Job
+on the same model, engine version and GPU can reuse them:
+
+```python
+from saturate.labs.compile_cache import compile_cache
+
+with compile_cache(engine="vllm", model=MODEL) as cache:
+    with Engine(MODEL, engine="vllm") as endpoint:
+        cache.save()  # keep the boot's compiled kernels even if pump() fails later
+        pump(...)
+print(cache.report.to_json())  # what was restored, refused, new, saved; errors as text
+```
+
+The short form keeps the archive in `hf://buckets/<you>/compile-cache` (`<you>` from the
+token) under `default_key(engine, model)`: the engine, the model, the GPUs and the engine
+version installed. The long form names both, e.g. to add the image to the key (coarse on
+purpose; the engine checks its own hashes):
+`compile_cache("hf://buckets/<you>/jobs-cache", engine="vllm", key=default_key("vllm", MODEL, image=IMAGE))`.
+
+It restores the archive before the engine starts (so it goes outside `Engine`; any server
+works, and `cache.restore()` / `cache.save()` / `cache.close()` do the same without a with
+block). It uploads a new archive only when a cache file is new or changed size; whether the
+engine reuses a restored file is the engine's own decision. `skip={"deep_gemm"}` leaves a group of
+folders out (groups: `compile`, `triton`, `flashinfer`, `deep_gemm`, and `jit` for SGLang).
+The CUDA driver's PTX cache is not archived: restoring it gave no measured gain and it grew
+the archive on every run. Archives measured 25–120 MB; the warm runs that saved found
+nothing new or one changed file.
+Each engine version gets its own archive; delete old ones by hand (`hf buckets rm`), which is
+also how to start cold again. One writer per key at a time: the last save wins, with a
+warning. A failed download or upload is logged and recorded, never raised, and an archive that
+could not be read is never replaced. It needs `saturate[hf]` and a token that can write to the
+bucket. The archive holds code (`.py`, `.so`, cubins) that the engine runs: keep it in your
+own private bucket.
 
 ## Status
 

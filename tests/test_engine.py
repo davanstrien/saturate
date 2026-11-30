@@ -93,10 +93,15 @@ def test_keyboard_interrupt_during_sigterm_wait_still_sigkills_group(monkeypatch
     the process group instead of leaving the server orphaned."""
     import subprocess
 
-    cmd = ["sh", "-c", "trap '' TERM; sleep 60"]
+    cmd = ["sh", "-c", "trap '' TERM; echo ready; exec sleep 60"]
     eng = Engine(model="x", cmd=cmd, boot_timeout=5, port=59995)
-    proc = subprocess.Popen(cmd, start_new_session=True, stdout=2)
+    proc = subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.PIPE)
     eng.proc = proc
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == b"ready"
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
     real_wait = proc.wait
 
     def interrupt_on_graceful_wait(timeout=None):
@@ -110,6 +115,45 @@ def test_keyboard_interrupt_during_sigterm_wait_still_sigkills_group(monkeypatch
     assert proc.poll() is not None  # reaped, not orphaned
     with pytest.raises(ProcessLookupError):
         os.killpg(proc.pid, 0)  # whole group gone
+
+
+def test_keyboard_interrupt_ignores_macos_zombie_eperm_and_reaps(monkeypatch):
+    """On macOS, killpg on a group whose only remaining member is an unreaped zombie leader
+    raises PermissionError (EPERM). __exit__ must still reap and propagate KeyboardInterrupt."""
+    import signal
+
+    import saturate.engine as engmod
+
+    reaped = False
+
+    class DummyProc:
+        pid = 42424
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            nonlocal reaped
+            if timeout == 30:
+                raise KeyboardInterrupt
+            reaped = True
+            return 0
+
+    def fake_killpg(pgid, sig):
+        if sig == signal.SIGTERM:
+            return None
+        if not reaped:
+            raise PermissionError(1, "Operation not permitted")
+        raise ProcessLookupError
+
+    monkeypatch.setattr(engmod.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(engmod.os, "killpg", fake_killpg)
+
+    eng = Engine(model="x", cmd=["true"], boot_timeout=5, port=59994)
+    monkeypatch.setattr(eng, "proc", DummyProc())
+    with pytest.raises(KeyboardInterrupt):
+        eng.__exit__(None, None, None)
+    assert reaped
 
 
 def test_a_port_already_in_use_is_refused_before_anything_is_spawned():

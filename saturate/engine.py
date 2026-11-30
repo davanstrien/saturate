@@ -193,19 +193,21 @@ class Engine:
             try:
                 os.killpg(pgid, signal.SIGTERM)
                 self.proc.wait(timeout=30)
-            except ProcessLookupError:
-                pass  # the group exited between poll() and the signal: that is teardown
+            except (ProcessLookupError, PermissionError):
+                # the group exited between poll() and the signal (macOS raises EPERM on an
+                # unreaped zombie leader); wait() and the sweep below finish teardown
+                pass
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
             except BaseException as e:
                 # a second Ctrl-C during the graceful SIGTERM wait must still kill the group
                 interrupted = e
                 try:
                     os.killpg(pgid, signal.SIGKILL)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     pass
         try:
             self.proc.wait()  # reap the leader so a zombie can't hold the group open below

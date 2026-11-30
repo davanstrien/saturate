@@ -31,6 +31,10 @@ class Stats:
     cut_reasons: dict[str, int] = dataclasses.field(default_factory=dict)
     # ticks per bottleneck verdict (CONTRACT §6)
     bound_by: dict[str, int] = dataclasses.field(default_factory=dict)
+    # counts of choices[*].finish_reason across responses that reported them (chat/completions)
+    finish_reasons: dict[str, int] = dataclasses.field(default_factory=dict)
+    # failed rows grouped by error class; sums to rows_failed
+    error_counts: dict[str, int] = dataclasses.field(default_factory=dict)
 
     @property
     def rows_unaccounted(self) -> int:
@@ -44,7 +48,12 @@ class Stats:
         total = self.prompt_tokens + self.completion_tokens
         return round(total / self.elapsed_s, 1) if self.elapsed_s else 0.0
 
+    @property
+    def rows_per_sec(self) -> float:
+        return round(self.rows_processed / self.elapsed_s, 2) if self.elapsed_s else 0.0
+
     def to_json(self) -> str:
         d = dataclasses.asdict(self)
         d["tokens_per_sec"] = self.tokens_per_sec
+        d["rows_per_sec"] = self.rows_per_sec
         return json.dumps(d)

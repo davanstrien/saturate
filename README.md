@@ -68,12 +68,12 @@ hf jobs uv run --image vllm/vllm-openai:v0.22.1 --flavor a10g-small \
     --secrets HF_TOKEN examples/quickstart.py
 ```
 
-What a run prints (a 10-page OCR smoke run on HF Jobs, LightOnOCR-2-1B on an A10G):
+What a run prints (a 20-page OCR smoke run on HF Jobs, LightOnOCR-2-1B on an A10G):
 
 ```
 [pump] engine: vllm serve lightonai/LightOnOCR-2-1B --port 8000 --max-model-len 8192 …
 [pump] engine ready (health x3 + trial 404)
-[pump] done: 10 ok, 0 failed, 1461.0 tok/s, window settled at 8
+[pump] done: 20 ok, 0 failed, 0.54 rows/s, 1507.9 tok/s, final window 32
 ```
 
 The *window* is the limit on requests in flight. At the end of a run saturate can also print
@@ -449,6 +449,39 @@ with ProcessPoolExecutor(8, mp_context=multiprocessing.get_context("spawn")) as 
 Each tick of the telemetry names the bottleneck as `bound_by`: `engine`, `source`, `prep`,
 `sink` (the output fell behind), or `loop` (`parse` or other work blocked the event loop).
 Read it to find which side to scale before you change anything.
+
+## Hosted APIs (HF Inference Providers, OpenAI, …)
+
+Pass your bearer token through `headers=` and set `signal_source="none"` to skip the
+startup engine probe and `/metrics` scrapes (`signal_source="auto"` also stays quiet on a 404
+from `/metrics`):
+
+```python
+import os
+
+from saturate import Auto, dataset_rows, pump
+
+MODEL = "meta-llama/Llama-3.2-3B-Instruct"
+
+stats = pump(
+    dataset_rows("databricks/databricks-dolly-15k", columns=["instruction"], limit=100),
+    to_request=lambda row: {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": row["instruction"]}],
+        "max_tokens": 128,
+    },
+    parse=lambda row, body: {
+        "instruction": row["instruction"],
+        "response": body["choices"][0]["message"]["content"],
+    },
+    endpoint="https://router.huggingface.co/v1",
+    output="out",
+    headers={"Authorization": f"Bearer {os.environ['HF_TOKEN']}"},
+    window=Auto(initial=16, max_limit=64),
+    signal_source="none",
+)
+print(stats.rows_per_sec, stats.finish_reasons)
+```
 
 ## Other routes
 

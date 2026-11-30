@@ -327,6 +327,18 @@ def usage_tokens(body: dict) -> tuple[int, int]:
     return _count(usage.get("prompt_tokens")), _count(usage.get("completion_tokens"))
 
 
+def finish_reasons(body: dict) -> tuple[str, ...]:
+    """Non-empty `finish_reason` strings reported on `choices` (chat/completions routes)."""
+    choices = body.get("choices")
+    if not isinstance(choices, list):
+        return ()
+    return tuple(
+        reason
+        for choice in choices
+        if isinstance(choice, dict) and isinstance((reason := choice.get("finish_reason")), str) and reason
+    )
+
+
 def _count(value) -> int:
     """A token count as a non-negative int; a float (3.0) counts, anything else is 0."""
     if isinstance(value, bool) or not isinstance(value, int | float):

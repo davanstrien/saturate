@@ -379,6 +379,19 @@ async def _periodic_telemetry(
             await writer  # never two writers on one file, even when exiting on error
 
 
+def _done_line(stats: Stats) -> str:
+    """Human-facing one-line summary logged at the end of pump()."""
+    parts = [
+        f"{stats.rows_processed} ok",
+        f"{stats.rows_failed} failed",
+        f"{stats.rows_per_sec} rows/s",
+    ]
+    if stats.prompt_tokens or stats.completion_tokens:
+        parts.append(f"{stats.tokens_per_sec} tok/s")
+    parts.append(f"final window {stats.final_limit}")
+    return "done: " + ", ".join(parts)
+
+
 async def _pump(
     rows,
     to_request,
@@ -465,6 +478,13 @@ async def _pump(
             "only record is an error; once the cause is fixed, re-run with "
             "retry_errors=True to retry them"
         )
+    truncated = stats.finish_reasons.get("length", 0)
+    if truncated:
+        noun = "completion" if truncated == 1 else "completions"
+        stats.hints.append(
+            f"TRUNCATED: {truncated} {noun} stopped with finish_reason='length' "
+            "(hit max_tokens); ignore if intentional, otherwise raise max_tokens or check for output loops"
+        )
     for h in stats.hints:
         log.info(f"advisor: {h}")
     if hooks.write_stats is not None:  # console-facing exact summary (CONTRACT §5)
@@ -485,10 +505,7 @@ async def _pump(
             "skipped (the default id is a content hash: identical rows share it; to keep repeats, "
             "give each its own id, e.g. id_fn=lambda row: f\"{row['prompt_id']}-{row['sample']}\")"
         )
-    log.info(
-        f"done: {stats.rows_processed} ok, {stats.rows_failed} failed, "
-        f"{stats.tokens_per_sec} tok/s, window settled at {stats.final_limit}"
-    )
+    log.info(_done_line(stats))
     if agent_mode():
         print(stats.to_json(), flush=True)  # data on stdout, one line
         log.info("Hint: re-run the same command to resume — it is always safe.")

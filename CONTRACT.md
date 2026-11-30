@@ -234,10 +234,13 @@ caller has configured no logging handler, printed to stderr; a handler the calle
 stdout is the caller's choice. Stats keys (frozen, same additive
 rule): `rows_total`, `rows_done_prior`, `rows_errored_prior`, `rows_processed`, `rows_failed`, `rows_deduped`, `prompt_tokens`,
 `completion_tokens`, `elapsed_s`, `final_limit`, `input_bound`, `breaker_opens`, `retries`, `hints`,
-`tokens_per_sec`, `cut_reasons` (window reductions counted by telemetry `reason`, e.g.
+`tokens_per_sec`, `rows_per_sec` (successful rows per elapsed second), `cut_reasons` (window reductions counted by telemetry `reason`, e.g.
 `{"cut:bp": 1, "cut:stall": 2}`; empty when the window never shrank), `bound_by` (ticks per
 telemetry `bound_by` verdict, e.g. `{"engine": 40, "prep": 3}`; inconclusive ticks are not
-counted). `input_bound` is true when any tick's `input_bound` was true.
+counted), `finish_reasons` (counts of `choices[*].finish_reason` across responses that reported
+them; empty on routes without choices), `error_counts` (failed rows grouped by error class, e.g.
+`{"http 400": 3, "client: ValueError": 2, "schema": 1}`; sums to `rows_failed`; the class labels are
+advisory and not frozen). `input_bound` is true when any tick's `input_bound` was true.
 
 ## 8. Non-guarantees
 

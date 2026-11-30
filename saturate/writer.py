@@ -272,10 +272,47 @@ class _Writer:
             _count_demoted(self.sink, self._demoted_before, self.stats)
 
 
+def error_class(error: str) -> str:
+    """Group a row's diagnostic error string into a short failure class for Stats.error_counts."""
+    if error.startswith("http "):
+        parts = error.removeprefix("http ").split(":", 1)[0].split()
+        code = parts[0] if parts else ""
+        if code.isdigit():
+            if error.startswith(f"http {code}: response is not a JSON object:"):
+                return f"http {code} (not json)"
+            return f"http {code}"
+        return "http"
+    if error.startswith(("transport: ", "client: ")):
+        prefix, rest = error.split(": ", 1)
+        name = rest.split(":", 1)[0].strip()
+        return f"{prefix}: {name}" if name else prefix
+    if error.startswith("parse output not storable:"):
+        return "schema"
+    if error == "retry budget exhausted":
+        return "retry budget exhausted"
+    if error.startswith("request has ") and "admits at once" in error:
+        return "engine limit"
+    return "other"
+
+
+def _record_usage(done: Done, stats: Stats) -> None:
+    """Add tokens and finish reasons from a received response to `stats`."""
+    prompt, completion = usage_tokens({"usage": done.usage})
+    stats.prompt_tokens += prompt
+    stats.completion_tokens += completion
+    for reason in done.finish_reasons:
+        stats.finish_reasons[reason] = stats.finish_reasons.get(reason, 0) + 1
+
+
 def _record(done: Done, probe, stats: Stats) -> dict:
     """The record one finished row leaves in the sink, with its counts added to `stats`."""
+    # tokens and finish reasons were spent on any response the server returned,
+    # even when parse() raised or the sink rejected the output
+    _record_usage(done, stats)
     if done.error is not None:
         stats.rows_failed += 1
+        kind = error_class(done.error)
+        stats.error_counts[kind] = stats.error_counts.get(kind, 0) + 1
         return {"id": done.id, "error": done.error}
     assert done.out is not None  # a row without an error has an output
     # id/error are reserved columns and ALWAYS win over parse output —
@@ -286,14 +323,12 @@ def _record(done: Done, probe, stats: Stats) -> dict:
             probe(rec)  # a bad value must become an error row, not a flush crash
         except UNSTORABLE as e:
             rec = error_row(done.id, e)
-    # tokens were spent even when the sink rejects the output
-    prompt, completion = usage_tokens({"usage": done.usage})
-    stats.prompt_tokens += prompt
-    stats.completion_tokens += completion
     if rec["error"] is None:
         stats.rows_processed += 1
     else:
         stats.rows_failed += 1
+        kind = error_class(str(rec["error"]))
+        stats.error_counts[kind] = stats.error_counts.get(kind, 0) + 1
     return rec
 
 
@@ -301,5 +336,7 @@ def _count_demoted(sink: Sink, demoted_before: int, stats: Stats) -> None:
     """Rows a flush demoted landed as error rows, not successes. Capped at what this drain
     counted: rows buffered before it started were never in these stats."""
     demoted = min(getattr(sink, "rows_demoted", 0) - demoted_before, stats.rows_processed)
-    stats.rows_processed -= demoted
-    stats.rows_failed += demoted
+    if demoted > 0:
+        stats.rows_processed -= demoted
+        stats.rows_failed += demoted
+        stats.error_counts["schema"] = stats.error_counts.get("schema", 0) + demoted

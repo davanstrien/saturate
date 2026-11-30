@@ -19,6 +19,9 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
 
 ### Fixed
 
+- `Auto.settle()` now keeps `stall_armed` armed across a trial `revert` (while cuts still disarm
+  it), so a server that hangs right after a reverted trial still fires `cut:stall` once settling
+  drains instead of waiting out `read_timeout` (#123).
 - `Engine.__exit__()` now still `SIGKILL`s and reaps the server process group if a second
   `KeyboardInterrupt` arrives during the 30 s graceful `SIGTERM` wait.
 - `multipart()` now sends one form field per item for `list` and `tuple` values in `data`

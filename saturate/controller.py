@@ -270,7 +270,7 @@ class Auto:
        preemptions (vLLM; SGLang's retractions), a preemption this tick: halve.
     4. cut:stall — window full and nothing completing for `stall_ticks` ticks, or 3x the
        latency when known, whichever is longer: halve. Once per episode: the next needs a
-       completion after the last change has drained.
+       completion after the last cut has drained (a trial revert keeps stall armed).
     5. hold:input_bound — the source, not the engine, is starving admission.
     6. cut:queue — engine queue above target (waiting > hi): step down by the excess, at least
        `step`, at most half the window (the queue may hold other clients' requests). Not before
@@ -389,8 +389,10 @@ class Auto:
         floor = self.stall_ticks * _tick(obs)
         return floor if obs.latency_s is None else max(floor, 3 * obs.latency_s)
 
-    def settle(self, state: State, obs: Obs, then: Steady) -> State:
-        """Enter Settling: hold for max(2 ticks, the latency), 3 ticks if it is unknown."""
+    def settle(self, state: State, obs: Obs, then: Steady, *, disarm_stall: bool = True) -> State:
+        """Enter Settling: hold for max(2 ticks, the latency), 3 ticks if it is unknown. Cuts
+        disarm `stall_armed` (one cut per episode); a trial revert keeps it armed so a hang right
+        after reverting still fires `cut:stall` once settling drains."""
         tick = _tick(obs)
         latency = obs.latency_s if obs.latency_s is not None else state.latency_s
         hold = 3 * tick if latency is None else max(2 * tick, latency)
@@ -399,7 +401,7 @@ class Auto:
             phase=Settling(state.clock, state.clock + hold, then),
             samples=(),
             silent_s=0.0,
-            stall_armed=False,
+            stall_armed=False if disarm_stall else state.stall_armed,
         )
 
     def cut(
@@ -637,7 +639,7 @@ def judge_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
         steady = Steady() if up else Steady(move=trial.move, anchor=trial.ref)
         return limit, "hold:kept", replace(state, phase=steady, samples=())
     then = Steady(backoff=min(auto.MAX_BACKOFF, trial.backoff * 2), move=trial.move + 1)
-    return auto.clamp(state, trial.origin), "revert", auto.settle(state, obs, then)
+    return auto.clamp(state, trial.origin), "revert", auto.settle(state, obs, then, disarm_stall=False)
 
 
 def open_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:

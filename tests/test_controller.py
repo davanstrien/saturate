@@ -191,20 +191,36 @@ def test_hang_immediately_after_trial_revert_still_cuts_for_stall():
     assert "cut:stall" not in reasons2 and traj2 == [20] * 10, (traj2, reasons2)
 
 
-def test_trial_revert_followed_by_slow_completions_does_not_spuriously_stall():
-    """Keeping stall_armed across a revert still respects Settling + 3x latency patience."""
-    ctrl = Auto(target_waiting=8, initial=40, step=STEP)
-    limit = open_trial(ctrl, 40, healthy(40, tok_s=4000.0, latency_s=10.0, waiting=0))
-    flat = healthy(limit, successes=40, tok_s=4000.0, latency_s=10.0, waiting=0)
-    # 10 s latency at widen=2 -> trial settles after 2 * 2 * 10 = 40 s (20 ticks)
-    traj, reasons = drive(ctrl, limit, [flat] * 25)
-    assert "revert" in reasons and traj[-1] == 40, (traj, reasons)
-    # 10 s latency => Settling lasts 10 s (5 ticks) and stall patience is 30 s (15 ticks) after that.
-    # 10 quiet ticks followed by a completion must not fire cut:stall.
+def test_trial_revert_respects_settling_plus_latency_patience_boundary():
+    """Keeping stall_armed across a revert still respects Settling + 3x latency patience:
+    19 quiet ticks (5 settling + 14 silent) hold at 40, and the 20th quiet tick fires cut:stall."""
+
+    def reverted_ctrl() -> Auto:
+        ctrl = Auto(target_waiting=8, initial=40, step=STEP)
+        limit = open_trial(ctrl, 40, healthy(40, tok_s=4000.0, latency_s=10.0, waiting=0))
+        flat = healthy(limit, successes=40, tok_s=4000.0, latency_s=10.0, waiting=0)
+        for _ in range(30):
+            limit = ctrl.decide(flat, limit)
+            if ctrl.last_reason == "revert":
+                assert limit == 40
+                return ctrl
+        raise AssertionError("trial did not revert")
+
     quiet = healthy(40, successes=0, tok_s=0.0, latency_s=10.0, waiting=0)
     ok = healthy(40, successes=10, tok_s=1000.0, latency_s=10.0, waiting=0)
-    traj, reasons = drive(ctrl, 40, [quiet] * 10 + [ok])
+
+    # 10 s latency => 5 Settling ticks (10 s) + 15 patience ticks (30 s) = cut on tick 20.
+    # 19 quiet ticks followed by a completion must not fire cut:stall.
+    traj, reasons = drive(reverted_ctrl(), 40, [quiet] * 19 + [ok])
     assert "cut:stall" not in reasons and traj[-1] == 40, (traj, reasons)
+    assert reasons[:5] == ["hold:cooldown"] * 5, reasons
+
+    # One more quiet tick instead of a completion crosses the boundary and cuts on tick 20.
+    traj2, reasons2 = drive(reverted_ctrl(), 40, [quiet] * 20)
+    assert "cut:stall" not in reasons2[:19] and reasons2[19] == "cut:stall" and traj2[19] == 20, (
+        traj2,
+        reasons2,
+    )
 
 
 # --- backpressure -----------------------------------------------------------

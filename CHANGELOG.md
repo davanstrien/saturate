@@ -17,6 +17,12 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   `/v1/responses`, Anthropic's `/v1/messages`, and Flide's `/v1/systemone` populate
   `Stats.prompt_tokens`, `Stats.completion_tokens`, `tokens_per_sec`, and controller `tok_s`.
 
+### Fixed
+
+- `Auto.settle()` now keeps `stall_armed` armed across a trial `revert` (while cuts still disarm
+  it), so a server that hangs right after a reverted trial still fires `cut:stall` once settling
+  drains instead of waiting out `read_timeout` (#123).
+
 ## [0.3.4] - 2026-11-30
 
 Faster single-call `hf://` flushes (`batch_bucket_files` for buckets, single-commit `create_commit`

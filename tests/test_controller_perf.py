@@ -101,6 +101,21 @@ def test_a_hosted_api_limit_that_rises_mid_run_is_found():
     assert sum(shares) / len(shares) >= 0.85 and min(shares) >= 0.72, shares
 
 
+def test_a_hosted_api_limit_that_drops_mid_run_halves_quickly():
+    """#122: when the rate limit drops from 100 to 25 at tick 300, Auto halves down below 25
+    within a few cuts instead of ratcheting 1/8 per cut over dozens of ticks."""
+    ticks_to_under = []
+    tail_failed = []
+    for seed in SEEDS:
+        ticks = run(Auto(seed=seed), hosted(100, seed), 600, then=(300, hosted(25, seed)))
+        tail = ticks[300:]
+        first_under = next((i for i, t in enumerate(tail) if t.limit <= 25), len(tail))
+        ticks_to_under.append(first_under)
+        tail_failed.append(failed_share(tail))
+    assert max(ticks_to_under) <= 15, ticks_to_under
+    assert sum(tail_failed) / len(tail_failed) <= 0.09, tail_failed
+
+
 @given(
     cap=st.integers(2, 400),
     initial=st.integers(2, 512),

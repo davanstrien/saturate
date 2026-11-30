@@ -149,10 +149,13 @@ class Settling:
 @dataclass(frozen=True)
 class Ceiling:
     """The lowest window that met backpressure, at clock `met`; released BP_CEILING_RELEASE_S
-    later, because a provider's limit can rise."""
+    later, because a provider's limit can rise. `stepped` marks a ceiling set by a 1/8
+    backpressure step below a ceiling while holding, so continued backpressure halves instead
+    of ratcheting down by 1/8 per cut when capacity drops."""
 
     limit: int
     met: float
+    stepped: bool = False
 
 
 @dataclass(frozen=True)
@@ -258,7 +261,9 @@ class Auto:
     2. cut:bp — backpressure (429/timeout/5xx) on at least `bp_frac` of this tick's outcomes:
        halve, and remember the window as a ceiling; growth then stops an eighth under it. A
        share, not any event: one row that always fails is not overload. At a ceiling met
-       before (this one, or one released earlier), step just under it instead of halving.
+       before (this one, or one released earlier), step just under it instead of halving —
+       unless the previous cut already stepped below a ceiling while holding and backpressure
+       continues, in which case halve (capacity dropped).
        A ceiling is released after BP_CEILING_RELEASE_S, because a provider's limit can rise;
        the first move past it then goes at most an eighth past it, never x2 or x4.
     3. cut:kv — KV high with a low (or absent) prefix-hit rate and, where the engine counts
@@ -467,7 +472,7 @@ def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> State:
         since = obs.preempts - state.preempts if state.preempts is not None else 0
         state = replace(state, preempts=obs.preempts, preempted=since if since >= 0 else 1)
     if state.ceiling is not None and state.clock - state.ceiling.met >= BP_CEILING_RELEASE_S:
-        state = replace(state, ceiling=None, seen_ceiling=state.ceiling)  # a provider's limit can rise
+        state = replace(state, ceiling=None, seen_ceiling=replace(state.ceiling, stepped=False))
     if isinstance(state.phase, Trial):
         # the latency at the trial's start, or the first one seen if none was known then; not a
         # later one, which an overshooting trial inflates with its own queueing
@@ -590,12 +595,19 @@ def always(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
 
 
 def cut_for_backpressure(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
-    """Remember the window as a ceiling. At a ceiling met before, step just under it; on fresh
-    overload, halve."""
+    """Remember the window as a ceiling. At a ceiling met before, step just under it — unless
+    the previous cut already stepped below a ceiling while holding and backpressure continues
+    (capacity dropped); on fresh overload, halve."""
     known = state.ceiling or state.seen_ceiling
-    at_known = known is not None and _below(known.limit) <= limit <= _above(known.limit)
+    probing_up = isinstance(state.phase, Trial) and limit > state.phase.origin
+    at_known = (
+        known is not None
+        and _below(known.limit) <= limit <= _above(known.limit)
+        and (probing_up or limit >= known.limit or not known.stepped)
+    )
+    stepped = at_known and not probing_up and known is not None and limit < known.limit
     lowest = min(limit, state.ceiling.limit) if state.ceiling is not None else limit
-    state = replace(state, ceiling=Ceiling(lowest, state.clock))
+    state = replace(state, ceiling=Ceiling(lowest, state.clock, stepped=stepped))
     new = _below(limit) if at_known else limit // 2
     return auto.cut(state, obs, limit, new, "cut:bp")
 

@@ -118,6 +118,11 @@ SHIFTS = [
         dict(curve=[(1024, 400.0)], cap=1024, rate_limit=200),
     ),
     (
+        "hosted, 429 limit 100 -> 25",
+        dict(curve=[(1024, 400.0)], cap=1024, rate_limit=100),
+        dict(curve=[(1024, 400.0)], cap=1024, rate_limit=25),
+    ),
+    (
         "blind sglang-like, prompts twice as long",
         dict(curve=SGLANG_LIKE, cap=256),
         dict(curve=[(x, y / 2) for x, y in SGLANG_LIKE], cap=256, tokens_per_row=200.0),

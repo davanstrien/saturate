@@ -6,9 +6,15 @@ All notable changes to saturate are listed here. The format follows
 
 saturate is experimental. Before 1.0, any minor release (0.x) can change the API, the
 defaults or the output layout, often with no deprecation period. Pin an exact version
-(for example `saturate==0.3.3`) if you depend on current behaviour.
+(for example `saturate==0.3.4`) if you depend on current behaviour.
 
-## [Unreleased]
+## [0.3.4] - 2026-11-30
+
+Faster single-call `hf://` flushes (`batch_bucket_files` for buckets, single-commit `create_commit`
+for dataset repos), hosted-API run stats (`rows_per_sec`, `finish_reasons`, `error_counts`),
+customizable `Engine` readiness routes, and controller/writer correctness fixes (`#122`,
+quiet-buffer flush timer, orphan-manifest safety). Nothing changes in the output layout or in
+`pump()`'s arguments.
 
 ### Added
 

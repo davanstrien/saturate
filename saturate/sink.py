@@ -65,13 +65,20 @@ class Resumable(Protocol):
 
 class Sink(Resumable, Protocol):
     """What a run needs from an output: the ids it holds, and somewhere to put a record. Anything
-    with these three methods is a sink. The optional extras (probe, begin_run, write_telemetry,
-    write_stats, write_marker and two settings) are read in one place,
+    with these three methods is a sink. The optional extras (probe, buffered_since, begin_run,
+    write_telemetry, write_stats, write_marker and two settings) are read in one place,
     saturate.writer.sink_hooks()."""
 
     def append(self, record: dict, /) -> None: ...
 
     def flush(self) -> None: ...
+
+
+def _parquet_bytes(table: pa.Table) -> bytes:
+    """Serialize `table` to zstd-compressed Parquet bytes in memory."""
+    buf = pa.BufferOutputStream()
+    pq.write_table(table, buf, compression="zstd")
+    return buf.getvalue().to_pybytes()
 
 
 def _list_parts(fs, root: str) -> list[str]:
@@ -108,12 +115,21 @@ class ParquetSink:
         protos = set(proto) if isinstance(proto, (tuple, list)) else {proto}
         local = "file" in protos
         self._local = local
-        # a flush writes two objects (a part and its manifest): ~1 s per write on hf://, and
-        # 10-row local flushes capped a fast run (embeddings) at ~1,100 rows/s. Outputs flush
-        # by size or age: 1000 rows, or the oldest buffered row 10 s old locally (60 s remotely,
-        # where every write is slow), counted from the oldest buffered row whether or not rows
-        # keep arriving (the writer flushes a quiet buffer on the same clock): a crash loses at
-        # most that many seconds of rows, which a resume re-requests.
+        self._hf_fs = False
+        if "hf" in protos:
+            try:
+                from huggingface_hub import HfFileSystem
+
+                self._hf_fs = isinstance(self.fs, HfFileSystem)
+            except ImportError:
+                pass
+        # a flush writes a part and its manifest (one batch upload on hf://buckets, one commit on
+        # hf://datasets, two files elsewhere), and 10-row local flushes capped a fast run
+        # (embeddings) at ~1,100 rows/s. Outputs flush by size or age: 1000 rows, or the oldest
+        # buffered row 10 s old locally (60 s remotely, where every write is slow), counted from
+        # the oldest buffered row whether or not rows keep arriving (the writer flushes a quiet
+        # buffer on the same clock): a crash loses at most that many seconds of rows, which a
+        # resume re-requests.
         # Rows are counted, not bytes: if parse returns large payloads (images), pass a smaller
         # flush_every.
         self.flush_every = flush_every if flush_every is not None else 1000
@@ -230,9 +246,11 @@ class ParquetSink:
 
     def existing_ids(self, retry_errors: bool = False) -> set[str]:
         """Manifest-first, exact: any part lacking its manifest sidecar is
-        scanned individually (kill-safe). retry_errors=True excludes ids whose
-        only record is an error."""
+        scanned individually (kill-safe), and any manifest whose part is absent
+        is ignored so an orphan sidecar can never hide missing rows.
+        retry_errors=True excludes ids whose only record is an error."""
         try:
+            self._parts = _list_parts(self.fs, self.root)  # one listing serves the seed too
             manifests = sorted(
                 self.fs.glob(f"{self.root}/{MANIFEST_DIR}/ids-*.parquet")
                 + self.fs.glob(f"{self.root}/{OLD_MANIFEST_DIR}/ids-*.parquet")
@@ -240,6 +258,11 @@ class ParquetSink:
         except FileNotFoundError:  # an output that does not exist yet (a repo never created)
             self.error_only_ids = set()
             return set()
+        part_names = {p.rsplit("/", 1)[-1] for p in self._parts}
+        orphan = [m for m in manifests if m.rsplit("/", 1)[-1][4:] not in part_names]
+        if orphan:
+            log.warning(f"resume: ignoring {len(orphan)} orphan manifest(s) with no matching part")
+            manifests = [m for m in manifests if m.rsplit("/", 1)[-1][4:] in part_names]
         if len(manifests) > 1000:
             log.info(
                 f"resume: reading {len(manifests)} manifest files "
@@ -247,7 +270,6 @@ class ParquetSink:
             )
         read = self._read_many(manifests)
         covered = {path.rsplit("/", 1)[-1][4:] for path in read}
-        self._parts = _list_parts(self.fs, self.root)  # one listing serves the seed too
         read.update(self._read_many([p for p in self._parts if p.rsplit("/", 1)[-1] not in covered]))
         done: set[str] = set()
         failed: set[str] = set()
@@ -396,6 +418,10 @@ class ParquetSink:
         if self._flush_due():
             self.flush()
 
+    def buffered_since(self) -> float | None:
+        """Monotonic time of the oldest buffered row, or None when the buffer is empty."""
+        return self._buf_since
+
     def _flush_due(self) -> bool:
         """Enough rows buffered, or the oldest buffered row older than the flush interval."""
         if len(self._buf) >= self.flush_every:
@@ -443,16 +469,111 @@ class ParquetSink:
                 if f.name not in table.schema.names:
                     table = table.append_column(f, pa.nulls(len(table), type=f.type))
             table = cast_columns(table.select(schema.names), schema).cast(schema)
-        self._write(f"{self.root}/{name}", table)
-        try:  # manifest second: a crash in between leaves an uncovered part -> scanned
-            self.fs.makedirs(f"{self.root}/{MANIFEST_DIR}", exist_ok=True)
-            self._write(f"{self.root}/{MANIFEST_DIR}/ids-{name}", table.select(["id", "error"]))
-        except Exception as e:
-            log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
+        target = self._hf_target()
+        if target is not None:
+            self._write_hf_flush(target, name, table)
+        else:
+            self._write(f"{self.root}/{name}", table)
+            try:  # manifest second: a crash in between leaves an uncovered part -> scanned
+                self.fs.makedirs(f"{self.root}/{MANIFEST_DIR}", exist_ok=True)
+                self._write(f"{self.root}/{MANIFEST_DIR}/ids-{name}", table.select(["id", "error"]))
+            except Exception as e:
+                log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
         self.rows_written += len(self._buf)
         self._buf.clear()
         self._buf_schema = None
         self._buf_since = None
+
+    def _hf_target(self) -> tuple[str, str, str] | None:
+        """`(kind, repo_id, prefix)` for a real HfFileSystem bucket or dataset root, else None.
+        Explicit `@revision` paths fall back to the generic fsspec writer."""
+        if not self._hf_fs:
+            return None
+        parts = self.root.strip("/").split("/")
+        if len(parts) < 3 or parts[0] not in ("buckets", "datasets") or not parts[1] or not parts[2]:
+            return None
+        if "@" in parts[1] or "@" in parts[2]:
+            return None
+        return parts[0], f"{parts[1]}/{parts[2]}", "/".join(parts[3:])
+
+    def _invalidate_hf_cache(self, name: str) -> None:
+        """Drop cached directory listings for this output's part and manifest paths via the public
+        fsspec API without clearing unrelated Hub inputs on the process-shared HfFileSystem."""
+        try:
+            self.fs.invalidate_cache(f"{self.root}/{MANIFEST_DIR}/ids-{name}")
+        except Exception:
+            self.fs.invalidate_cache()
+
+    def _write_hf_flush(
+        self, target: tuple[str, str, str], name: str, table: pa.Table, attempts: int = 4
+    ) -> None:
+        """Land part + manifest in one Hub call: `batch_bucket_files` for buckets (avoids fsspec
+        temp files, per-file metadata checks, and the second round-trip) and `create_commit` for
+        dataset repos (one commit instead of two). Because both files travel together, a flush
+        failure raises after retries rather than continuing without a manifest."""
+        from huggingface_hub import CommitOperationAdd, HfApi
+
+        kind, repo_id, prefix = target
+        api = HfApi()
+        part_key = f"{prefix}/{name}" if prefix else name
+        man_key = f"{prefix}/{MANIFEST_DIR}/ids-{name}" if prefix else f"{MANIFEST_DIR}/ids-{name}"
+        part_bytes = _parquet_bytes(table)
+        man_bytes = _parquet_bytes(table.select(["id", "error"]))
+
+        if kind == "buckets":
+            try:
+                for i in range(attempts):
+                    if i:
+                        time.sleep(2 ** (i - 1))
+                    try:
+                        api.batch_bucket_files(
+                            repo_id,
+                            add=[(part_bytes, part_key), (man_bytes, man_key)],
+                        )
+                        self._invalidate_hf_cache(name)
+                        return
+                    except Exception as e:
+                        if i + 1 == attempts:
+                            raise
+                        log.warning(
+                            f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{name}: {e}"
+                        )
+            except BaseException:
+                # batch_bucket_files is non-transactional: clean up best-effort on failure
+                # (existing_ids() also ignores any manifest whose part is missing).
+                try:
+                    api.batch_bucket_files(repo_id, delete=[man_key, part_key])
+                except Exception as cleanup_err:
+                    log.warning(f"cleanup of {man_key} after failed flush also failed: {cleanup_err}")
+                self._invalidate_hf_cache(name)
+                raise
+
+        try:
+            for i in range(attempts):
+                if i:
+                    time.sleep(2 ** (i - 1))
+                try:
+                    # fresh CommitOperationAdd objects per attempt: huggingface_hub mutates internal
+                    # upload-state fields on them during create_commit()
+                    ops = [
+                        CommitOperationAdd(path_in_repo=part_key, path_or_fileobj=part_bytes),
+                        CommitOperationAdd(path_in_repo=man_key, path_or_fileobj=man_bytes),
+                    ]
+                    api.create_commit(
+                        repo_id=repo_id,
+                        repo_type="dataset",
+                        operations=ops,
+                        commit_message=f"saturate: flush {name}",
+                    )
+                    self._invalidate_hf_cache(name)
+                    return
+                except Exception as e:
+                    if i + 1 == attempts:
+                        raise
+                    log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{name}: {e}")
+        except BaseException:
+            self._invalidate_hf_cache(name)
+            raise
 
     def _write(self, path: str, table: pa.Table, attempts: int = 4) -> None:
         """Write one parquet file. A remote write can fail transiently (a 503, a reset); failing

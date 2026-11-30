@@ -929,10 +929,24 @@ def test_existing_ids_warns_on_many_manifest_files(tmp_path, caplog):
     mdir.mkdir(parents=True)
     table = pa.Table.from_pylist([{"id": "x", "error": None}])
     for i in range(1001):
+        (tmp_path / f"part-{i:05d}.parquet").touch()
         pq.write_table(table, mdir / f"ids-part-{i:05d}.parquet")
     assert ParquetSink(str(tmp_path)).existing_ids() == {"x"}
     err = caplog.text
     assert "resume: reading 1001 manifest files" in err and "flush_every" in err
+
+
+def test_existing_ids_ignores_orphan_manifest_without_part(tmp_path, caplog):
+    """A manifest sidecar whose part file is absent (e.g. from a non-transactional bucket batch
+    killed mid-apply) must not hide those ids from resume."""
+    from saturate import ParquetSink
+
+    sink = ParquetSink(str(tmp_path), flush_every=1)
+    sink.append({"id": "durable", "text": "ok", "error": None})
+    orphan = tmp_path / "__saturate" / "manifest" / "ids-part-9999999999999-000001-deadbeef.parquet"
+    pq.write_table(pa.Table.from_pylist([{"id": "lost-row", "error": None}]), orphan)
+    assert ParquetSink(str(tmp_path)).existing_ids() == {"durable"}
+    assert "ignoring 1 orphan manifest" in caplog.text
 
 
 def test_struct_field_first_seen_null_fills_in_later(tmp_path):
@@ -1656,3 +1670,279 @@ def test_a_remote_style_output_round_trips(tmp_path):
     assert fs.glob(f"{root}/__saturate/manifest/ids-*.parquet")
     assert fs.glob(f"{root}/__saturate/telemetry/telemetry-*.jsonl")
     assert ParquetSink(out).existing_ids() == {"r0"}
+
+
+def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
+    """hf://buckets flushes upload part + manifest in one batch_bucket_files() call using
+    in-memory parquet bytes and invalidate the HfFileSystem cache."""
+    import huggingface_hub
+
+    from saturate import ParquetSink
+
+    batch_calls = []
+
+    class FakeApi:
+        def create_bucket(self, repo, **kw):
+            pass
+
+        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
+            batch_calls.append((bucket_id, add, delete))
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    invalidated: list[str | None] = []
+    for uri, expected_prefix in (
+        ("hf://buckets/owner/buck", ""),
+        ("hf://buckets/owner/buck/runs/out", "runs/out/"),
+    ):
+        batch_calls.clear()
+        sink = ParquetSink(uri, flush_every=2)
+        monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+        monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: invalidated.append(path))
+        monkeypatch.setattr(
+            sink.fs, "open", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not use fs.open"))
+        )
+        invalidated.clear()
+        sink.append({"id": "r0", "text": "a", "error": None})
+        sink.append({"id": "r1", "text": None, "error": "http 400"})
+        assert len(batch_calls) == 1
+        bucket_id, add, delete = batch_calls[0]
+        assert bucket_id == "owner/buck" and delete is None and len(add) == 2
+        (part_bytes, part_key), (man_bytes, man_key) = add
+        assert part_key.startswith(f"{expected_prefix}part-") and part_key.endswith(".parquet")
+        part_name = part_key.rsplit("/", 1)[-1]
+        assert man_key == f"{expected_prefix}__saturate/manifest/ids-{part_name}"
+        part_table = pq.read_table(pa.BufferReader(part_bytes))
+        man_table = pq.read_table(pa.BufferReader(man_bytes))
+        assert part_table.to_pylist() == [
+            {"id": "r0", "text": "a", "error": None},
+            {"id": "r1", "text": None, "error": "http 400"},
+        ]
+        assert man_table.column_names == ["id", "error"]
+        assert man_table.to_pylist() == [{"id": "r0", "error": None}, {"id": "r1", "error": "http 400"}]
+        assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"]
+        assert sink.rows_written == 2
+
+
+def test_hf_bucket_flush_retries_and_cleans_up_on_failure(monkeypatch, caplog):
+    """Transient bucket batch errors retry under the same keys; a persistent failure or
+    non-Exception interrupt (including during retry backoff) best-effort deletes
+    [man_key, part_key] and preserves the buffered rows."""
+    import huggingface_hub
+
+    import saturate.sink as sink_mod
+    from saturate import ParquetSink
+
+    monkeypatch.setattr(sink_mod.time, "sleep", lambda s: None)
+
+    # 1. Transient errors recover on retry without deleting
+    attempts = []
+    deletes = []
+
+    class FlakyBucketApi:
+        def create_bucket(self, repo, **kw):
+            pass
+
+        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
+            if delete is not None:
+                deletes.append((bucket_id, delete))
+                return
+            attempts.append([k for _, k in add or ()])
+            if len(attempts) <= 2:
+                raise OSError("503 Service Unavailable")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FlakyBucketApi)
+    sink = ParquetSink("hf://buckets/owner/buck/out", flush_every=1)
+    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+    sink.append({"id": "r0", "text": "ok", "error": None})
+    assert len(attempts) == 3 and attempts[0] == attempts[1] == attempts[2]
+    assert deletes == [] and sink.rows_written == 1
+
+    # 2. Persistent error exhausts retries, cleans up (even if cleanup fails), preserves buffer
+    attempts.clear()
+    deletes.clear()
+
+    class BrokenBucketApi:
+        def create_bucket(self, repo, **kw):
+            pass
+
+        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
+            if delete is not None:
+                deletes.append((bucket_id, delete))
+                raise OSError("cleanup 503")
+            attempts.append([k for _, k in add or ()])
+            raise OSError("partial batch failure")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", BrokenBucketApi)
+    sink = ParquetSink("hf://buckets/owner/buck/out", flush_every=1)
+    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+    invalidated: list[str | None] = []
+    monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: invalidated.append(path))
+    with pytest.raises(OSError, match="partial batch failure"):
+        sink.append({"id": "r0", "text": "x", "error": None})
+    assert len(attempts) == 4
+    part_key, man_key = attempts[0]
+    part_name = part_key.rsplit("/", 1)[-1]
+    assert deletes == [("owner/buck", [man_key, part_key])]
+    assert "cleanup of" in caplog.text and "cleanup 503" in caplog.text
+    assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"] and sink.rows_written == 0
+    assert len(sink._buf) == 1 and sink.buffered_since() is not None
+
+    # 3. Non-Exception interrupt during retry backoff sleep still cleans up immediately
+    class Interrupted(BaseException):
+        pass
+
+    attempts.clear()
+    deletes.clear()
+
+    class FailThenInterruptSleepApi:
+        def create_bucket(self, repo, **kw):
+            pass
+
+        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
+            if delete is not None:
+                deletes.append((bucket_id, delete))
+                return
+            attempts.append([k for _, k in add or ()])
+            raise OSError("transient 503")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FailThenInterruptSleepApi)
+    monkeypatch.setattr(sink_mod.time, "sleep", lambda s: (_ for _ in ()).throw(Interrupted()))
+    sink = ParquetSink("hf://buckets/owner/buck/out", flush_every=1)
+    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+    with pytest.raises(Interrupted):
+        sink.append({"id": "r0", "text": "x", "error": None})
+    assert len(attempts) == 1
+    assert len(deletes) == 1 and deletes[0][1] == [attempts[0][1], attempts[0][0]]
+
+
+def test_hf_dataset_flush_uses_single_create_commit(monkeypatch):
+    """hf://datasets flushes land part + manifest in one create_commit() call, building fresh
+    CommitOperationAdd instances on retry, invalidating cache, and raising on persistent failure."""
+    import huggingface_hub
+    from huggingface_hub import CommitOperationAdd
+
+    import saturate.sink as sink_mod
+    from saturate import ParquetSink
+
+    monkeypatch.setattr(sink_mod.time, "sleep", lambda s: None)
+    commits = []
+
+    class FlakyDatasetApi:
+        def create_repo(self, repo, **kw):
+            pass
+
+        def create_commit(self, *, repo_id, repo_type, operations, commit_message, **kw):
+            commits.append((repo_id, repo_type, list(operations), commit_message))
+            if len(commits) == 1:
+                raise OSError("429 Too Many Requests")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FlakyDatasetApi)
+    sink = ParquetSink("hf://datasets/owner/ds/data", flush_every=1)
+    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+    invalidated: list[str | None] = []
+    monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: invalidated.append(path))
+    monkeypatch.setattr(
+        sink.fs, "open", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not use fs.open"))
+    )
+    sink.append({"id": "r0", "text": "hello", "error": None})
+    assert len(commits) == 2
+    repo_id, repo_type, ops_first, msg = commits[0]
+    _, _, ops_second, _ = commits[1]
+    assert (repo_id, repo_type) == ("owner/ds", "dataset") and msg.startswith("saturate: flush part-")
+    assert len(ops_second) == 2 and all(isinstance(op, CommitOperationAdd) for op in ops_second)
+    # fresh CommitOperationAdd objects on retry (huggingface_hub mutates internal upload fields)
+    assert ops_first[0] is not ops_second[0] and ops_first[1] is not ops_second[1]
+    assert ops_second[0].path_in_repo.startswith("data/part-")
+    part_name = ops_second[0].path_in_repo.rsplit("/", 1)[-1]
+    assert ops_second[1].path_in_repo == f"data/__saturate/manifest/ids-{part_name}"
+    assert pq.read_table(pa.BufferReader(ops_second[0].path_or_fileobj)).to_pylist() == [
+        {"id": "r0", "text": "hello", "error": None}
+    ]
+    assert pq.read_table(pa.BufferReader(ops_second[1].path_or_fileobj)).to_pylist() == [
+        {"id": "r0", "error": None}
+    ]
+    assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"] and sink.rows_written == 1
+
+    # Persistent failure exhausts retries, invalidates cache (falling back to full clear on error),
+    # and leaves buffer intact
+    commits.clear()
+
+    class BrokenDatasetApi:
+        def create_repo(self, repo, **kw):
+            pass
+
+        def create_commit(self, *, repo_id, repo_type, operations, commit_message, **kw):
+            commits.append(commit_message)
+            raise OSError("503 Service Unavailable")
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", BrokenDatasetApi)
+    sink = ParquetSink("hf://datasets/owner/ds/data", flush_every=1)
+    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+    invalidated.clear()
+
+    def flaky_invalidate(path=None):
+        invalidated.append(path)
+        if path is not None:
+            raise OSError("network down during resolve_path")
+
+    monkeypatch.setattr(sink.fs, "invalidate_cache", flaky_invalidate)
+    with pytest.raises(OSError, match="503 Service Unavailable"):
+        sink.append({"id": "r1", "text": "fail", "error": None})
+    assert len(commits) == 4 and len(invalidated) == 2 and invalidated[1] is None
+    assert len(sink._buf) == 1 and sink.buffered_since() is not None
+
+
+def test_hf_flush_falls_back_on_explicit_revision(monkeypatch):
+    """Explicit @revision dataset paths fall back to the generic _write() path."""
+    import huggingface_hub
+
+    from saturate import ParquetSink
+
+    class DummyApi:
+        def create_repo(self, repo, **kw):
+            pass
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", DummyApi)
+    rev_sink = ParquetSink("hf://datasets/owner/ds@dev/out", flush_every=1)
+    monkeypatch.setattr(rev_sink.fs, "glob", lambda *a, **k: [])
+    assert rev_sink._hf_target() is None
+    written = []
+    monkeypatch.setattr(rev_sink, "_write", lambda path, table: written.append(path))
+    monkeypatch.setattr(rev_sink.fs, "makedirs", lambda *a, **k: None)
+    rev_sink.append({"id": "r0", "error": None})
+    assert len(written) == 2
+
+
+def test_writer_resets_flush_timer_after_size_triggered_flush(tmp_path):
+    """When ParquetSink flushes internally on flush_every, _Writer mirrors its real buffer clock
+    so the quiet-buffer timer does not fire early for a row buffered right after that flush."""
+    import asyncio
+    import time
+
+    from saturate import ParquetSink
+    from saturate.core import Done
+    from saturate.sink import drain
+
+    sink = ParquetSink(str(tmp_path), flush_every=2, flush_interval_s=1.0)
+    events: dict[str, int] = {}
+
+    async def results():
+        yield Done("r0", {}, {"v": 0}, None, {})
+        yield Done("r1", {}, {"v": 1}, None, {})  # size flush writes part 1
+        deadline = time.monotonic() + 2.0
+        while len(list(tmp_path.glob("part-*.parquet"))) < 1 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert len(list(tmp_path.glob("part-*.parquet"))) == 1
+        await asyncio.sleep(0.6)  # 0.6 s since r0
+        yield Done("r2", {}, {"v": 2}, None, {})  # freshly buffered at ~0.6 s
+        await asyncio.sleep(0.5)  # ~1.1 s since r0 (> 1.0 s), but only ~0.5 s since r2
+        events["parts_before_interval"] = len(list(tmp_path.glob("part-*.parquet")))
+        deadline = time.monotonic() + 3.0
+        while len(list(tmp_path.glob("part-*.parquet"))) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        events["parts_after_interval"] = len(list(tmp_path.glob("part-*.parquet")))
+
+    stats = asyncio.run(drain(results(), sink))
+    assert (stats.rows_processed, stats.rows_failed) == (3, 0)
+    assert events["parts_before_interval"] == 1  # no spurious early timer flush
+    assert events["parts_after_interval"] == 2  # real quiet-buffer flush fires after r2's full interval

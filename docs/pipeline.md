@@ -138,8 +138,8 @@ holds up exit; an input left behind like that must not be reused (a resume uses 
 the stored ids).
 
 **Output protocol.** A `typing.Protocol` with `existing_ids`, `append` and `flush`; the optional
-features (`probe`, `flush_interval_s`, `begin_run`, `write_telemetry`, `write_stats`,
-`write_marker`, `telemetry_every_ticks`) are read in one function, `sink_hooks()`. Two attributes the
+features (`probe`, `flush_interval_s`, `buffered_since`, `begin_run`, `write_telemetry`,
+`write_stats`, `write_marker`, `telemetry_every_ticks`) are read in one function, `sink_hooks()`. Two attributes the
 sink keeps, `rows_demoted` (rows a flush turned into error rows) and `error_only_ids` (set by
 `existing_ids()`), are read where they are used. No base class.
 

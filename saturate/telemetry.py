@@ -104,9 +104,9 @@ MIN_INPUT_ADVICE_ROWS = 8  # tiny smoke runs are dominated by dataset/source sta
 
 def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
     """Client-side bottlenecks: when at least 30% of ticks were bound by `to_request` (prep),
-    by the source iterator, or by a blocked event loop, say so with what was measured and
-    the remedy. A run under three ticks is too short to diagnose (start-up and the sink's
-    first flushes dominate it), and source/prep advice additionally requires at least
+    by the source iterator, by the sink, or by a blocked event loop, say so with what was
+    measured and the remedy. A run under three ticks is too short to diagnose (start-up and
+    the sink's first flushes dominate it), and source/prep advice additionally requires at least
     `MIN_INPUT_ADVICE_ROWS` measured rows/calls so tiny smoke runs do not trigger false advice
     (a very short run with a genuinely slow source still appears in `stats.bound_by`)."""
     if len(telemetry) < 3:
@@ -134,6 +134,13 @@ def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
         hints.append(
             f"SOURCE-BOUND: the source took {ms:.0f} ms/row; prefetch it "
             "(prepare_ahead / bucket_rows(prefetch=)), select fewer columns, or shard the input"
+        )
+    if counts.get("sink", 0) / len(telemetry) >= 0.3:
+        run_s = max(telemetry[-1].get("t", 0.0), 1e-9)
+        pct = min(100, round(100 * sum(t.get("sink_s", 0.0) for t in telemetry) / run_s))
+        hints.append(
+            f"SINK-BOUND: the writer stalled admission for {pct}% of the run; raise flush_every, "
+            "or, if writing to a dataset repo, use a bucket (hf://buckets/...) or local disk instead"
         )
     if counts.get("loop", 0) / len(telemetry) >= 0.3:
         run_s = max(telemetry[-1].get("t", 0.0), 1e-9)

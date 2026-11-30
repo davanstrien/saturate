@@ -65,7 +65,10 @@ under `__saturate/` before loading it with these tools.
 Part names are globally unique across shards and re-runs without coordination and carry no
 semantics beyond uniqueness (the `{seq}` counter additionally makes same-writer names sort
 in write order). Parts are never mutated or deleted. Each flush writes the part **first**,
-then its manifest sidecar — the manifest is an index; **the parts are the truth**.
+then its manifest sidecar — the manifest is an index; **the parts are the truth**. (On
+`hf://datasets/...`, both land together in a single commit; on `hf://buckets/...`, both upload in
+one batch call, so a batch failure raises after retries with best-effort deletion of both keys,
+and `existing_ids()` ignores any manifest whose part is absent from the part listing.)
 
 ### Columns
 

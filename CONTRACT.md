@@ -152,15 +152,15 @@ Re-running the same command is always safe. Admission is also exactly-once per i
 a run (first wins; counted in `rows_deduped` — content-hash ids make identical input rows
 dedupe for free).
 
-The done-set is assembled **manifest-first, exactly**: read every manifest sidecar; scan any
-part whose sidecar is missing (a crash between part- and manifest-write costs one part of
-scanning, never duplicates); skip-and-re-pay any unreadable file (≤ one flush — `flush_every` rows — of rework,
-never a hard error). A manifest entry without a surviving part still counts as done —
-resume trusts manifests; recovering rows from an out-of-band-deleted part means a fresh
-output dir, or deleting its orphaned sidecar. Sidecars are read concurrently (on a remote
-store the cost is per-file round-trips, not parsing); the done-set is independent of read
-order. Past 1000 sidecars the reader logs the count at INFO. A larger `flush_every` (fast runs) or a
-longer `flush_interval_s` on `ParquetSink` (slow runs) writes fewer files.
+The done-set is assembled **manifest-first, exactly**: read every manifest sidecar whose
+matching part exists (any orphan sidecar whose part is absent from the part listing is ignored
+with a warning, since parts are the truth); scan any part whose sidecar is missing (a crash
+between part- and manifest-write costs one part of scanning, never duplicates); skip-and-re-pay
+any unreadable file (≤ one flush — `flush_every` rows — of rework, never a hard error). Sidecars
+are read concurrently (on a remote store the cost is per-file round-trips, not parsing); the
+done-set is independent of read order. Past 1000 sidecars the reader logs the count at INFO. A
+larger `flush_every` (fast runs) or a longer `flush_interval_s` on `ParquetSink` (slow runs)
+writes fewer files.
 
 While the circuit is open the breaker probes the run's real route about once a second for
 up to `max_open_s` (600 s by default) with a one-token request; against a shared hosted API

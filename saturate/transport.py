@@ -18,6 +18,7 @@ import dataclasses
 import logging
 import math
 import random
+import re
 import time
 from collections.abc import Callable
 
@@ -379,16 +380,23 @@ def _json_object(r: Reply) -> dict | None:
     return body if isinstance(body, dict) else None
 
 
+_DELTA_SECONDS = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
+
+
 def _parse_retry_after(value: str | None) -> float | None:
     """Retry-After is either delta-seconds or an HTTP-date (RFC 9110)."""
+    if value is None:
+        return None
+    value = value.strip()
     if not value:
         return None
-    if value.replace(".", "", 1).isdigit():  # one dot at most: "1.5.3" is not a number
-        return float(value)
+    if _DELTA_SECONDS.fullmatch(value):
+        delay = float(value)
+        return delay if math.isfinite(delay) else None
     try:
         from email.utils import parsedate_to_datetime
 
         dt = parsedate_to_datetime(value)
         return max(0.0, dt.timestamp() - time.time())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError, IndexError):
         return None  # anything unparseable: fall back to jittered backoff, never crash the row

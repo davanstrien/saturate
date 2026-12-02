@@ -837,13 +837,63 @@ def test_content_id_rejects_objects():
 
 
 def test_retry_after_http_date():
-    """Retry-After also parses the RFC 9110 HTTP-date form."""
+    """Retry-After parses delta-seconds (with whitespace) and RFC 9110 HTTP-dates, and never raises."""
+    import time
+    from email.utils import formatdate
+
     from saturate.transport import _parse_retry_after
 
     assert _parse_retry_after("3.5") == 3.5
+    assert _parse_retry_after(" 5 ") == 5.0
+    assert _parse_retry_after("0") == 0.0
     assert _parse_retry_after(None) is None
+    assert _parse_retry_after("") is None
+    assert _parse_retry_after("   ") is None
+    assert _parse_retry_after("²") is None
+    assert _parse_retry_after("٥") is None
+    assert _parse_retry_after("nan") is None
+    assert _parse_retry_after("inf") is None
+    assert _parse_retry_after("-1") is None
+    assert _parse_retry_after("-0.0") is None
+    assert _parse_retry_after("+5") is None
+    assert _parse_retry_after("1_000") is None
+    assert _parse_retry_after("1e2") is None
+    assert _parse_retry_after("9" * 400) is None
     assert _parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") == 0.0  # past date clamps
+    future = _parse_retry_after(formatdate(time.time() + 60, usegmt=True))
+    assert future is not None and 0.0 < future <= 65.0
     assert _parse_retry_after("not-a-date") is None
+
+
+def test_parse_retry_after_fuzz_never_raises():
+    """Any arbitrary Retry-After header value either parses to a finite non-negative float or None."""
+    import math
+
+    from hypothesis import example, given
+    from hypothesis import strategies as st
+
+    from saturate.transport import _parse_retry_after
+
+    @given(st.one_of(st.none(), st.text()))
+    @example("²")
+    @example("٥")
+    @example(" 5 ")
+    @example("1.5.3")
+    @example("nan")
+    @example("inf")
+    @example("-3")
+    @example("-0.0")
+    @example("+5")
+    @example("1_000")
+    @example("1e308")
+    @example("1 jan , 1:2:3 GMT")
+    def check(value):
+        got = _parse_retry_after(value)
+        assert got is None or (
+            isinstance(got, float) and math.isfinite(got) and got >= 0.0 and math.copysign(1.0, got) > 0
+        )
+
+    check()
 
 
 def test_hf_buckets_uri_resolves_offline():
@@ -1964,3 +2014,26 @@ def test_writer_resets_flush_timer_after_size_triggered_flush(tmp_path):
     assert (stats.rows_processed, stats.rows_failed) == (3, 0)
     assert events["parts_before_interval"] == 1  # no spurious early timer flush
     assert events["parts_after_interval"] == 2  # real quiet-buffer flush fires after r2's full interval
+
+
+def test_empty_string_error_is_treated_as_failed_not_done(tmp_path):
+    """An empty diagnostic string error="" is still an error row (non-null error):
+    existing_ids(retry_errors=True) must not skip it, and error_only_ids must include it."""
+    import asyncio
+
+    from saturate import ParquetSink, read_output
+    from saturate.core import Done
+    from saturate.sink import drain
+
+    sink = ParquetSink(str(tmp_path), flush_every=1)
+
+    async def results():
+        yield Done("e1", {}, {}, "", {})
+
+    stats = asyncio.run(drain(results(), sink))
+    assert (stats.rows_processed, stats.rows_failed) == (0, 1)
+    assert list(read_output(str(tmp_path))) == []
+    fresh = ParquetSink(str(tmp_path))
+    assert fresh.existing_ids() == {"e1"}
+    assert fresh.existing_ids(retry_errors=True) == set()
+    assert fresh.error_only_ids == {"e1"}

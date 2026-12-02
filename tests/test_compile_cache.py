@@ -256,7 +256,8 @@ def test_unreadable_archive_is_recorded_and_never_replaced(tmp_path, home, profi
 
 def test_save_inside_the_block_survives_a_later_exception(tmp_path, home, profile):
     bucket = tmp_path / "bucket"
-    with pytest.raises(RuntimeError), cc.compile_cache(str(bucket), profile, "k") as cache:
+    cache = cc.compile_cache(str(bucket), profile, "k")
+    with pytest.raises(RuntimeError), cache:
         write(home / ".cache/engine/boot.py")  # compiled while the engine booted
         cache.save()
         write(home / ".cache/engine/later.py")

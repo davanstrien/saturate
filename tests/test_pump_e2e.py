@@ -579,7 +579,7 @@ def test_retries_are_counted_per_attempt_in_stats_and_telemetry(stub, tmp_path, 
 
     def flaky(request):
         text = request["messages"][0]["content"]
-        if failures_left.get(text):
+        if failures_left.get(text, 0) > 0:
             failures_left[text] -= 1
             return 503
         return 200

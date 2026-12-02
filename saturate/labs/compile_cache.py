@@ -195,7 +195,7 @@ def compile_cache(
         key = default_key(engine, model)
     if location is None:
         location = f"hf://buckets/{_hub_user()}/compile-cache"
-    if not key or key.startswith("/") or ".." in key.split("/"):
+    if key is None or key == "" or key.startswith("/") or ".." in key.split("/"):
         raise ValueError(f"compile_cache() requires a relative key without '..', not {key!r}")
     skip = sorted(set(skip))
     unknown = [name for name in skip if name not in profile.groups]
@@ -237,7 +237,9 @@ class CompileCache:
         self._used = True
         self._tmp = tempfile.mkdtemp(prefix="compile-cache-")
         try:
-            unset = {name: value for name, value in self.profile.env.items() if not os.environ.get(name)}
+            unset = {
+                name: value for name, value in self.profile.env.items() if os.environ.get(name, "") == ""
+            }
             set_here = {name: _expand_env(value) for name, value in unset.items()}
             os.environ.update(set_here)
             self.report.env = set_here
@@ -281,6 +283,8 @@ class CompileCache:
         local = os.path.join(self._tmp, "restore.tar")
         counts: dict = {"written": 0, "refused": 0, "existing": 0, "by_group": {}}
         report = self.report
+        download_s = 0.0
+        size = 0
         try:
             fs, path = fsspec.url_to_fs(self.archive)
             self._remote = _stamp(fs, path)  # any error but "not found" counts as failed
@@ -479,7 +483,7 @@ def _folders(profile: Profile, skip: Iterable[str] = ()) -> dict[str, str]:
             continue
         for template in templates:
             if template.startswith("$"):
-                value = os.environ.get(template[1:])
+                value = os.environ.get(template[1:], "")
                 if value:
                     found.setdefault(_path(value), group)
             else:
@@ -498,7 +502,7 @@ def _group_of(path: str, folders: dict[str, str]) -> str:
 def _guarded() -> list[str]:
     """Folders never archived or restored, whatever the profile says: the Hugging Face cache
     (model weights and the token), by default and where HF_HOME / HF_HUB_CACHE move it."""
-    homes = ["~/.cache/huggingface", os.environ.get("HF_HOME"), os.environ.get("HF_HUB_CACHE")]
+    homes = ["~/.cache/huggingface", os.environ.get("HF_HOME", ""), os.environ.get("HF_HUB_CACHE", "")]
     return [_path(home) for home in homes if home]
 
 
@@ -568,7 +572,7 @@ def _unpack(tar_path: str, folders: dict[str, str], never: tuple[str, ...], coun
             if member.isdir():
                 continue
             target = _target(member.name) if member.isfile() else None
-            folder = next((f for f in folders if target and _within(target, f)), None)
+            folder = next((f for f in folders if target is not None and _within(target, f)), None)
             if (
                 target is None
                 or folder is None
@@ -627,9 +631,14 @@ def default_key(
     extra: anything else to keep apart, e.g. "tp2" or "nvfp4".
     """
     version = version or _installed_version(engine)
-    name = model + (f"@{revision}" if revision else "")
-    parts = [engine, _slug(name), _slug(gpu) if gpu else _gpu(), f"{engine}-{_slug(version)}"]
-    if image:
+    name = model + (f"@{revision}" if revision is not None and revision != "" else "")
+    parts = [
+        engine,
+        _slug(name),
+        _slug(gpu) if gpu is not None and gpu != "" else _gpu(),
+        f"{engine}-{_slug(version)}",
+    ]
+    if image is not None and image != "":
         parts.append(_slug(image))
     parts += [_slug(e) for e in extra]
     return "/".join(parts)
@@ -670,7 +679,7 @@ def _installed_version(engine: str) -> str:
     except importlib.metadata.PackageNotFoundError:
         pass
     python = _engine_python(engine)
-    if python:
+    if python is not None and len(python) > 0:
         try:
             asked = subprocess.run(
                 [*python, "-c", _VERSION, engine], capture_output=True, text=True, timeout=30

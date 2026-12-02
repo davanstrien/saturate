@@ -279,7 +279,7 @@ class HttpScrape:
             if not self._blind:
                 self._blind = True
                 self._skipped = 0
-                if self.reason == "HTTP 404" and not (self.engine or self.dialect):
+                if self.reason == "HTTP 404" and self.engine is None and self.dialect is None:
                     # no engine named and no metrics path: what a hosted API looks like
                     log.info(
                         f"no engine metrics at {self.url} (HTTP 404), as on a hosted API: "
@@ -318,7 +318,7 @@ class HttpScrape:
         rate = self._hit_rate(gauges["prefix_counts"])  # every read, so the baseline never goes stale
         if gauges["hits"] is None:
             gauges["hits"] = rate
-        if gauges["dialect"]:
+        if gauges["dialect"] is not None and gauges["dialect"] != "":
             self.dialect = gauges["dialect"]
         if self._blind:
             self._blind = False
@@ -353,7 +353,7 @@ class HttpScrape:
 
     def _hint(self) -> str:
         flag = METRICS_FLAG.get(self.engine or self.dialect or "")  # probed, else named by gauges
-        return f"{flag}; " if flag else ""
+        return f"{flag}; " if flag is not None else ""
 
 
 @dataclasses.dataclass(frozen=True)

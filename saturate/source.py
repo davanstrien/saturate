@@ -88,7 +88,7 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
     never gives the id of the bytes. Any other object raises TypeError: its str() can change
     between runs (a PIL image's str() embeds its memory address), and a changed id breaks
     resume."""
-    src = {k: row[k] for k in keys} if keys else row
+    src = {k: row[k] for k in keys} if keys is not None and len(keys) > 0 else row
     try:
         # a JSON-only row: one dump, no copy of the row
         blob = json.dumps(src, sort_keys=True, default=_json_default, ensure_ascii=False)

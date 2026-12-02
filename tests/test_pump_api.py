@@ -8,7 +8,7 @@ from saturate import pump
 
 def test_pump_docstring_covers_every_parameter():
     doc = pump.__doc__
-    assert doc
+    assert doc is not None and doc != ""
     for name in inspect.signature(pump).parameters:
         assert f"{name}:" in doc, name
 

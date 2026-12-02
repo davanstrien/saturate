@@ -3,13 +3,12 @@ durable error rows (which resume would silently skip); a non-dict parse result
 becomes a healable error row instead of crashing after the API spend."""
 
 import asyncio
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from stub_server import StubLimiter
 
 from saturate import AdaptiveClient, FatalTransportError, ParquetSink
-from saturate.http import HttpClient
 from saturate.pipeline import through
 from saturate.sink import drain
 from saturate.transport import Breaker
@@ -20,7 +19,7 @@ def test_dead_breaker_gate_raises_fatal():
     b.dead = True
     with pytest.raises(FatalTransportError):
         # a dead breaker raises before it touches the client, so no client is needed
-        asyncio.run(b.gate(cast(HttpClient, None), "http://x/probe"))
+        asyncio.run(b.gate(cast(Any, None), "http://x/probe"))
 
 
 @pytest.mark.internals

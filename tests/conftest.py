@@ -14,7 +14,7 @@ import saturate.controller
 # property tests without their own max_examples: 60 examples, or 1000 with SATURATE_DEEP=1
 settings.register_profile("default", max_examples=60, deadline=None)
 settings.register_profile("deep", max_examples=1000, deadline=None)
-settings.load_profile("deep" if os.environ.get("SATURATE_DEEP") else "default")
+settings.load_profile("deep" if os.environ.get("SATURATE_DEEP", "") != "" else "default")
 
 
 def pytest_addoption(parser):

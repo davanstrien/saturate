@@ -255,8 +255,8 @@ class Auto:
     itself in `last_reason`:
 
     1. hold:cooldown — after a cut or revert, hold while the old window's requests drain: at
-       least max(2 ticks, the last latency seen) (3 ticks before any latency), longer while
-       the oldest request in flight predates the change, never longer than the stall patience.
+       least max(2 ticks, the last latency seen) (3 ticks before any latency), and longer while
+       the oldest request in flight predates the change (draining capped at the stall patience).
        Nothing the old window does meanwhile is evidence.
     2. cut:bp — backpressure (429/timeout/5xx) on at least `bp_frac` of this tick's outcomes:
        halve, and remember the window as a ceiling; growth then stops an eighth under it. A
@@ -388,10 +388,11 @@ class Auto:
         top = self.max if state.ceiling is None else min(self.max, _below(state.ceiling.limit))
         return max(self.min, min(top, n))
 
-    def patience_s(self, obs: Obs) -> float:
+    def patience_s(self, obs: Obs, latency_s: float | None = None) -> float:
         """Seconds of a full, silent window that count as a stall."""
         floor = self.stall_ticks * _tick(obs)
-        return floor if obs.latency_s is None else max(floor, 3 * obs.latency_s)
+        latency = obs.latency_s if obs.latency_s is not None else latency_s
+        return floor if latency is None else max(floor, 3 * latency)
 
     def settle(self, state: State, obs: Obs, then: Steady, *, disarm_stall: bool = True) -> State:
         """Enter Settling: hold for max(2 ticks, the latency), 3 ticks if it is unknown. Cuts
@@ -486,7 +487,9 @@ def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> State:
         state = replace(state, phase=replace(state.phase, ticks=state.phase.ticks + 1, latency_s=latency))
     if isinstance(state.phase, Settling):
         age = state.clock - state.phase.since
-        draining = obs.oldest_s is not None and obs.oldest_s > age and age <= auto.patience_s(obs)
+        draining = (
+            obs.oldest_s is not None and obs.oldest_s > age and age <= auto.patience_s(obs, state.latency_s)
+        )
         if state.clock <= state.phase.until or draining:
             return replace(state, silent_s=0.0, samples=())  # the old window is not evidence
         state = replace(state, phase=state.phase.then)  # drained
@@ -568,7 +571,7 @@ def kv_full(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
 
 
 def stalled(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    return state.stall_armed and state.silent_s >= auto.patience_s(obs)
+    return state.stall_armed and state.silent_s >= auto.patience_s(obs, state.latency_s)
 
 
 def input_bound(auto: Auto, state: State, obs: Obs, limit: int) -> bool:

@@ -131,6 +131,20 @@ def test_stall_patience_scales_with_request_latency():
     assert "cut:stall" in reasons, (traj, reasons)
 
 
+def test_stall_patience_remembers_last_latency_when_obs_omits_it():
+    """When silent ticks report latency_s=None (e.g. nothing completed to measure),
+    stall patience keeps using the last seen latency rather than falling back to stall_ticks."""
+    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    limit = ctrl.decide(healthy(16, successes=16, tok_s=1000.0, latency_s=20.0), 16)
+    silent = healthy(limit, successes=0, tok_s=0.0, latency_s=None)
+    # 20 ticks = 40 s = 2x remembered latency (< 3x = 60 s): must not cut after 3 ticks (6 s)
+    traj, reasons = drive(ctrl, limit, [silent] * 20)
+    assert traj == [limit] * 20 and "cut:stall" not in reasons, (traj, reasons)
+    # Past 3x remembered latency (60 s): now cut:stall fires
+    traj, reasons = drive(ctrl, limit, [silent] * 15)
+    assert "cut:stall" in reasons, (traj, reasons)
+
+
 def test_one_stall_cut_per_episode():
     """A wedged engine is halved once; the next stall cut needs a completion
     first. Otherwise the stall rule re-fires the tick each cooldown ends."""
@@ -263,6 +277,13 @@ def test_cooldown_holds_while_the_old_window_drains():
     ctrl = Auto(target_waiting=8, initial=64, step=STEP)
     traj, reasons = drive(ctrl, warm(ctrl, 64), [burst] + stuck)
     assert reasons.count("hold:cooldown") == 3, reasons  # capped at the stall patience (3 ticks)
+
+    # Draining cap also remembers the last seen latency when later ticks report latency_s=None
+    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    slow_burst = healthy(64, backpressure=1, successes=5, tok_s=5000.0, latency_s=4.0)
+    stuck_no_lat = [healthy(32, successes=0, tok_s=0.0, latency_s=None, oldest_s=1000.0)] * 10
+    _, reasons = drive(ctrl, 64, [slow_burst] + stuck_no_lat)
+    assert reasons.count("hold:cooldown") == 6, reasons  # 3 * 4 s = 12 s = 6 ticks
 
 
 def test_tick_length_comes_from_the_observation():

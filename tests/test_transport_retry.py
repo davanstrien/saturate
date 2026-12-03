@@ -4,6 +4,7 @@ is retried when its files are held in memory, and sent once when it holds an ope
 
 import asyncio
 import io
+import math
 import time
 from typing import cast
 
@@ -69,6 +70,247 @@ def test_retry_after_capped_by_budget(monkeypatch):
     assert body is None and err is not None and "429" in err
     assert time.monotonic() - t0 < 2.0  # not the header's 3600s
     assert client.posts == 1  # the budget-capped sleep does not buy another request
+
+
+@pytest.mark.internals
+@pytest.mark.parametrize(
+    "header",
+    [
+        "9" * 400,  # overflows float() to inf
+        "86400",  # finite but far above MAX_RETRY_WAIT_S
+        "Wed, 21 Oct 2099 07:28:00 GMT",  # far-future HTTP-date
+    ],
+    ids=["overflow", "86400", "far-future-date"],
+)
+def test_inf_budget_fails_fast_on_excessive_retry_after(monkeypatch, header):
+    """With retry_budget_s=inf, a Retry-After wait that is non-finite or exceeds MAX_RETRY_WAIT_S
+    fails the row immediately instead of hanging forever or undercutting the server's wait."""
+    waits: list[float] = []
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    client = _Client(_Resp(429, {"retry-after": header}))
+    breaker = Breaker()
+    observed = _Observed()
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            breaker,
+            observed,
+            budget_s=math.inf,
+        )
+    )
+    assert body is None and err is not None and "429" in err
+    assert client.posts == 1
+    assert waits == []
+    assert observed.pressure == 0
+    assert sum(a.retry for a in observed) == 0
+    assert breaker.consecutive == 0
+
+
+@pytest.mark.internals
+def test_inf_budget_retry_after_boundary_is_deterministic(monkeypatch):
+    """At exactly MAX_RETRY_WAIT_S the server wait is honored (and jitter does not push the sleep
+    above MAX_RETRY_WAIT_S); just above MAX_RETRY_WAIT_S fails fast."""
+    waits: list[float] = []
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(transport.asyncio, "sleep", record)
+
+    class _Ok(_Resp):
+        def json(self):
+            return {"ok": True}
+
+    class _SeqClient:
+        timeouts = Timeouts()
+
+        def __init__(self, resps: list[_Resp]):
+            self.resps = list(resps)
+            self.posts = 0
+
+        async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
+            self.posts += 1
+            return self.resps.pop(0)
+
+    cap = transport.MAX_RETRY_WAIT_S
+    at_cap = _SeqClient([_Resp(429, {"retry-after": str(cap)}), _Ok(200)])
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, at_cap),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            _Observed(),
+            budget_s=math.inf,
+        )
+    )
+    assert err is None and body == {"ok": True}
+    assert at_cap.posts == 2 and waits == [cap]
+
+    waits.clear()
+    over_cap = _Client(_Resp(429, {"retry-after": str(cap + 0.1)}))
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, over_cap),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            _Observed(),
+            budget_s=math.inf,
+        )
+    )
+    assert body is None and err is not None and "429" in err
+    assert over_cap.posts == 1 and waits == []
+
+
+@pytest.mark.internals
+def test_inf_budget_excessive_retry_after_on_later_attempt_preserves_first_error(monkeypatch):
+    """An excessive Retry-After on a retry attempt still fails fast without sleeping again and
+    preserves the earlier attempt's error, pressure, retry count, and breaker state."""
+    waits: list[float] = []
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(transport.asyncio, "sleep", record)
+
+    class _SeqClient:
+        timeouts = Timeouts()
+
+        def __init__(self, resps: list[_Resp]):
+            self.resps = list(resps)
+            self.posts = 0
+
+        async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
+            self.posts += 1
+            return self.resps.pop(0)
+
+    client = _SeqClient([_Resp(500), _Resp(429, {"retry-after": "86400"})])
+    breaker = Breaker()
+    observed = _Observed()
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            breaker,
+            observed,
+            budget_s=math.inf,
+        )
+    )
+    assert body is None and err is not None
+    assert "429" in err and "(first attempt: http 500" in err
+    assert client.posts == 2 and len(waits) == 1
+    assert sum(a.retry for a in observed) == 1
+    assert observed.pressure == 1
+    assert breaker.consecutive == 1
+
+
+@pytest.mark.internals
+def test_finite_large_budget_is_not_capped_by_max_retry_wait(monkeypatch):
+    """MAX_RETRY_WAIT_S applies only when budget_s is infinite: a large finite budget (e.g.
+    AdaptiveClient's 3600s default) still honors Retry-After above MAX_RETRY_WAIT_S."""
+    waits: list[float] = []
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(transport.asyncio, "sleep", record)
+
+    class _Ok(_Resp):
+        def json(self):
+            return {"ok": True}
+
+    class _SeqClient:
+        timeouts = Timeouts()
+
+        def __init__(self, resps: list[_Resp]):
+            self.resps = list(resps)
+            self.posts = 0
+
+        async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
+            self.posts += 1
+            return self.resps.pop(0)
+
+    client = _SeqClient([_Resp(429, {"retry-after": "600"}), _Ok(200)])
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            _Observed(),
+            budget_s=3600.0,
+        )
+    )
+    assert err is None and body == {"ok": True}
+    assert client.posts == 2
+    assert len(waits) == 1 and 600.0 <= waits[0] <= 720.0
+
+
+@pytest.mark.internals
+def test_inf_budget_overflowing_retry_after_does_not_hang_real_sleep():
+    """End-to-end guard with real asyncio.sleep: an overflowing Retry-After under an infinite
+    budget returns promptly rather than awaiting asyncio.sleep(inf)."""
+    client = _Client(_Resp(429, {"retry-after": "9" * 400}))
+
+    async def go():
+        return await asyncio.wait_for(
+            call_endpoint(
+                cast(HttpClient, client),
+                "http://x",
+                make_json_request("/chat/completions", {}),
+                Breaker(),
+                _Observed(),
+                budget_s=math.inf,
+            ),
+            timeout=1.0,
+        )
+
+    body, err = asyncio.run(go())
+    assert body is None and err is not None and "429" in err
+    assert client.posts == 1
+
+
+@pytest.mark.internals
+def test_inf_budget_still_retries_reasonable_retry_after_and_backoff(monkeypatch):
+    """An infinite budget still honors moderate Retry-After headers and normal backoff."""
+    monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.005)
+
+    class _Ok(_Resp):
+        def json(self):
+            return {"ok": True}
+
+    class _SeqClient:
+        timeouts = Timeouts()
+
+        def __init__(self, resps: list[_Resp]):
+            self.resps = list(resps)
+            self.posts = 0
+
+        async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
+            self.posts += 1
+            return self.resps.pop(0)
+
+    client = _SeqClient([_Resp(429, {"retry-after": "0.01"}), _Resp(500), _Ok(200)])
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            _Observed(),
+            budget_s=math.inf,
+        )
+    )
+    assert err is None and body == {"ok": True}
+    assert client.posts == 3
 
 
 @pytest.mark.internals

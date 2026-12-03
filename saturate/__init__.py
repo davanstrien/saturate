@@ -15,13 +15,9 @@ import importlib.metadata
 import inspect
 import json
 import logging
-import math
-import numbers
 import os
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping
-from decimal import Decimal
-from fractions import Fraction
 from typing import Any
 
 from saturate import _logs, settings
@@ -126,41 +122,6 @@ TIMEOUT_PHASES = {phase: _seconds(f"timeouts[{phase!r}]", optional=True) for pha
 SIGNAL_SOURCES = ("auto", "none")
 
 
-def _infinite(value) -> bool:
-    """Whether the number given is infinite itself (a huge finite Decimal is not, though it
-    becomes inf as a float)."""
-    if isinstance(value, Decimal):
-        return value.is_infinite()
-    if isinstance(value, (numbers.Integral, Fraction)):
-        return False
-    return math.isinf(value)
-
-
-def _native(setting: Setting, value):
-    """An accepted number as Python's own int (a count) or float (a duration): a Decimal or a
-    NumPy scalar breaks the float arithmetic and the thread limiter downstream. A duration
-    that does not survive as a float (it overflows, or a positive value rounds to 0, which
-    would mean no timer) is refused. None stays None."""
-    if value is None:
-        return None
-    if setting.whole:
-        return int(value)
-    try:
-        seconds = float(value)
-    except OverflowError:
-        raise ValueError(f"pump() requires {setting.requirement()}, not {value!r} (too large)") from None
-    if value > 0 and seconds == 0:
-        raise ValueError(
-            f"pump() requires {setting.requirement()}, not {value!r}: it rounds to 0.0 as a "
-            "float, which would mean no limit"
-        )
-    if not setting.allows(seconds) or (math.isinf(seconds) and not _infinite(value)):
-        raise ValueError(
-            f"pump() requires {setting.requirement()}, not {value!r}: it becomes {seconds!r} as a float"
-        )
-    return seconds
-
-
 def _check_pump_settings(
     flush_every, read_timeout, retry_budget_s, prepare_workers, fail_fast, timeouts, signal_source
 ) -> dict:
@@ -189,10 +150,18 @@ def _check_pump_settings(
             tuple(TIMEOUT_PHASES.values()),
             {TIMEOUT_PHASES[phase].name: timeouts.get(phase) for phase in PHASES},
         )
-        timeouts = {phase: _native(TIMEOUT_PHASES[phase], value) for phase, value in timeouts.items()}
+        timeouts = {
+            phase: settings.native("pump()", TIMEOUT_PHASES[phase], value, allow_zero_underflow=False)
+            for phase, value in timeouts.items()
+        }
     if signal_source not in SIGNAL_SOURCES:
         raise ValueError(f"pump() requires signal_source in {SIGNAL_SOURCES}, not {signal_source!r}")
-    native = {setting.name: _native(setting, numbers_given[setting.name]) for setting in PUMP_SETTINGS}
+    native = {
+        setting.name: settings.native(
+            "pump()", setting, numbers_given[setting.name], allow_zero_underflow=False
+        )
+        for setting in PUMP_SETTINGS
+    }
     return native | dict(timeouts=timeouts)
 
 

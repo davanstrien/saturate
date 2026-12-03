@@ -10,6 +10,7 @@ import math
 import numbers
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any, cast
 
 
@@ -76,17 +77,21 @@ def check(owner: str, table: tuple[Setting, ...], values: dict[str, object]) -> 
 
 
 def _infinite(value: object) -> bool:
-    """Whether `value` is already ±inf (as a float or Decimal)."""
-    if isinstance(value, float):
-        return math.isinf(value)
+    """Whether the number given is infinite itself (a huge finite Decimal is not, though it
+    becomes inf as a float)."""
     if isinstance(value, Decimal):
         return value.is_infinite()
-    return False
+    if isinstance(value, (numbers.Integral, Fraction)):
+        return False
+    return math.isinf(cast(float, value))
 
 
-def native(owner: str, setting: Setting, value: object) -> int | float | None:
+def native(
+    owner: str, setting: Setting, value: object, *, allow_zero_underflow: bool = True
+) -> int | float | None:
     """Coerce an allowed setting value to Python's native int or float (or None), refusing
-    values whose float conversion overflows or rounds onto an excluded bound."""
+    values whose float conversion overflows, rounds onto an excluded bound, or (when
+    `allow_zero_underflow=False`, e.g. durations where 0 means no timer) underflows from > 0 to 0.0."""
     if value is None:
         return None
     if setting.whole:
@@ -95,6 +100,11 @@ def native(owner: str, setting: Setting, value: object) -> int | float | None:
         number = float(cast(float, value))
     except OverflowError:
         raise ValueError(f"{owner} requires {setting.requirement()}, not {value!r} (too large)") from None
+    if not allow_zero_underflow and cast(float, value) > 0 and number == 0:
+        raise ValueError(
+            f"{owner} requires {setting.requirement()}, not {value!r}: it rounds to 0.0 as a "
+            "float, which would mean no limit"
+        )
     if not setting.allows(number) or (math.isinf(number) and not _infinite(value)):
         raise ValueError(
             f"{owner} requires {setting.requirement()}, not {value!r}: it becomes {number!r} as a float"
@@ -102,7 +112,12 @@ def native(owner: str, setting: Setting, value: object) -> int | float | None:
     return number
 
 
-def coerce(owner: str, table: tuple[Setting, ...], values: dict[str, object]) -> dict[str, Any]:
+def coerce(
+    owner: str, table: tuple[Setting, ...], values: dict[str, object], *, allow_zero_underflow: bool = True
+) -> dict[str, Any]:
     """Validate `values` against `table` and return them coerced to native Python ints/floats."""
     check(owner, table, values)
-    return {setting.name: native(owner, setting, values[setting.name]) for setting in table}
+    return {
+        setting.name: native(owner, setting, values[setting.name], allow_zero_underflow=allow_zero_underflow)
+        for setting in table
+    }

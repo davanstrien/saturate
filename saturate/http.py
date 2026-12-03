@@ -66,7 +66,9 @@ class Timeouts:
         )
 
     def for_aiohttp(self) -> aiohttp.ClientTimeout:
-        limits = [limit for limit in (self.pool, self.write, self.read) if limit]  # None or 0: no limit
+        limits = [
+            limit for limit in (self.pool, self.write, self.read) if limit is not None and limit != 0
+        ]  # None or 0: no limit
         total = sum(limits) if len(limits) == 3 else None  # a phase without a limit: no total
         # aiohttp's names differ: its `connect` is our pool wait, its `sock_connect` our connect
         return aiohttp.ClientTimeout(

@@ -32,8 +32,8 @@ def _index_id_prefix(repo: str | None, revision: str | None, config: str | None,
     leaving out the parts that are not known."""
     parts = []
     if repo is not None:
-        parts.append(f"{repo}@{revision}" if revision else repo)
-    if config:
+        parts.append(f"{repo}@{revision}" if revision is not None and revision != "" else repo)
+    if config is not None and config != "":
         parts.append(config)
     parts.append(split)
     return ":".join(parts)
@@ -314,7 +314,7 @@ def bucket_rows(
             raise ValueError(f"id strategy produced no id for {p!r}")
         if shard is not None and shard_of(rid, shard[1]) != shard[0]:
             continue
-        if skip and rid in skip:
+        if skip is not None and rid in skip:
             continue
         selected.append((rid, p))
 

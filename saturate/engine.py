@@ -324,7 +324,8 @@ def _send(request: urllib.request.Request, timeout: float) -> Reply:
     parts = urlsplit(request.full_url)
     proxy = environment_proxy(parts.scheme, parts.hostname or "", parts.port)
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({parts.scheme: proxy} if proxy else {}), _NoRedirect
+        urllib.request.ProxyHandler({parts.scheme: proxy} if proxy is not None and proxy != "" else {}),
+        _NoRedirect,
     )
     try:
         with opener.open(request, timeout=timeout) as r:

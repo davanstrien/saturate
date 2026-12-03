@@ -311,7 +311,7 @@ def test_json_that_is_not_trtllms_list_is_an_ordinary_miss():
     ]:
         client = _ScriptedClient({"/metrics": (status, body)})
         scrape = HttpScrape(cast(HttpClient, client), "http://x/v1")
-        if probed:
+        if probed is not None:
             scrape.identify(Probe(engine=probed))
         _reads(scrape, 3)
         assert client.paths == ["/metrics"] * 3 and scrape.dialect != "trtllm"

@@ -27,7 +27,7 @@ Jump to: [Quickstart](#quickstart-one-model-one-job-one-dataset) ·
 [Other routes](#other-routes) · [Composable layer](#the-composable-layer-for-building-on-top)
 
 > **Experimental.** The API and behaviour can change in any 0.x release, often with no
-> deprecation period. Pin an exact version (`saturate==0.3.4`) if you rely on how it behaves
+> deprecation period. Pin an exact version (`saturate==0.3.5`) if you rely on how it behaves
 > now, and read
 > [CHANGELOG.md](https://github.com/davanstrien/saturate/blob/main/CHANGELOG.md) before you
 > upgrade. See [Status](#status).

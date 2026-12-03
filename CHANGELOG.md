@@ -6,38 +6,54 @@ All notable changes to saturate are listed here. The format follows
 
 saturate is experimental. Before 1.0, any minor release (0.x) can change the API, the
 defaults or the output layout, often with no deprecation period. Pin an exact version
-(for example `saturate==0.3.4`) if you depend on current behaviour.
+(for example `saturate==0.3.5`) if you depend on current behaviour.
 
-## [Unreleased]
+## [0.3.5] - 2026-12-03
+
+Reliability and edge-case fixes across the controller, transport, sink, and settings —
+including `usage.input_tokens`/`output_tokens` fallback for Responses/Anthropic-style routes,
+`retry_budget_s=math.inf` hardening (`aiohttp` timeouts and 24 h `429 Retry-After` limit),
+small-window controller stepping and stall-arming across trial reverts, and safer `Engine`
+shutdown and `multipart` list fields. Nothing changes in the output layout or in `pump()`'s
+arguments.
 
 ### Added
 
 - `usage_tokens()` now falls back to `usage.input_tokens` and `usage.output_tokens` when
   `prompt_tokens` / `completion_tokens` are absent or `null`, so endpoints such as OpenAI's
   `/v1/responses`, Anthropic's `/v1/messages`, and Flide's `/v1/systemone` populate
-  `Stats.prompt_tokens`, `Stats.completion_tokens`, `tokens_per_sec`, and controller `tok_s`.
+  `Stats.prompt_tokens`, `Stats.completion_tokens`, `tokens_per_sec`, and controller `tok_s`
+  (#131).
 
 ### Fixed
 
 - `Auto.settle()` now keeps `stall_armed` armed across a trial `revert` (while cuts still disarm
   it), so a server that hangs right after a reverted trial still fires `cut:stall` once settling
-  drains instead of waiting out `read_timeout` (#123).
+  drains instead of waiting out `read_timeout` (#123, #132).
+- `Auto` trial probing now steps by at least ±1 before clamping from small windows, clears
+  `anchor` when no trial is open, accepts `Decimal` and custom numeric types consistently with
+  `pump()`, and falls back to remembered `state.latency_s` in `patience_s()` (#138, #140, #141).
 - `Engine.__exit__()` now still `SIGKILL`s and reaps the server process group if a second
-  `KeyboardInterrupt` arrives during the 30 s graceful `SIGTERM` wait.
+  `KeyboardInterrupt` arrives during the 30 s graceful `SIGTERM` wait (#133).
 - `multipart()` now sends one form field per item for `list` and `tuple` values in `data`
-  (restoring pre-0.3 `httpx` behaviour instead of serialising `str(value)`).
+  (restoring pre-0.3 `httpx` behaviour instead of serialising `str(value)`) (#133).
 - `Timeouts.capped(math.inf)` and retry sends with `retry_budget_s=math.inf` no longer pass
   `inf` to `aiohttp` (which raised `OverflowError` on the first retry when `read_timeout=None`
-  or `0`).
+  or `0`) (#134).
 - `AdaptiveClient(read_timeout=None)` now raises `ValueError` asking for `retry_budget_s`
-  (matching `pump()`) instead of a bare `TypeError`.
+  (matching `pump()`) instead of a bare `TypeError` (#134).
 - `ParquetSink.flush()` now commits the updated dynamic schema pin only after the part write
-  succeeds.
+  succeeds (#134), and `ParquetSink.existing_ids()` treats empty-string errors (`error=""`) as
+  failed rows under `retry_errors=True` (#137).
+- `through()` now validates `backlog > 0` up front and checks `room < 1` before `room < fail_fast`;
+  `_parse_retry_after()` strips whitespace, matches ASCII digits only, and guards against
+  `IndexError` on malformed HTTP-dates; `CONTRACT.md` §3 is aligned with §1 on orphan manifests
+  (#137).
 - `pump(..., retry_budget_s=math.inf)` (and `call_endpoint(..., budget_s=math.inf)`) now refuses
   non-finite `429` `Retry-After` waits (such as overflowing delta-seconds) and `429` `Retry-After`
   header values above `transport.MAX_RETRY_WAIT_S` (24 h, before 1.0–1.2× upward jitter), failing
   the row with an explicit error instead of hanging indefinitely while continuing to honour
-  realistic hourly/daily quotas (#139).
+  realistic hourly/daily quotas (#139, #143).
 
 ## [0.3.4] - 2026-11-30
 

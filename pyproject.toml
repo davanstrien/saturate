@@ -60,9 +60,6 @@ exclude = ["*.md"]  # Markdown snippets: blacken-docs (CI), at 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
-[tool.ruff.lint.per-file-ignores]
-"tests/*" = ["ASYNC110", "ASYNC230"]  # tests intentionally open temp files and poll filesystem/close state
-
 [tool.ty.terminal]
 error-on-warning = true
 

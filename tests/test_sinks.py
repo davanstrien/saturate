@@ -1999,7 +1999,7 @@ def test_writer_resets_flush_timer_after_size_triggered_flush(tmp_path):
         yield Done("r0", {}, {"v": 0}, None, {})
         yield Done("r1", {}, {"v": 1}, None, {})  # size flush writes part 1
         deadline = time.monotonic() + 2.0
-        while len(list(tmp_path.glob("part-*.parquet"))) < 1 and time.monotonic() < deadline:
+        while len(list(tmp_path.glob("part-*.parquet"))) < 1 and time.monotonic() < deadline:  # noqa: ASYNC110
             await asyncio.sleep(0.02)
         assert len(list(tmp_path.glob("part-*.parquet"))) == 1
         await asyncio.sleep(0.6)  # 0.6 s since r0
@@ -2007,7 +2007,7 @@ def test_writer_resets_flush_timer_after_size_triggered_flush(tmp_path):
         await asyncio.sleep(0.5)  # ~1.1 s since r0 (> 1.0 s), but only ~0.5 s since r2
         events["parts_before_interval"] = len(list(tmp_path.glob("part-*.parquet")))
         deadline = time.monotonic() + 3.0
-        while len(list(tmp_path.glob("part-*.parquet"))) < 2 and time.monotonic() < deadline:
+        while len(list(tmp_path.glob("part-*.parquet"))) < 2 and time.monotonic() < deadline:  # noqa: ASYNC110
             await asyncio.sleep(0.02)
         events["parts_after_interval"] = len(list(tmp_path.glob("part-*.parquet")))
 

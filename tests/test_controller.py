@@ -132,8 +132,8 @@ def test_stall_patience_scales_with_request_latency():
 
 
 def test_stall_patience_remembers_last_latency_when_obs_omits_it():
-    """When silent ticks report latency_s=None (e.g. nothing completed to measure),
-    stall patience keeps using the last seen latency rather than falling back to stall_ticks."""
+    """When an embedder feeds silent observations with latency_s=None, stall patience keeps
+    using the last seen latency (matching settle()) rather than falling back to stall_ticks."""
     ctrl = Auto(target_waiting=8, initial=16, step=STEP)
     limit = ctrl.decide(healthy(16, successes=16, tok_s=1000.0, latency_s=20.0), 16)
     silent = healthy(limit, successes=0, tok_s=0.0, latency_s=None)

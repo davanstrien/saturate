@@ -28,7 +28,7 @@ log = logging.getLogger(__name__)
 
 RETRY_ACTIVE = True  # kill-switch: flip off in tests for determinism
 RETRY_BUDGET_S = 300.0  # the floor of a row's retry wall-clock; AdaptiveClient scales it with read_timeout
-MAX_RETRY_WAIT_S = 300.0  # per-retry wait cap when budget_s is inf: refuse hangs on huge Retry-After
+MAX_RETRY_WAIT_S = 86400.0  # per-retry Retry-After limit when budget_s is inf (24 h); longer/inf fails fast
 BACKOFF_BASE_S = 1.0  # first jittered backoff ceiling; doubles per retry up to 60 s
 PROBE_HEADERS = {"x-saturate-probe": "breaker"}  # lets a server (or a stub) tell probes from rows
 PROBE_TIMEOUT_S = 30.0
@@ -245,8 +245,8 @@ async def call_endpoint(
     hold it at the floor. Many rows failing still counts many times; the breaker sees every attempt.
     `budget_s` is the row's total wall-clock for its attempts (RETRY_BUDGET_S when None): a retry of
     a request that legitimately takes minutes needs a budget of several of them. When `budget_s` is
-    infinite, a Retry-After header that is non-finite or exceeds MAX_RETRY_WAIT_S fails the row
-    immediately instead of sleeping indefinitely or undercutting the server's wait."""
+    infinite, a Retry-After header that is non-finite or exceeds MAX_RETRY_WAIT_S (24 h) fails the
+    row immediately with an explicit error instead of hanging indefinitely."""
     url = f"{base.rstrip('/')}{req.route}"
     budget = RETRY_BUDGET_S if budget_s is None else budget_s
     delay, t0 = BACKOFF_BASE_S, time.monotonic()
@@ -282,15 +282,17 @@ async def call_endpoint(
         errors.append(result.error)
         if not result.retry or attempt == 4 or not _resendable(req) or not RETRY_ACTIVE:
             return None, _row_error(errors)
-        if (
-            not math.isfinite(budget)
-            and result.retry_after is not None
-            and (not math.isfinite(result.retry_after) or result.retry_after > MAX_RETRY_WAIT_S)
-        ):
+        ra = result.retry_after
+        if not math.isfinite(budget) and ra is not None and (not math.isfinite(ra) or ra > MAX_RETRY_WAIT_S):
+            wait_str = f"{ra:g}s" if math.isfinite(ra) else str(ra)
+            reason = f"Retry-After {wait_str} exceeds {MAX_RETRY_WAIT_S:g}s limit"
+            errors[-1] = (
+                result.error.replace(" after retries:", f" ({reason}):", 1)
+                if " after retries:" in result.error
+                else f"{result.error} ({reason})"
+            )
             return None, _row_error(errors)
         wait, delay = next_wait(delay, result.retry_after)
-        if not math.isfinite(budget) and result.retry_after is not None:
-            wait = min(wait, MAX_RETRY_WAIT_S)
         await asyncio.sleep(min(wait, max(0.0, left())))
     return None, _row_error(errors)
 

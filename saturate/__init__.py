@@ -239,7 +239,9 @@ def pump(
         Time paused on an open circuit breaker does not count, so it is not a deadline: a row
         can outlive it while the run waits for the server. None (default) = max(300, 2 *
         read_timeout): a retry must be able to wait as long as the first attempt did. Each
-        retry's phase timeouts are capped to what is left of it.
+        retry's phase timeouts are capped to what is left of it. With `math.inf`, finite
+        `Retry-After` waits up to 24 h (`transport.MAX_RETRY_WAIT_S`) are honoured; non-finite
+        or longer `Retry-After` headers fail the row immediately instead of hanging.
     timeouts: the other HTTP phases, any of {"connect", "write", "pool"} in seconds (30 each by
         default). "pool" is the whole wait for a connection to send on, opening a new one
         included. A request's total limit is pool + write + read_timeout.

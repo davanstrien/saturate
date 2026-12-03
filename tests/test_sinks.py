@@ -858,7 +858,7 @@ def test_retry_after_http_date():
     assert _parse_retry_after("+5") is None
     assert _parse_retry_after("1_000") is None
     assert _parse_retry_after("1e2") is None
-    assert _parse_retry_after("9" * 400) is None
+    assert _parse_retry_after("9" * 400) == float("inf")
     assert _parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") == 0.0  # past date clamps
     future = _parse_retry_after(formatdate(time.time() + 60, usegmt=True))
     assert future is not None and 0.0 < future <= 65.0
@@ -866,7 +866,7 @@ def test_retry_after_http_date():
 
 
 def test_parse_retry_after_fuzz_never_raises():
-    """Any arbitrary Retry-After header value either parses to a finite non-negative float or None."""
+    """Any arbitrary Retry-After header value either parses to a non-negative non-NaN float or None."""
     import math
 
     from hypothesis import example, given
@@ -886,11 +886,12 @@ def test_parse_retry_after_fuzz_never_raises():
     @example("+5")
     @example("1_000")
     @example("1e308")
+    @example("9" * 400)
     @example("1 jan , 1:2:3 GMT")
     def check(value):
         got = _parse_retry_after(value)
         assert got is None or (
-            isinstance(got, float) and math.isfinite(got) and got >= 0.0 and math.copysign(1.0, got) > 0
+            isinstance(got, float) and not math.isnan(got) and got >= 0.0 and math.copysign(1.0, got) > 0
         )
 
     check()

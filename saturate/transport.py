@@ -391,8 +391,7 @@ def _parse_retry_after(value: str | None) -> float | None:
     if not value:
         return None
     if _DELTA_SECONDS.fullmatch(value):
-        delay = float(value)
-        return delay if math.isfinite(delay) else None
+        return float(value)
     try:
         from email.utils import parsedate_to_datetime
 

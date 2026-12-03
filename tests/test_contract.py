@@ -701,6 +701,22 @@ def test_a_backlog_smaller_than_fail_fast_is_refused(stub):
         run_checked(go)
 
 
+def test_backlog_zero_is_refused(stub):
+    """Explicit backlog <= 0 must not silently fall back to the default backlog or deadlock."""
+
+    for bad_backlog, fail_fast in [(0, 32), (0, 0), (-1, 0)]:
+
+        async def go(b=bad_backlog, ff=fail_fast):
+            async with AdaptiveClient(stub.endpoint, signal_source="none") as client:
+                async with through(
+                    client, stream(rows(3)), default_to_request, default_parse, backlog=b, fail_fast=ff
+                ):
+                    pass
+
+        with pytest.raises(ValueError, match="at least 1"):
+            run_checked(go)
+
+
 def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
     """One row failed (held back: no success yet), then the input stalls and the caller cancels.
     The failed row finished, so its error row lands."""

@@ -180,7 +180,9 @@ async def through(
     if not getattr(limiter, "running", True):  # a stand-in limiter without one is trusted
         raise RuntimeError("through() needs the client entered: `async with AdaptiveClient(...) as client:`")
     fail_fast = max(0, fail_fast)
-    room = backlog or _default_backlog(limiter, fail_fast)
+    room = backlog if backlog is not None else _default_backlog(limiter, fail_fast)
+    if room < 1:
+        raise ValueError(f"backlog={room} must be at least 1")
     if room < fail_fast:
         raise ValueError(
             f"backlog={room} is smaller than fail_fast={fail_fast}: the failures held "

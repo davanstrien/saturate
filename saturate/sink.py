@@ -228,7 +228,7 @@ class ParquetSink:
         done: set[str] = set()
         failed: set[str] = set()
         for id_, err in zip(t["id"].to_pylist(), t["error"].to_pylist(), strict=True):
-            (failed if err else done).add(id_)
+            (failed if err is not None else done).add(id_)
         return done, failed
 
     def _read_many(self, paths: list[str]) -> dict[str, tuple[set[str], set[str]]]:

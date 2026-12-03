@@ -105,7 +105,7 @@ def check_invariants(auto: Auto, state: State, limit: int) -> None:
 def valid_states(draw, auto: Auto) -> tuple[State, int]:
     """An arbitrary invariant-valid (State, limit) triple covering all phases, moves, and small limits."""
     clock = draw(st.floats(0.0, 2000.0, allow_nan=False))
-    has_ceiling = draw(st.booleans())
+    has_ceiling = draw(st.integers(0, 2)) == 0
     ceiling = (
         Ceiling(
             limit=draw(st.integers(auto.min, auto.max)),
@@ -125,9 +125,9 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
         else None
     )
     hi_limit = max(auto.min, min(auto.max, _below(ceiling.limit))) if ceiling is not None else auto.max
-    # Bias half the draws toward small windows (1..10) where rounding boundaries live
-    if draw(st.booleans()) and auto.min <= min(hi_limit, 10):
-        limit = draw(st.integers(auto.min, min(hi_limit, 10)))
+    # Bias half the draws toward small windows (1..5) where rounding boundaries live
+    if draw(st.booleans()) and auto.min <= min(hi_limit, 5):
+        limit = draw(st.integers(auto.min, min(hi_limit, 5)))
     else:
         limit = draw(st.integers(auto.min, hi_limit))
 
@@ -187,9 +187,16 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
         stall_armed = draw(st.booleans())
         acked_ever = True if stall_armed else draw(st.booleans())
 
-    if phase_kind != "settling" and draw(st.booleans()):
+    if phase_kind != "settling" and draw(st.integers(0, 3)) > 0:
         completions = draw(st.integers(limit, limit + 4))
+        # Two samples satisfy evidence()'s len >= 2 requirement on the very first tick
         samples: tuple[Sample, ...] = (
+            Sample(
+                clock=max(0.0, clock - 2.0),
+                tok_s=1000.0,
+                rows_s=float(completions),
+                completions=completions,
+            ),
             Sample(clock=clock, tok_s=1000.0, rows_s=float(completions), completions=completions),
         )
         stall_armed = True
@@ -224,10 +231,8 @@ def check_transition(auto: Auto, before: State, limit: int, new: int) -> None:
         assert new < limit, (reason, limit, new)
     if reason == "revert":
         assert isinstance(before.phase, Trial), before.phase
-        if limit > before.phase.origin:
-            assert new <= limit, (reason, limit, new, before.phase)
-        else:
-            assert new >= limit, (reason, limit, new, before.phase)
+        expected = auto.clamp(auto.state, before.phase.origin)
+        assert new == expected, (reason, limit, new, expected, before.phase, auto.state.ceiling)
     if reason == "trial:up":
         assert new > limit
     if reason == "trial:down":
@@ -259,8 +264,8 @@ def test_every_decision_keeps_the_window_in_bounds_and_names_a_known_reason(data
 
 @st.composite
 def mixed_observations(draw, limit: int):
-    """Half chaotic observations, half clean evidence ticks so trials, skips, and verdicts are hit."""
-    if draw(st.booleans()):
+    """Mostly clean evidence ticks plus chaotic ticks so trials, skips, and verdicts are hit often."""
+    if draw(st.integers(0, 2)) > 0:
         return dict(
             waiting=draw(st.one_of(st.none(), st.just(0))),
             running=limit,
@@ -278,13 +283,13 @@ def mixed_observations(draw, limit: int):
     return draw(observations(limit))
 
 
-@settings(max_examples=max(300, settings().max_examples))
+@settings(max_examples=max(400, settings().max_examples))
 @given(st.data())
 def test_any_valid_state_transition_preserves_invariants_and_reason_contracts(data):
     """Starting from any invariant-valid state (including deep moves, down-trials, small limits,
     and active/released ceilings), every transition preserves invariants and reason contracts."""
     if data.draw(st.booleans()):
-        min_limit = data.draw(st.integers(1, 4))
+        min_limit = data.draw(st.integers(1, 2))
         max_limit = data.draw(st.integers(min_limit, 64))
         auto = Auto(min_limit=min_limit, max_limit=max_limit, seed=data.draw(st.integers(0, 2**16)))
     else:

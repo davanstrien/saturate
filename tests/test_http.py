@@ -303,7 +303,7 @@ def test_a_multipart_file_goes_by_its_base_name_and_a_stream_is_not_rewound(tmp_
 
     async def go():
         async with RawServer(ok) as server, HttpClient() as client:
-            with open(path, "rb") as f:
+            with open(path, "rb") as f:  # noqa: ASYNC230 — testing multipart with a sync file object
                 await client.post(f"{server.url}/v1/upload", form=multipart(None, {"file": f}))
             return server.received[0]
 
@@ -365,7 +365,7 @@ def test_bytes_can_be_sent_twice_and_an_open_file_cannot(tmp_path):
                 # (IOBasePayload._close); wait for that close so the second send never races
                 # ahead of the first send's cleanup
                 deadline = asyncio.get_running_loop().time() + 5.0
-                while not f.closed and asyncio.get_running_loop().time() < deadline:
+                while not f.closed and asyncio.get_running_loop().time() < deadline:  # noqa: ASYNC110
                     await asyncio.sleep(0.005)
                 assert f.closed, "first send did not close the open file"
                 await client.post(f"{server.url}/v1/upload", form=multipart(None, {"file": f}))

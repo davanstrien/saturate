@@ -58,7 +58,7 @@ target-version = "py310"
 exclude = ["*.md"]  # Markdown snippets: blacken-docs (CI), at 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.ty.terminal]
 error-on-warning = true

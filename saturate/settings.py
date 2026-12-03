@@ -112,12 +112,7 @@ def native(
     return number
 
 
-def coerce(
-    owner: str, table: tuple[Setting, ...], values: dict[str, object], *, allow_zero_underflow: bool = True
-) -> dict[str, Any]:
+def coerce(owner: str, table: tuple[Setting, ...], values: dict[str, object]) -> dict[str, Any]:
     """Validate `values` against `table` and return them coerced to native Python ints/floats."""
     check(owner, table, values)
-    return {
-        setting.name: native(owner, setting, values[setting.name], allow_zero_underflow=allow_zero_underflow)
-        for setting in table
-    }
+    return {setting.name: native(owner, setting, values[setting.name]) for setting in table}

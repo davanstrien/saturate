@@ -33,10 +33,11 @@ defaults or the output layout, often with no deprecation period. Pin an exact ve
   (matching `pump()`) instead of a bare `TypeError`.
 - `ParquetSink.flush()` now commits the updated dynamic schema pin only after the part write
   succeeds.
-- `call_endpoint()` with `retry_budget_s=math.inf` now refuses non-finite `Retry-After` waits
-  (such as overflowing delta-seconds) and `Retry-After` headers above `transport.MAX_RETRY_WAIT_S`
-  (24 h), failing the row with an explicit error instead of hanging indefinitely while continuing
-  to honour realistic hourly/daily quotas with upward jitter (#139).
+- `pump(..., retry_budget_s=math.inf)` (and `call_endpoint(..., budget_s=math.inf)`) now refuses
+  non-finite `429` `Retry-After` waits (such as overflowing delta-seconds) and `429` `Retry-After`
+  header values above `transport.MAX_RETRY_WAIT_S` (24 h, before 1.0–1.2× upward jitter), failing
+  the row with an explicit error instead of hanging indefinitely while continuing to honour
+  realistic hourly/daily quotas (#139).
 
 ## [0.3.4] - 2026-11-30
 

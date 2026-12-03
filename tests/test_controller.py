@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from saturate.controller import BP_CEILING_RELEASE_S, TICK_S, Auto, Reason, Settling, Trial
+from saturate.controller import BP_CEILING_RELEASE_S, TICK_S, Auto, Reason, Settling, Steady, Trial
 
 STEP = 8
 REASONS = set(typing.get_args(Reason))
@@ -533,12 +533,14 @@ def test_a_trial_holds_its_window_until_judged():
 
 
 def test_a_cut_during_a_trial_goes_no_higher_than_its_origin():
-    """A cut while a trial is open fails the trial: the window drops to at most where the trial
-    began, no revert follows, and the next trial uses the next move after a doubled backoff."""
+    """A non-queue cut while a trial is open fails the trial: the window drops to at most where
+    the trial began, no revert follows, and the next trial uses the next move after a doubled
+    backoff. (A queue cut uses the queue's own target and may stay above origin, though below
+    the trial window.)"""
     ctrl = Auto(target_waiting=8, initial=32, step=STEP)
     origin, trial, _, _ = climb_until(ctrl, 32, "trial:up", flat, latency_s=1.0)
     assert (origin, trial) == (32, 64)
-    traj, reasons = drive(ctrl, trial, [healthy(trial, waiting=100, latency_s=1.0)])  # step 64 -> 56
+    traj, reasons = drive(ctrl, trial, [healthy(trial, waiting=100, latency_s=1.0)])  # cap at half: 64 -> 32
     assert (traj, reasons) == ([32], ["cut:queue"])
     _, after, _, seen = climb_until(ctrl, 32, "trial:up", flat, latency_s=1.0)
     assert "revert" not in seen and seen.count("hold:plateau") == 1, seen
@@ -981,7 +983,7 @@ def test_slow_overshooting_trial_still_judges_and_reverts():
 FULL = dict(kv=0.99, hits=0.0)  # a full KV cache, unique prompts
 
 
-def test_preemptions_are_counted_from_the_first_reading_and_a_reset_is_not_a_preemption():
+def test_preemptions_are_counted_from_the_first_reading_and_a_reset_counts_as_one():
     """The engine's counter is cumulative: its first reading is the baseline (preemptions
     before this run are not this window's). A full cache with a preemption this tick halves
     the window. A counter that goes down (a restart, perhaps of one engine among several whose
@@ -1042,3 +1044,61 @@ def test_a_gap_in_the_counter_starts_a_new_baseline():
     ctrl.decide(healthy(64, preempts=None, kv=None, hits=None), 64)
     ctrl.decide(healthy(64, preempts=900, **FULL), 64)
     assert ctrl.state.preempted == 0 and ctrl.last_reason != "cut:kv"
+
+
+def test_reverting_a_down_trial_raises_the_window_back_to_origin():
+    """When a trial:down loses throughput, revert restores the higher origin window."""
+    ctrl = Auto(initial=64, min_limit=2, max_limit=512, seed=0)
+    limit = ctrl.initial
+    reverted_up = False
+    for _ in range(150):
+        tok_s = 1000.0 if limit >= 64 else 800.0
+        new = ctrl.decide(healthy(limit, waiting=0, tok_s=tok_s, latency_s=1.0), limit)
+        if ctrl.last_reason == "revert" and new > limit:
+            assert (limit, new) == (56, 64)
+            reverted_up = True
+            break
+        limit = new
+    assert reverted_up
+
+
+def test_small_windows_step_at_least_one_and_clear_anchor_on_floor():
+    """At small windows (<= 4), moves step by at least 1 before clamping: trial:down reaches
+    min_limit below 4, hold:floor fires only at min_limit (clearing any Steady.anchor), and
+    x1.25 at limit=2 opens trial:up rather than falsely reporting hold:ceiling."""
+    # (a) trial:down from 4 reaches min_limit=1, then hold:floor clears anchor
+    ctrl = Auto(initial=4, min_limit=1, max_limit=4, seed=0)
+    limit = ctrl.initial
+    seen_limits: list[int] = [limit]
+    seen_floor = False
+    for _ in range(120):
+        new = ctrl.decide(healthy(limit, waiting=0, tok_s=1000.0, latency_s=1.0), limit)
+        if new != limit:
+            seen_limits.append(new)
+        if ctrl.last_reason == "hold:floor":
+            assert limit == ctrl.min == 1
+            assert isinstance(ctrl.state.phase, Steady)
+            assert ctrl.state.phase.anchor is None
+            seen_floor = True
+            break
+        limit = new
+    assert seen_limits == [4, 3, 2, 1], seen_limits
+    assert seen_floor
+
+    # (b) x1.25 at limit=2 < max_limit=512 with no ceiling opens trial:up -> 3, not hold:ceiling
+    ctrl = Auto(initial=2, min_limit=2, max_limit=512, seed=0)
+    limit = ctrl.initial
+    for _ in range(120):
+        new = ctrl.decide(healthy(limit, waiting=0, tok_s=1000.0, latency_s=1.0), limit)
+        if ctrl.last_reason == "hold:ceiling":
+            raise AssertionError(f"unexpected hold:ceiling at limit={limit} < max={ctrl.max}")
+        if (
+            ctrl.last_reason == "trial:up"
+            and isinstance(ctrl.state.phase, Trial)
+            and ctrl.MOVES[ctrl.state.phase.move % len(ctrl.MOVES)] == 1.25
+        ):
+            assert (limit, new) == (2, 3)
+            break
+        limit = new
+    else:
+        raise AssertionError("expected x1.25 at limit=2 to open trial:up -> 3")

@@ -312,7 +312,7 @@ class Auto:
         bp_frac: float = 0.05,
         seed: int | None = None,
     ):
-        settings.check(
+        vals = settings.coerce(
             "Auto",
             AUTO_SETTINGS,
             dict(
@@ -329,6 +329,10 @@ class Auto:
                 seed=seed,
             ),
         )
+        target_waiting, initial = vals["target_waiting"], vals["initial"]
+        min_limit, max_limit, step = vals["min_limit"], vals["max_limit"], vals["step"]
+        kv_hi, hits_lo, improve = vals["kv_hi"], vals["hits_lo"], vals["improve"]
+        stall_ticks, bp_frac, seed = vals["stall_ticks"], vals["bp_frac"], vals["seed"]
         if max_limit < min_limit:
             raise ValueError(f"Auto requires min_limit <= max_limit, not {min_limit} > {max_limit}")
         self.lo, self.hi = max(1, target_waiting // 4), target_waiting * 2
@@ -653,13 +657,16 @@ def open_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
     phase = state.phase
     assert isinstance(phase, Steady)
     factor = auto.MOVES[phase.move % len(auto.MOVES)]
-    new = auto.clamp(state, round(limit * factor))
+    raw = max(limit + 1, round(limit * factor)) if factor > 1 else min(limit - 1, round(limit * factor))
+    new = auto.clamp(state, raw)
     seen = state.seen_ceiling
     if state.ceiling is None and seen is not None and limit <= seen.limit < new:
         new = min(new, _above(seen.limit))  # a released ceiling: probe past it by an eighth
     at_ceiling = state.ceiling is not None and limit >= _below(state.ceiling.limit)
     if new == limit or (factor < 1 and at_ceiling):  # nothing to try this way: the next move
-        skipped = replace(state, phase=replace(phase, waits=0, move=phase.move + 1, jitter=None), samples=())
+        skipped = replace(
+            state, phase=replace(phase, waits=0, move=phase.move + 1, anchor=None, jitter=None), samples=()
+        )
         at_floor = factor < 1 and not at_ceiling
         return limit, "hold:floor" if at_floor else "hold:ceiling", skipped
     ref = phase.anchor if new < limit and phase.anchor is not None else reading

@@ -10,7 +10,7 @@ import math
 import numbers
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import cast
+from typing import Any, cast
 
 
 @dataclass(frozen=True)
@@ -73,3 +73,36 @@ def check(owner: str, table: tuple[Setting, ...], values: dict[str, object]) -> 
         value = values[setting.name]
         if not setting.allows(value):
             raise ValueError(f"{owner} requires {setting.requirement()}, not {value!r}")
+
+
+def _infinite(value: object) -> bool:
+    """Whether `value` is already ±inf (as a float or Decimal)."""
+    if isinstance(value, float):
+        return math.isinf(value)
+    if isinstance(value, Decimal):
+        return value.is_infinite()
+    return False
+
+
+def native(owner: str, setting: Setting, value: object) -> int | float | None:
+    """Coerce an allowed setting value to Python's native int or float (or None), refusing
+    values whose float conversion overflows or rounds onto an excluded bound."""
+    if value is None:
+        return None
+    if setting.whole:
+        return int(cast(int, value))
+    try:
+        number = float(cast(float, value))
+    except OverflowError:
+        raise ValueError(f"{owner} requires {setting.requirement()}, not {value!r} (too large)") from None
+    if not setting.allows(number) or (math.isinf(number) and not _infinite(value)):
+        raise ValueError(
+            f"{owner} requires {setting.requirement()}, not {value!r}: it becomes {number!r} as a float"
+        )
+    return number
+
+
+def coerce(owner: str, table: tuple[Setting, ...], values: dict[str, object]) -> dict[str, Any]:
+    """Validate `values` against `table` and return them coerced to native Python ints/floats."""
+    check(owner, table, values)
+    return {setting.name: native(owner, setting, values[setting.name]) for setting in table}

@@ -4,13 +4,26 @@ come and go, zero ticks, latencies that jump); each rule must still keep these p
 
 import dataclasses
 import random
+from decimal import Decimal
+from fractions import Fraction
 
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from test_controller import REASONS
 
-from saturate.controller import Auto, Steady, Trial, _below
+from saturate.controller import (
+    MAX_EVIDENCE_TICKS,
+    Auto,
+    Ceiling,
+    Reading,
+    Sample,
+    Settling,
+    State,
+    Steady,
+    Trial,
+    _below,
+)
 from saturate.signals import Capacity
 
 maybe_count = st.one_of(st.none(), st.integers(0, 2000))
@@ -56,34 +69,238 @@ def autos(draw):
     return auto
 
 
+def check_invariants(auto: Auto, state: State, limit: int) -> None:
+    """Inductive state invariants that every Auto transition must preserve."""
+    assert auto.min <= limit <= auto.max, (limit, auto.min, auto.max)
+    if state.ceiling is not None:
+        assert auto.min <= state.ceiling.limit, (auto.min, state.ceiling)
+        assert limit <= max(auto.min, _below(state.ceiling.limit)), (limit, auto.min, state.ceiling)
+    phase = state.phase
+    if isinstance(phase, Trial):
+        assert phase.origin != limit, (phase, limit)
+        assert (limit > phase.origin) == (auto.MOVES[phase.move % len(auto.MOVES)] > 1), (phase, limit)
+        assert 1 <= phase.backoff <= auto.MAX_BACKOFF, phase
+        assert auto.min <= phase.origin <= auto.max, (phase, auto.min, auto.max)
+        assert state.stall_armed, state
+    elif isinstance(phase, Steady):
+        assert 1 <= phase.backoff <= auto.MAX_BACKOFF, phase
+        if phase.backoff == 1:
+            assert phase.jitter is None, phase
+        if phase.jitter is not None:
+            assert phase.backoff > 1 and phase.waits + 1 >= phase.backoff, phase
+        if phase.anchor is not None:
+            assert auto.MOVES[phase.move % len(auto.MOVES)] < 1, phase
+    elif isinstance(phase, Settling):
+        assert 1 <= phase.then.backoff <= auto.MAX_BACKOFF, phase
+        assert phase.then.jitter is None and phase.then.anchor is None, phase
+        assert not state.samples, state
+    assert len(state.samples) <= MAX_EVIDENCE_TICKS, len(state.samples)
+    if sum(s.completions for s in state.samples) > 0:
+        assert state.stall_armed, state
+    if state.stall_armed:
+        assert state.acked_ever, state
+
+
+@st.composite
+def valid_states(draw, auto: Auto) -> tuple[State, int]:
+    """An arbitrary invariant-valid (State, limit) triple covering all phases, moves, and small limits."""
+    clock = draw(st.floats(0.0, 2000.0, allow_nan=False))
+    has_ceiling = draw(st.integers(0, 2)) == 0
+    ceiling = (
+        Ceiling(
+            limit=draw(st.integers(auto.min, auto.max)),
+            met=draw(st.floats(0.0, clock, allow_nan=False)),
+            stepped=draw(st.booleans()),
+        )
+        if has_ceiling
+        else None
+    )
+    seen_ceiling = (
+        Ceiling(
+            limit=draw(st.integers(auto.min, auto.max)),
+            met=draw(st.floats(0.0, clock, allow_nan=False)),
+            stepped=False,
+        )
+        if ceiling is None and draw(st.booleans())
+        else None
+    )
+    hi_limit = max(auto.min, min(auto.max, _below(ceiling.limit))) if ceiling is not None else auto.max
+    # Bias half the draws toward small windows (1..5) where rounding boundaries live
+    if draw(st.booleans()) and auto.min <= min(hi_limit, 5):
+        limit = draw(st.integers(auto.min, min(hi_limit, 5)))
+    else:
+        limit = draw(st.integers(auto.min, hi_limit))
+
+    phase_kind = draw(st.sampled_from(["steady", "trial", "settling"]))
+    if phase_kind == "trial" and auto.min == auto.max:
+        phase_kind = "steady"
+
+    backoffs = [1, 2, 4, 8, 16, 32]
+    if phase_kind == "trial":
+        origin = draw(st.integers(auto.min, auto.max).filter(lambda o: o != limit))
+        widen = limit / origin
+        trial_lat = draw(st.floats(0.0, 10.0, allow_nan=False))
+        # Half the time build an already-settled trial so verdicts (keep/revert) fire immediately
+        if draw(st.booleans()):
+            opened = max(0.0, clock - 2 * trial_lat * max(1.0, widen) - 1.0)
+            ticks = draw(st.integers(3, 10))
+        else:
+            opened = draw(st.floats(0.0, clock, allow_nan=False))
+            ticks = draw(st.integers(0, 10))
+        valid_moves = [i for i in range(10) if (auto.MOVES[i % len(auto.MOVES)] > 1) == (limit > origin)]
+        phase: Steady | Trial | Settling = Trial(
+            origin=origin,
+            ref=Reading(tok_s=1000.0, rows_s=10.0),
+            opened=opened,
+            widen=widen,
+            move=draw(st.sampled_from(valid_moves)),
+            backoff=draw(st.sampled_from(backoffs)),
+            latency_s=trial_lat,
+            ticks=ticks,
+        )
+        stall_armed = True
+        acked_ever = True
+    elif phase_kind == "settling":
+        then = Steady(
+            waits=0,
+            backoff=draw(st.sampled_from(backoffs)),
+            move=draw(st.integers(0, 9)),
+        )
+        since = draw(st.floats(0.0, clock, allow_nan=False))
+        phase = Settling(since=since, until=since + draw(st.floats(0.0, 30.0, allow_nan=False)), then=then)
+        stall_armed = draw(st.booleans())
+        acked_ever = True if stall_armed else draw(st.booleans())
+    else:
+        move = draw(st.integers(0, 9))
+        backoff = draw(st.sampled_from(backoffs))
+        # Half the time build a due steady state (jitter=0) so open_trial runs immediately
+        if draw(st.booleans()):
+            waits = backoff - 1
+            jitter = 0 if backoff > 1 else None
+        else:
+            waits = draw(st.integers(0, backoff))
+            can_jitter = backoff > 1 and waits + 1 >= backoff
+            jitter = draw(st.one_of(st.none(), st.integers(0, auto.JITTER_TICKS))) if can_jitter else None
+        is_down = auto.MOVES[move % len(auto.MOVES)] < 1
+        anchor = Reading(tok_s=1000.0, rows_s=10.0) if (is_down and draw(st.booleans())) else None
+        phase = Steady(waits=waits, backoff=backoff, move=move, anchor=anchor, jitter=jitter)
+        stall_armed = draw(st.booleans())
+        acked_ever = True if stall_armed else draw(st.booleans())
+
+    if phase_kind != "settling" and draw(st.integers(0, 3)) > 0:
+        completions = draw(st.integers(limit, limit + 4))
+        # Two samples satisfy evidence()'s len >= 2 requirement on the very first tick
+        samples: tuple[Sample, ...] = (
+            Sample(
+                clock=max(0.0, clock - 2.0),
+                tok_s=1000.0,
+                rows_s=float(completions),
+                completions=completions,
+            ),
+            Sample(clock=clock, tok_s=1000.0, rows_s=float(completions), completions=completions),
+        )
+        stall_armed = True
+        acked_ever = True
+    else:
+        samples = ()
+
+    state = State(
+        clock=clock,
+        phase=phase,
+        ceiling=ceiling,
+        seen_ceiling=seen_ceiling,
+        samples=samples,
+        latency_s=draw(st.one_of(st.none(), st.floats(0.1, 60.0, allow_nan=False))),
+        acked_ever=acked_ever,
+        silent_s=0.0 if samples else draw(st.floats(0.0, 20.0, allow_nan=False)),
+        stall_armed=stall_armed,
+        preempts=draw(st.one_of(st.none(), st.integers(0, 100))),
+        preempted=0,
+    )
+    return state, limit
+
+
+def check_transition(auto: Auto, before: State, limit: int, new: int) -> None:
+    """Assert post-decision invariants and reason contracts for one tick."""
+    reason = auto.last_reason
+    assert reason in REASONS, reason
+    check_invariants(auto, auto.state, new)
+    if reason.startswith("hold"):
+        assert new == limit, (reason, limit, new)
+    if reason.startswith("cut"):
+        assert new < limit, (reason, limit, new)
+    if reason == "revert":
+        assert isinstance(before.phase, Trial), before.phase
+        expected = auto.clamp(auto.state, before.phase.origin)
+        assert new == expected, (reason, limit, new, expected, before.phase, auto.state.ceiling)
+    if reason == "trial:up":
+        assert new > limit
+    if reason == "trial:down":
+        assert new < limit
+    if reason == "hold:floor":
+        assert limit == auto.min, (limit, auto.min, before)
+    if reason == "hold:ceiling":
+        at_bp = auto.state.ceiling is not None and limit >= _below(auto.state.ceiling.limit)
+        assert limit == auto.max or at_bp, (limit, auto.max, auto.state.ceiling, before)
+    slow_start = isinstance(before.phase, Steady) and before.phase.backoff == 1
+    if slow_start and before.phase.jitter is None:
+        assert reason != "hold:jitter", before.phase
+
+
 @given(st.data())
 def test_every_decision_keeps_the_window_in_bounds_and_names_a_known_reason(data):
-    """For any observations: the window stays within [min_limit, max_limit]; a hold keeps it, a
-    cut or revert never raises it, a trial moves it the way its name says; any rise stays under
-    an active backpressure ceiling; a due trial in slow-start (backoff 1) is never delayed by
-    jitter."""
+    """For any observations: the window stays within [min_limit, max_limit] and preserves
+    invariants; a hold keeps it, a cut lowers it, a revert moves back toward trial.origin,
+    a trial moves it the way its name says; any rise stays under an active backpressure
+    ceiling; a due trial in slow-start (backoff 1) is never delayed by jitter."""
     auto = data.draw(autos())
     limit = auto.initial
     for _ in range(data.draw(st.integers(1, 120))):
         before = auto.state
         new = auto.decide(data.draw(observations(limit)), limit)
-        reason = auto.last_reason
-        assert reason in REASONS, reason
-        assert auto.min <= new <= auto.max, (new, auto.min, auto.max)
-        if reason.startswith("hold"):
-            assert new == limit, (reason, limit, new)
-        if reason.startswith(("cut", "revert")):
-            assert new <= limit, (reason, limit, new)
-        if reason == "trial:up":
-            assert new > limit
-        if reason == "trial:down":
-            assert new < limit
-        ceiling = auto.state.ceiling
-        if new > limit and ceiling is not None:
-            assert new <= max(auto.min, _below(ceiling.limit)), (new, ceiling)
-        slow_start = isinstance(before.phase, Steady) and before.phase.backoff == 1
-        if slow_start and before.phase.jitter is None:
-            assert reason != "hold:jitter", before.phase
+        check_transition(auto, before, limit, new)
+        limit = new
+
+
+@st.composite
+def mixed_observations(draw, limit: int):
+    """Mostly clean evidence ticks plus chaotic ticks so trials, skips, and verdicts are hit often."""
+    if draw(st.integers(0, 2)) > 0:
+        return dict(
+            waiting=draw(st.one_of(st.none(), st.just(0))),
+            running=limit,
+            inflight=limit,
+            backpressure=0,
+            successes=draw(st.integers(limit, limit + 4)),
+            input_bound=False,
+            kv=None,
+            hits=None,
+            tok_s=draw(st.floats(100.0, 2000.0, allow_nan=False)),
+            latency_s=draw(st.floats(0.1, 5.0, allow_nan=False)),
+            oldest_s=0.0,
+            tick_s=2.0,
+        )
+    return draw(observations(limit))
+
+
+@settings(max_examples=max(400, settings().max_examples))
+@given(st.data())
+def test_any_valid_state_transition_preserves_invariants_and_reason_contracts(data):
+    """Starting from any invariant-valid state (including deep moves, down-trials, small limits,
+    and active/released ceilings), every transition preserves invariants and reason contracts."""
+    if data.draw(st.booleans()):
+        min_limit = data.draw(st.integers(1, 2))
+        max_limit = data.draw(st.integers(min_limit, 64))
+        auto = Auto(min_limit=min_limit, max_limit=max_limit, seed=data.draw(st.integers(0, 2**16)))
+    else:
+        auto = data.draw(autos())
+    state, limit = data.draw(valid_states(auto))
+    check_invariants(auto, state, limit)
+    auto.state = state
+    for _ in range(data.draw(st.integers(1, 5))):
+        before = auto.state
+        new = auto.decide(data.draw(mixed_observations(limit)), limit)
+        check_transition(auto, before, limit, new)
         limit = new
 
 
@@ -225,7 +442,12 @@ whole = st.one_of(
     st.text(max_size=2),
     st.integers(10**300, 10**400),
 )
-real = st.one_of(st.floats(allow_nan=True, allow_infinity=True), st.text(max_size=2), st.fractions())
+real = st.one_of(
+    st.floats(allow_nan=True, allow_infinity=True),
+    st.text(max_size=2),
+    st.fractions(),
+    st.decimals(allow_nan=True, allow_infinity=True),
+)
 SETTINGS = dict(
     target_waiting=whole,
     initial=st.one_of(st.none(), whole),
@@ -253,6 +475,50 @@ def test_any_configuration_is_refused_up_front_or_runs(data):
     for _ in range(data.draw(st.integers(1, 60))):
         limit = auto.decide(data.draw(observations(limit)), limit)
         assert auto.min <= limit <= auto.max
+
+
+def test_decimal_and_fraction_settings_work_through_down_trials():
+    """Accepted Decimal/Fraction real settings must coerce to native floats at construction
+    and never crash mid-run (e.g. float * Decimal during a trial:down verdict); values that
+    overflow or round onto an excluded bound are refused up front."""
+    from saturate import settings as _settings
+
+    for improve in (Decimal("1.05"), Fraction(21, 20)):
+        auto = Auto(
+            initial=16,
+            max_limit=16,
+            improve=improve,  # ty: ignore[invalid-argument-type]
+            bp_frac=Decimal("0.05"),  # ty: ignore[invalid-argument-type]
+            kv_hi=Decimal("0.9"),  # ty: ignore[invalid-argument-type]
+            hits_lo=Decimal("0.5"),  # ty: ignore[invalid-argument-type]
+            seed=0,
+        )
+        assert type(auto.improve) is float and type(auto.bp_frac) is float
+        assert type(auto.kv_hi) is float and type(auto.hits_lo) is float
+        limit = auto.initial
+        seen_down = False
+        seen_verdict = False
+        for _ in range(30):
+            limit = auto.decide(dict(inflight=limit, successes=limit, tok_s=1000.0, latency_s=1.0), limit)
+            if auto.last_reason == "trial:down":
+                seen_down = True
+            elif seen_down and auto.last_reason in ("hold:kept", "revert"):
+                seen_verdict = True
+                break
+        assert seen_down and seen_verdict
+    with pytest.raises(ValueError, match="improve"):
+        Auto(improve=Decimal("1.000000000000000000001"))  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="improve"):
+        Auto(improve=Decimal("1e500"))  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="improve"):
+        Auto(improve=Fraction(10**400, 1))  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="kv_hi"):
+        Auto(kv_hi=Decimal("1e-500"))  # ty: ignore[invalid-argument-type]
+    # Finite Decimal overflowing to inf must be refused even when the Setting's inf bound is closed
+    closed_inf = _settings.Setting("budget", whole=False, low=0)
+    with pytest.raises(ValueError, match="budget"):
+        _settings.native("test", closed_inf, Decimal("1e500"))
+    assert _settings.native("test", closed_inf, Decimal("Infinity")) == float("inf")
 
 
 @pytest.mark.parametrize(

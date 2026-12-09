@@ -37,7 +37,7 @@ PROBE_TIMEOUT_S = 30.0
 def probe_body(model: str | None) -> dict:
     """A tiny request for any OpenAI-style route: a chat server answers it in milliseconds,
     an embeddings or other route rejects the extra fields with a 4xx — alive either way under
-    the < 500 rule. It carries the caller's model so a multi-model server resolves the same
+    the 2xx–4xx rule. It carries the caller's model so a multi-model server resolves the same
     backend. Never a caller's own body: a long generation cannot answer inside the probe
     timeout, and a poison body would hold the circuit open on a healthy server."""
     return {
@@ -82,7 +82,7 @@ class Breaker:
     """Sustained all-failure means the server is down, not busy — stop feeding
     rows into the dead zone. Counts consecutive 5xx/transport *attempts*
     (poison 4xx never count); opens at `threshold`, probes until any
-    server-generated response (<500), and gives up after `max_open_s` so a
+    server-generated 2xx–4xx response, and gives up after `max_open_s` so a
     dead server exits instead of burning Job money forever."""
 
     def __init__(self, threshold: int = 8, probe_interval: float = 1.0, max_open_s: float = 600.0):
@@ -104,9 +104,9 @@ class Breaker:
         """Called at admission AND before every retry attempt — an open breaker
         pauses the whole pump, not just new rows. One caller probes; the rest
         wait on the close event (no double-counted opens). The probe is
-        `probe_body(model)` posted to the caller's own route: any response below
-        500, a 4xx included, proves the server is up — except a 2xx that is not
-        a JSON object, which is something answering in the server's place."""
+        `probe_body(model)` posted to the caller's own route: any 2xx–4xx
+        response, a 4xx included, proves the server is up — except a 2xx that is
+        not a JSON object, which is something answering in the server's place."""
         while True:
             if self.dead:
                 raise FatalTransportError(
@@ -384,12 +384,12 @@ def _count(value) -> int:
 
 
 def _server_answered(r: Reply) -> bool:
-    """Whether a probe's response came from the inference server: any status below 500, except
+    """Whether a probe's response came from the inference server: any 2xx–4xx status, except
     a 2xx without a JSON object (a proxy or maintenance page answering in the server's place,
     which would close the circuit only for it to open again on the next rows)."""
     if 200 <= r.status_code < 300:
         return _json_object(r) is not None
-    return r.status_code < 500
+    return 300 <= r.status_code < 500
 
 
 def _json_object(r: Reply) -> dict | None:

@@ -290,7 +290,9 @@ async def call_endpoint(
             errors[-1] = result.error.replace(" after retries:", f" ({reason}):", 1)
             return None, _row_error(errors)
         wait, delay = next_wait(delay, result.retry_after)
-        await asyncio.sleep(min(wait, max(0.0, left())))
+        if wait >= left():  # waiting out the remaining budget buys no retry: fail immediately
+            return None, _row_error(errors)
+        await asyncio.sleep(wait)
     return None, _row_error(errors)
 
 

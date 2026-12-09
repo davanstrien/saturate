@@ -93,6 +93,58 @@ def test_retry_after_capped_by_budget(monkeypatch):
 @pytest.mark.internals
 @pytest.mark.parametrize(
     "header",
+    ["86401", "3601", "3600", "9" * 400],
+    ids=["over-24h", "over-budget", "at-budget", "overflow"],
+)
+def test_finite_budget_fails_fast_when_retry_after_exceeds_budget(monkeypatch, header):
+    """Under a finite budget (such as the default 3600 s), a Retry-After that already meets or
+    exceeds the remaining budget fails immediately without sleeping out the whole budget."""
+    waits: list[float] = []
+
+    async def record(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    client = _Client(_Resp(429, {"retry-after": header}))
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            _Observed(),
+            budget_s=3600.0,
+        )
+    )
+    assert body is None and err is not None and error_class(err) == "http 429"
+    assert client.posts == 1
+    assert waits == []
+
+
+@pytest.mark.internals
+def test_finite_budget_fails_fast_real_sleep():
+    """With real asyncio.sleep, a 429 Retry-After longer than a 10 s finite budget returns
+    immediately instead of sleeping for 10 seconds."""
+    client = _Client(_Resp(429, {"retry-after": "86401"}))
+    t0 = time.monotonic()
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            _Observed(),
+            budget_s=10.0,
+        )
+    )
+    assert body is None and err is not None and error_class(err) == "http 429"
+    assert client.posts == 1
+    assert time.monotonic() - t0 < 1.0  # did not sleep out the 10 s budget
+
+
+@pytest.mark.internals
+@pytest.mark.parametrize(
+    "header",
     [
         "9" * 400,  # overflows float() to inf
         "86401",  # just above MAX_RETRY_WAIT_S (24 h)
@@ -694,6 +746,98 @@ def test_next_wait_stays_within_the_jitter_ceiling(delay, fraction):
 def test_next_wait_never_undercuts_a_server_given_wait(delay, retry_after, fraction):
     wait, _ = next_wait(delay, retry_after, uniform=at(fraction))
     assert retry_after <= wait <= retry_after * 1.2 + 1e-9
+
+
+@pytest.mark.internals
+@given(
+    budget=st.one_of(
+        st.integers(min_value=0, max_value=100_000_000).map(lambda ms: ms / 1000.0),
+        st.just(math.inf),
+    ),
+    steps=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=50_000).map(lambda ms: ms / 1000.0),  # send_dt
+            st.integers(min_value=0, max_value=500_000).map(lambda ms: ms / 1000.0),  # gate_dt
+            st.sampled_from(["ok", "500", "400", "429_none", "429_ra", "429_inf"]),
+            st.integers(min_value=0, max_value=200_000_000).map(lambda ms: ms / 1000.0),  # ra_s
+            st.integers(min_value=0, max_value=1000).map(lambda k: k / 1000.0),  # uniform fraction
+        ),
+        min_size=5,
+        max_size=5,
+    ),
+)
+def test_call_endpoint_never_sleeps_without_buying_a_retry(budget, steps):
+    """Under any finite or infinite budget, every backoff sleep must be strictly shorter than the
+    remaining budget (no dead sleeps that burn out the budget only to exit without retrying),
+    and no sleep is ever negative or infinite."""
+    import types
+
+    now = 10.0
+    t0_est = now
+    sleeps: list[tuple[float, float]] = []  # (sleep_s, remaining_budget_before_sleep)
+    idx = 0
+    orig_next_wait = transport.next_wait
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now, idx
+        sleeps.append((seconds, budget - (now - t0_est)))
+        now += seconds
+        idx += 1
+
+    def fake_next_wait(delay: float, retry_after: float | None = None, uniform=None):
+        frac = steps[idx][4]
+        return orig_next_wait(delay, retry_after, uniform=at(frac))
+
+    class _FakeBreaker(Breaker):
+        async def gate(self, client, probe_url, model=None) -> None:
+            nonlocal now, t0_est
+            g0 = now
+            now += steps[idx][1]
+            t0_est += now - g0
+
+    class _FakeClient:
+        timeouts = Timeouts()
+        posts = 0
+
+        async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
+            nonlocal now
+            self.posts += 1
+            send_dt, _, kind, ra_s, _ = steps[idx]
+            now += send_dt
+            if kind == "ok":
+                return _Ok(200)
+            if kind == "500":
+                return _Resp(500)
+            if kind == "400":
+                return _Resp(400)
+            if kind == "429_none":
+                return _Resp(429)
+            if kind == "429_inf":
+                return _Resp(429, {"retry-after": "9" * 400})
+            return _Resp(429, {"retry-after": f"{ra_s:.6f}"})
+
+    client = _FakeClient()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
+        mp.setattr(transport.asyncio, "sleep", fake_sleep)
+        mp.setattr(transport, "next_wait", fake_next_wait)
+        asyncio.run(
+            call_endpoint(
+                cast(HttpClient, client),
+                "http://x",
+                make_json_request("/chat/completions", {}),
+                _FakeBreaker(),
+                _Observed(),
+                budget_s=budget,
+            )
+        )
+
+    assert 1 <= client.posts <= 5
+    assert all(math.isfinite(s) and 0.0 <= s < rem for s, rem in sleeps)
+    # Every sleep buys another attempt, except at exact float64 ULP non-associativity boundaries.
+    if len(sleeps) > client.posts - 1:
+        last_s, last_rem = sleeps[-1]
+        assert len(sleeps) == client.posts and (last_rem - last_s) <= 64 * math.ulp(max(1.0, now))
 
 
 @given(

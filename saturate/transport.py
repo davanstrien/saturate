@@ -244,7 +244,9 @@ async def call_endpoint(
     that always fails (a 500 on one bad image) would otherwise cut the window on every retry and
     hold it at the floor. Many rows failing still counts many times; the breaker sees every attempt.
     `budget_s` is the row's total wall-clock for its attempts (RETRY_BUDGET_S when None): a retry of
-    a request that legitimately takes minutes needs a budget of several of them. When `budget_s` is
+    a request that legitimately takes minutes needs a budget of several of them. Under a finite
+    `budget_s`, any retry wait (backoff or `Retry-After`) that meets or exceeds the remaining
+    budget fails the row immediately instead of sleeping out the budget. When `budget_s` is
     infinite, a 429 Retry-After header value that is non-finite or exceeds MAX_RETRY_WAIT_S (24 h,
     before 1.0–1.2x upward jitter) fails the row immediately with an explicit error instead of
     hanging indefinitely."""
@@ -290,7 +292,13 @@ async def call_endpoint(
             errors[-1] = result.error.replace(" after retries:", f" ({reason}):", 1)
             return None, _row_error(errors)
         wait, delay = next_wait(delay, result.retry_after)
-        await asyncio.sleep(min(wait, max(0.0, left())))
+        if wait >= left():  # waiting out the remaining budget buys no retry: fail immediately
+            if ra is not None and wait > 0:
+                wait_str = f"{ra:g}s" if math.isfinite(ra) else str(ra)
+                reason = f"Retry-After {wait_str} exceeds remaining budget"
+                errors[-1] = result.error.replace(" after retries:", f" ({reason}):", 1)
+            return None, _row_error(errors)
+        await asyncio.sleep(wait)
     return None, _row_error(errors)
 
 

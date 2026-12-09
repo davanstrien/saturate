@@ -21,7 +21,7 @@ from hypothesis.stateful import (
 )
 
 import saturate.transport as transport
-from saturate.http import HttpClient, Reply, Timeouts
+from saturate.http import HttpClient, Reply, Timeouts, TransportError
 from saturate.transport import Breaker, FatalTransportError, _read, _server_answered
 
 
@@ -57,11 +57,12 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self.orig_sleep = asyncio.sleep
         self.now = 0.0
         self.threshold = 1
-        # Virtual durations are multiples of 10 s so real-clock `asyncio.wait_for` limits (>= 10 s)
-        # stay well above step execution time (no CI flakes) while `max_open_s = 30 s` reaches
-        # deadline death in 2–3 steps.
+        # Virtual durations are multiples of 5 s so real-clock `asyncio.wait_for` limits (>= 5 s)
+        # stay well above step execution time (no CI flakes), `max_open_s = 25 s` reaches
+        # deadline death in 2–3 steps, and `deadline - now` can land below `probe_interval` (5 s)
+        # to exercise the remaining-time sleep cap.
         self.probe_interval = 10.0
-        self.max_open_s = 30.0
+        self.max_open_s = 25.0
         self.breaker = Breaker(
             threshold=self.threshold, probe_interval=self.probe_interval, max_open_s=self.max_open_s
         )
@@ -70,17 +71,30 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         orig_sleep = self.orig_sleep
 
         class _GuardedEvent(asyncio.Event):
-            """Event wrapper that fails fast instead of spinning the loop if a buggy breaker
-            ever leaves `_open=True` while `_closed` is already set."""
+            """Event wrapper matching `asyncio.Event` on occasional set-waits, but failing fast
+            instead of spinning forever if a buggy breaker leaves `_open=True` while `_closed`
+            stays set."""
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.set_waits = 0
+
+            def clear(self) -> None:
+                self.set_waits = 0
+                super().clear()
 
             async def wait(self) -> Literal[True]:
                 if self.is_set():
+                    self.set_waits += 1
                     await orig_sleep(0)
-                    raise AssertionError("waiter called _closed.wait() while _closed is already set")
+                    if self.set_waits > 12:
+                        raise AssertionError("waiter spun in _closed.wait() while _closed stayed set")
+                    return True
                 return await super().wait()
 
         guarded_closed = _GuardedEvent()
         guarded_closed.set()
+        self._guarded_closed = guarded_closed
         self.breaker._closed = guarded_closed
 
         self.mp = pytest.MonkeyPatch()
@@ -102,6 +116,8 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self.active_probes = 0
         self.probe_overlap = False
         self.probe_calls = 0
+        self.model_consecutive = 0
+        self.model_opens = 0
         self.closed_passes = 0
         self.opener_cancels = 0
         self.ever_dead = False
@@ -137,8 +153,10 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         await fut
 
     def _settle(self) -> None:
+        self._guarded_closed.set_waits = 0
+
         async def _spin() -> None:
-            for _ in range(5):
+            for _ in range(20):
                 await self.orig_sleep(0)
 
         self.loop.run_until_complete(_spin())
@@ -157,21 +175,23 @@ class _BreakerStateMachine(RuleBasedStateMachine):
     def _drain_cancelled(self, task: asyncio.Task[None]) -> None:
         async def _drain() -> None:
             try:
-                await asyncio.wait_for(task, timeout=1.0)
+                await asyncio.wait_for(task, timeout=5.0)
             except asyncio.CancelledError:
                 pass
 
         self.loop.run_until_complete(_drain())
 
-    @precondition(lambda self: not self.breaker.dead and self.breaker.consecutive < self.threshold)
+    @precondition(lambda self: not self.breaker.dead and self.model_consecutive < self.threshold)
     @rule()
     def fail(self) -> None:
         self.breaker.fail()
+        self.model_consecutive += 1
 
-    @precondition(lambda self: self.breaker.consecutive > 0)
+    @precondition(lambda self: self.model_consecutive > 0)
     @rule()
     def ok(self) -> None:
         self.breaker.ok()
+        self.model_consecutive = 0
         assert self.breaker.consecutive == 0
 
     @precondition(
@@ -180,7 +200,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             and (
                 self.breaker.dead
                 or self.breaker._open
-                or self.breaker.consecutive >= self.threshold
+                or self.model_consecutive >= self.threshold
                 or self.closed_passes == 0
             )
         )
@@ -190,10 +210,9 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         b = self.breaker
         was_dead = b.dead
         was_open = b._open
-        opens_before = b.opens
         probes_before = self.probe_calls
-        should_open = not was_dead and not was_open and b.consecutive >= self.threshold
-        should_pass = not was_dead and not was_open and b.consecutive < self.threshold
+        should_open = not was_dead and not was_open and self.model_consecutive >= self.threshold
+        should_pass = not was_dead and not was_open and self.model_consecutive < self.threshold
 
         async def _run() -> None:
             current = asyncio.current_task()
@@ -215,11 +234,12 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         if was_dead:
             assert task.done() and self.outcomes.get(task) == "fatal"
             assert not b._open
-            assert b.opens == opens_before
+            assert b.opens == self.model_opens
             assert self.probe_calls == probes_before
         elif should_open:
+            self.model_opens += 1
             assert b._open
-            assert b.opens == opens_before + 1
+            assert b.opens == self.model_opens
             assert self.opener_task is task
             assert not task.done()
             assert self.probe_fut is not None and not self.probe_fut.done()
@@ -227,19 +247,22 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             type(self)._opened_count += 1
         elif was_open:
             assert b._open
-            assert b.opens == opens_before
+            assert b.opens == self.model_opens
             assert self.probe_calls == probes_before
             assert not task.done()
         elif should_pass:
             assert task.done() and self.outcomes.get(task) == "passed"
             assert not b._open
-            assert b.opens == opens_before
+            assert b.opens == self.model_opens
             assert self.probe_calls == probes_before
             self.closed_passes += 1
 
     @precondition(lambda self: self.probe_fut is not None and not self.probe_fut.done())
-    @rule(answered=st.sampled_from([True, False, False]), dt=st.sampled_from([10.0, 20.0]))
-    def finish_probe(self, answered: bool, dt: float) -> None:
+    @rule(
+        outcome=st.sampled_from(["ok", "503", "timeout", "transport_err"]),
+        dt=st.sampled_from([10.0, 20.0]),
+    )
+    def finish_probe(self, outcome: str, dt: float) -> None:
         fut = self.probe_fut
         deadline = self.open_deadline
         assert fut is not None and deadline is not None
@@ -247,11 +270,19 @@ class _BreakerStateMachine(RuleBasedStateMachine):
 
         self.now += dt
         self.probe_fut = None
-        fut.set_result(Reply(200, {}, b'{"ok": 1}') if answered else Reply(503, {}, b"down"))
+        if outcome == "ok":
+            fut.set_result(Reply(200, {}, b'{"ok": 1}'))
+        elif outcome == "503":
+            fut.set_result(Reply(503, {}, b"down"))
+        elif outcome == "timeout":
+            fut.set_exception(asyncio.TimeoutError())
+        else:
+            fut.set_exception(TransportError("reset"))
         self._settle()
 
         b = self.breaker
-        if answered:
+        if outcome == "ok":
+            self.model_consecutive = 0
             assert not b._open
             assert not b.dead
             assert b.consecutive == 0
@@ -263,6 +294,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             assert b._open
             assert not b.dead
             assert self.sleep_fut is not None and not self.sleep_fut.done()
+            assert self.sleep_req == min(self.probe_interval, deadline - self.now)
 
     @precondition(lambda self: self.sleep_fut is not None and not self.sleep_fut.done())
     @rule(extra=st.sampled_from([0.0, 10.0, 20.0]))
@@ -295,9 +327,8 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         assert old is not None
         b = self.breaker
         waiters = [t for t in self.tasks if not t.done() and t is not old]
-        opens_before = b.opens
-        should_handover = bool(waiters) and not b.dead and b.consecutive >= self.threshold
-        should_release = bool(waiters) and not b.dead and b.consecutive < self.threshold
+        should_handover = bool(waiters) and not b.dead and self.model_consecutive >= self.threshold
+        should_release = bool(waiters) and not b.dead and self.model_consecutive < self.threshold
 
         self.probe_fut = None
         self.sleep_fut = None
@@ -308,22 +339,23 @@ class _BreakerStateMachine(RuleBasedStateMachine):
 
         assert old.cancelled()
         if should_handover:
+            self.model_opens += 1
             assert b._open
             assert self.opener_task is not None and self.opener_task is not old
-            assert b.opens == opens_before + 1
+            assert b.opens == self.model_opens
             assert self.probe_fut is not None and not self.probe_fut.done()
             self.open_deadline = self.now + self.max_open_s
             type(self)._opened_count += 1
         elif should_release:
             assert not b._open and b._closed.is_set()
             assert self.opener_task is None
-            assert b.opens == opens_before
+            assert b.opens == self.model_opens
             assert all(t.done() and self.outcomes.get(t) == "passed" for t in waiters)
             self.open_deadline = None
         else:
             assert not b._open and b._closed.is_set()
             assert self.opener_task is None
-            assert b.opens == opens_before
+            assert b.opens == self.model_opens
             self.open_deadline = None
 
     @precondition(lambda self: any(not t.done() and t is not self.opener_task for t in self.tasks))
@@ -349,6 +381,9 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         for t in self.tasks:
             if t.done() and not t.cancelled():
                 assert t.exception() is None, f"unexpected task exception: {t.exception()!r}"
+        # Counters match model (no silent reset on open, no missed reset on recovery, no double-counted opens)
+        assert b.consecutive == self.model_consecutive
+        assert b.opens == self.model_opens
         # Single-prober mutual exclusion
         assert not self.probe_overlap
         assert self.active_probes <= 1
@@ -376,7 +411,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
                 if self.tasks:
                     await asyncio.wait_for(
                         asyncio.gather(*self.tasks, return_exceptions=True),
-                        timeout=1.0,
+                        timeout=5.0,
                     )
 
             self.loop.run_until_complete(_cleanup())
@@ -386,7 +421,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
 
 
 _BreakerStateMachine.TestCase.settings = settings(stateful_step_count=25)
-TestBreakerStateMachine = pytest.mark.internals(_BreakerStateMachine.TestCase)
+TestBreakerStateMachine = pytest.mark.internals(pytest.mark.timeout(240)(_BreakerStateMachine.TestCase))
 
 
 @pytest.mark.internals

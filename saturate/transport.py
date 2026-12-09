@@ -260,14 +260,17 @@ async def call_endpoint(
     for attempt in range(5):
         if attempt and (not RETRY_ACTIVE or left() <= 0):
             return None, _row_error(errors)  # hard wall-clock deadline: no attempt starts past it
-        if attempt:
-            observe(Attempt(retry=True))
         g0 = time.monotonic()
         await breaker.gate(client, url, (req.json or {}).get("model"))  # an open breaker pauses retries too
         t0 += time.monotonic() - g0  # breaker-open time never consumes the row budget
+        rem = left()
+        if attempt and (not RETRY_ACTIVE or rem <= 0):
+            return None, _row_error(errors)  # clock ticked past the deadline before send: never cap at <= 0
+        if attempt:
+            observe(Attempt(retry=True))
         a0 = time.monotonic()
         try:
-            result = _read(await _send(client, url, req, retry=attempt > 0, left=left()))
+            result = _read(await _send(client, url, req, retry=attempt > 0, left=rem))
         except (TransportError, asyncio.TimeoutError) as e:  # TimeoutError: a retry's wall-clock cap
             result = transport_failure(e)
         if isinstance(result, dict):  # a success: there is a result to hand on

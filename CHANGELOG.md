@@ -8,6 +8,15 @@ saturate is experimental. Before 1.0, any minor release (0.x) can change the API
 defaults or the output layout, often with no deprecation period. Pin an exact version
 (for example `saturate==0.3.5`) if you depend on current behaviour.
 
+## [Unreleased]
+
+### Fixed
+
+- `call_endpoint()` now fails a row immediately under a finite `retry_budget_s` whenever the
+  computed retry wait (backoff or `429` `Retry-After`) already meets or exceeds the remaining
+  budget, instead of sleeping out the entire remaining budget only to fail without retrying,
+  and names the `Retry-After` reason in the row error (#146).
+
 ## [0.3.5] - 2026-12-03
 
 Reliability and edge-case fixes across the controller, transport, sink, and settings —

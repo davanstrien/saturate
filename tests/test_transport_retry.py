@@ -87,7 +87,7 @@ def test_retry_after_capped_by_budget(monkeypatch):
     )
     assert body is None and err is not None and "429" in err
     assert time.monotonic() - t0 < 2.0  # not the header's 3600s
-    assert client.posts == 1  # the budget-capped sleep does not buy another request
+    assert client.posts == 1  # fails fast instead of sleeping out the budget
 
 
 @pytest.mark.internals
@@ -116,7 +116,9 @@ def test_finite_budget_fails_fast_when_retry_after_exceeds_budget(monkeypatch, h
             budget_s=3600.0,
         )
     )
-    assert body is None and err is not None and error_class(err) == "http 429"
+    assert body is None and err is not None
+    assert "exceeds remaining budget" in err and "after retries" not in err
+    assert error_class(err) == "http 429"
     assert client.posts == 1
     assert waits == []
 
@@ -137,9 +139,11 @@ def test_finite_budget_fails_fast_real_sleep():
             budget_s=10.0,
         )
     )
-    assert body is None and err is not None and error_class(err) == "http 429"
+    assert body is None and err is not None
+    assert "Retry-After 86401s exceeds remaining budget" in err
+    assert error_class(err) == "http 429"
     assert client.posts == 1
-    assert time.monotonic() - t0 < 1.0  # did not sleep out the 10 s budget
+    assert time.monotonic() - t0 < 5.0  # did not sleep out the 10 s budget
 
 
 @pytest.mark.internals

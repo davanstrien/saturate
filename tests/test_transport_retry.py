@@ -429,6 +429,167 @@ def test_no_timeout_floor_below_budget(monkeypatch):
 
 
 @pytest.mark.internals
+def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(monkeypatch):
+    """If the monotonic clock ticks past the deadline between the pre-gate check and `_send`,
+    the row exits cleanly on its prior error instead of calling `wait_for(..., left <= 0)` and
+    manufacturing a phantom TimeoutError, breaker failure, and backpressure signal."""
+    import types
+
+    now = 0.0
+    observed = _Observed()
+
+    class _CountingBreaker(Breaker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.gates = 0
+
+        async def gate(self, client, probe_url, model=None) -> None:
+            self.gates += 1
+
+    breaker = _CountingBreaker()
+
+    def ticking_monotonic() -> float:
+        nonlocal now
+        # Leaves 3 ms after attempt 0 so line 296 (0.998) and pre-gate line 261 (0.999) pass,
+        # then g0 (1.000), t0 credit (1.001), and post-gate rem (1.002) cross the 1.0 s deadline.
+        if client.posts == 1:
+            now += 0.001
+        return now
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    class _PacedClient:
+        timeouts = Timeouts()
+        posts = 0
+
+        async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
+            nonlocal now
+            self.posts += 1
+            now += 0.997  # leaves 3 ms of the 1.0 s budget so attempt 1 passes pre-gate line 261
+            return _Resp(429, {"retry-after": "0"})
+
+    client = _PacedClient()
+    monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=ticking_monotonic, time=time.time))
+    monkeypatch.setattr(transport.asyncio, "sleep", fake_sleep)
+    body, err = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            breaker,
+            observed,
+            budget_s=1.0,
+        )
+    )
+    assert body is None and err is not None
+    assert breaker.gates == 2  # proves attempt 1 crossed pre-gate line 261 and reached post-gate guard
+    assert error_class(err) == "http 429"  # not corrupted into transport: TimeoutError
+    assert client.posts == 1
+    assert breaker.consecutive == 0  # no phantom breaker failure
+    assert observed.pressure == 0  # paced 429 did not turn into backpressure
+    assert sum(a.retry for a in observed) == 0
+
+
+@pytest.mark.internals
+def test_retry_send_always_receives_positive_timeout_under_clock_jitter():
+    """Property: regardless of clock ticks between the pre-gate deadline check, `breaker.gate`,
+    and `_send`, every retry reaches `_send` with strictly positive phase timeouts and never
+    manufactures a phantom TimeoutError / breaker failure on a paced 429 sequence."""
+    import types
+
+    from hypothesis import given
+    from hypothesis import strategies as st
+
+    tight_or_wide_budget = st.one_of(
+        st.integers(min_value=0, max_value=80).map(lambda ms: ms / 1000.0),
+        st.integers(min_value=0, max_value=50_000).map(lambda ms: ms / 1000.0),
+    )
+
+    @given(
+        budget=tight_or_wide_budget,
+        ticks=st.lists(
+            st.tuples(
+                st.integers(min_value=0, max_value=15).map(lambda ms: ms / 1000.0),  # tick per monotonic read
+                st.integers(min_value=0, max_value=20_000).map(lambda ms: ms / 1000.0),  # gate pause
+                st.integers(min_value=0, max_value=50).map(lambda ms: ms / 1000.0),  # send duration
+            ),
+            min_size=5,
+            max_size=5,
+        ),
+    )
+    def check(budget: float, ticks: list[tuple[float, float, float]]) -> None:
+        now = 0.0
+        idx = 0
+        observed = _Observed()
+
+        def monotonic() -> float:
+            nonlocal now
+            now += ticks[min(idx, 4)][0]
+            return now
+
+        async def fake_sleep(seconds: float) -> None:
+            nonlocal now, idx
+            now += seconds
+            idx += 1
+
+        class _SlowGate(Breaker):
+            async def gate(self, client, probe_url, model=None) -> None:
+                nonlocal now
+                now += ticks[min(idx, 4)][1]
+
+        class _Paced429Client:
+            timeouts = Timeouts()
+
+            def __init__(self) -> None:
+                self.posts = 0
+                self.retry_timeouts: list[Timeouts] = []
+
+            async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
+                nonlocal now
+                self.posts += 1
+                if isinstance(timeouts, Timeouts):
+                    self.retry_timeouts.append(timeouts)
+                now += ticks[min(idx, 4)][2]
+                return _Resp(429, {"retry-after": "0"})
+
+        client = _Paced429Client()
+        breaker = _SlowGate()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(transport, "time", types.SimpleNamespace(monotonic=monotonic, time=time.time))
+            mp.setattr(transport.asyncio, "sleep", fake_sleep)
+            body, err = asyncio.run(
+                call_endpoint(
+                    cast(HttpClient, client),
+                    "http://x",
+                    make_json_request("/chat/completions", {}),
+                    breaker,
+                    observed,
+                    budget_s=budget,
+                )
+            )
+        assert body is None and err is not None
+        assert error_class(err) == "http 429"
+        assert breaker.consecutive == 0
+        assert observed.pressure == 0
+        assert sum(a.retry for a in observed) == client.posts - 1
+        assert all(
+            t.read is not None
+            and t.read > 0
+            and t.connect is not None
+            and t.connect > 0
+            and t.pool is not None
+            and t.pool > 0
+            and t.write is not None
+            and t.write > 0
+            for t in client.retry_timeouts
+        )
+
+    check()
+
+
+@pytest.mark.internals
 def test_breaker_open_time_credited_back_to_budget(monkeypatch):
     """Breaker-open waits do not consume row budgets: the wait is credited back to t0, so a
     retry survives two breaker waits that are each longer than the whole budget."""

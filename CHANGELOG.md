@@ -6,7 +6,31 @@ All notable changes to saturate are listed here. The format follows
 
 saturate is experimental. Before 1.0, any minor release (0.x) can change the API, the
 defaults or the output layout, often with no deprecation period. Pin an exact version
-(for example `saturate==0.3.6`) if you depend on current behaviour.
+(for example `saturate==0.3.7`) if you depend on current behaviour.
+
+## [0.3.7] - 2026-12-16
+
+If a batch finishes with failed rows, `pump()` now tells you how to retry them right away.
+The output format and resume rules are unchanged.
+
+### Changed
+
+- Retry hints distinguish new failures from earlier errors skipped on resume. For Parquet
+  output, inspect the error column and rerun with `retry_errors=True` after fixing the cause.
+  With `FileSink`, a normal rerun retries failed rows. Agent mode also warns that resume
+  matches by id alone: use a new output when the prompt, model or input contract changes (#154).
+- `ParquetSink` now explains how to declare `id` and `error` and which fields must be
+  nullable. Duplicate top-level field names in a declared schema raise `ValueError` (#154).
+- `examples/quickstart.py` checks that the destination dataset is private before starting
+  the model and exits nonzero if any errors remain. It writes the completion message to
+  stderr, leaving one line of JSON on stdout in agent mode (#154, #155).
+
+### Added
+
+- A batch classification guide and `examples/classify.py` show how to try a sample, extend
+  it and retry failed rows against an existing server or on Hugging Face Jobs (#150).
+- The README shows how to stream Parquet input in batches and check which ids still need a
+  successful result (#155).
 
 ## [0.3.6] - 2026-12-16
 

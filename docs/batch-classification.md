@@ -13,7 +13,7 @@ endpoint=http://localhost:8000/v1
 uv run examples/classify.py --endpoint "$endpoint" --limit 2
 ```
 
-The script pins `saturate[hf]==0.3.5` and defaults to `Qwen/Qwen2.5-0.5B-Instruct`. If your
+The script pins `saturate[hf]==0.3.6` and defaults to `Qwen/Qwen2.5-0.5B-Instruct`. If your
 server uses another model name, pass it with `--model` on each command. Only send data to a
 server you trust.
 
@@ -50,8 +50,8 @@ uv run examples/classify.py --endpoint "$endpoint" --limit 4 --retry-errors
 
 This passes `retry_errors=True` to `pump`. The old error stays in Parquet alongside the new
 success. The example declares a schema so every part has the same columns, even if all rows
-in the first part failed. Locally it reads the directory with PyArrow and keeps one row per id
-where `error` is null. On the Hub, `read_output` applies the same rule.
+in the first part failed. Both local and Hub runs use `read_output`, which keeps one row per
+id where `error` is null and skips error-only ids.
 
 ## Instead, run on HF Jobs
 

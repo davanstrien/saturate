@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["saturate[hf]==0.3.5"]
+# dependencies = ["saturate[hf]==0.3.6"]
 # ///
 """Classify a sample, then raise --limit to resume. See docs/batch-classification.md.
 
@@ -13,7 +13,6 @@ import sys
 from contextlib import nullcontext
 
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 from saturate import Engine, pump, read_output
 
@@ -67,12 +66,8 @@ def main() -> None:
             retry_errors=args.retry_errors,
         )
 
-    # A successful retry leaves both records on disk. Only count successes, one per id.
-    if args.job:
-        results = dict(read_output(output))
-    else:
-        # Read the local path directly: some PyArrow builds hang on exit after reading a file object.
-        results = {r["id"]: r for r in pq.read_table(output).to_pylist() if r["error"] is None}
+    # A successful retry leaves both records on disk. read_output keeps one success per id.
+    results = dict(read_output(output))
     for row_id in sorted(expected & results.keys()):
         label = results[row_id].get("label")
         if label not in LABELS:

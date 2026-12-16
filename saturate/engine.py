@@ -112,7 +112,13 @@ def _check_readiness_args(
 
 
 class Engine:
-    """Spawn a serving engine in its own process group; health-gate; kill on exit."""
+    """Start a local server and stop its process group on exit.
+
+    `with Engine(model) as endpoint:` yields the base URL to pass to pump() after
+    wait_for_health() succeeds. The default readiness probe accepts even a 4xx response;
+    use `ready_route`, `ready_payload` and `ready_accept` to check your workload.
+    If the server is already running, pass its URL to pump() directly.
+    """
 
     def __init__(
         self,

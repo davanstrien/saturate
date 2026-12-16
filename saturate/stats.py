@@ -13,9 +13,17 @@ import json
 
 @dataclasses.dataclass
 class Stats:
+    """Counts for one pump() run, not the whole output directory.
+
+    `rows_total` includes rows skipped on resume (`rows_done_prior`) and repeats of ids
+    admitted this run (`rows_deduped`). `rows_errored_prior` counts the subset of resume
+    skips with only errors. `rows_processed` and `rows_failed` count this run's successful
+    and failed rows; `error_counts` groups failures by cause.
+    """
+
     rows_total: int = 0
     rows_done_prior: int = 0
-    rows_errored_prior: int = 0  # of rows_done_prior: skipped rows whose only record is an error
+    rows_errored_prior: int = 0
     rows_processed: int = 0
     rows_failed: int = 0
     rows_deduped: int = 0

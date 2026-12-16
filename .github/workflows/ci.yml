@@ -94,12 +94,17 @@ jobs:
           cat > consumer.py <<'PY'
           from pathlib import Path
           from typing import assert_type
-          from saturate import Stats, pump
+          from saturate import FileSink, ParquetSink, Stats, existing_ids, pump, read_output
 
-          stats = pump([], lambda row: row, lambda body: body, "url", Path("out"))
+          out = Path("out")
+          stats = pump([], lambda row: row, lambda body: body, "url", out)
           assert_type(stats, Stats)
           assert_type(stats.rows_processed, int)
-          pump([], lambda row: row, lambda row, body: body, "url", 42)  # type: ignore[arg-type]
+          assert_type(existing_ids(out), set[str])
+          read_output(out)
+          ParquetSink(out)
+          pump([], lambda row: row, lambda row, body: body, "url", FileSink(Path("files")))
+          pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]
           PY
           uv run --isolated --no-project --with ./saturate-*.whl --with mypy==1.15.0 \
             mypy --warn-unused-ignores consumer.py

@@ -106,7 +106,7 @@ class ParquetSink:
 
     def __init__(
         self,
-        out_uri: str,
+        out_uri: str | Path,
         flush_every: int | None = None,
         schema: pa.Schema | None = None,
         read_workers: int = 16,
@@ -117,7 +117,7 @@ class ParquetSink:
         created, and a missing output reads as empty (resume checks, existing_ids())."""
         import fsspec
 
-        self.fs, self.root = fsspec.url_to_fs(out_uri)
+        self.fs, self.root = fsspec.url_to_fs(os.fspath(out_uri))
         proto = getattr(self.fs, "protocol", ())  # fsspec: a str or a tuple of aliases — match exactly
         protos = set(proto) if isinstance(proto, (tuple, list)) else {proto}
         local = "file" in protos
@@ -749,7 +749,7 @@ class FileSink:
     Exact resume (filenames are the manifest, writes are idempotent); failed
     rows leave no record and simply retry on the next run."""
 
-    def __init__(self, outdir: str, ext: str = ".txt", key: str = "text"):
+    def __init__(self, outdir: str | Path, ext: str = ".txt", key: str = "text"):
         if not ext.startswith(".") or "/" in ext or ".." in ext:  # ext lands in filenames + globs
             raise ValueError(f"FileSink: unsafe ext {ext!r}")
         if "://" in str(outdir):  # Path() would quietly make a local "hf:/..." directory
@@ -837,14 +837,14 @@ def __getattr__(name: str):
     raise AttributeError(f"module 'saturate.sink' has no attribute {name!r}")
 
 
-def read_output(out_uri: str) -> Iterator[tuple[str, dict]]:
+def read_output(out_uri: str | Path) -> Iterator[tuple[str, dict]]:
     """Read a saturate output dir back as an (id, row) source, applying the
     CONTRACT §4 reader rule: the error-IS-NULL record wins; error-only ids
     are skipped. Holds every successful id -> record in memory before it yields
     (comfortable to about 1M rows)."""
     import fsspec
 
-    fs, root = fsspec.url_to_fs(out_uri)
+    fs, root = fsspec.url_to_fs(os.fspath(out_uri))
     best: dict[str, dict] = {}
     for path in _list_parts(fs, root):
         try:

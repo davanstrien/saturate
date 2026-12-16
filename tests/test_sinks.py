@@ -101,6 +101,16 @@ def test_filesink_first_rows_check_starts_again_each_run(tmp_path):
         sink.probe({"id": "d"})
 
 
+def test_parquet_path_roundtrip(tmp_path):
+    from saturate import ParquetSink, existing_ids
+
+    sink = ParquetSink(tmp_path)
+    sink.append({"id": "a", "text": "ready", "error": None})
+    sink.flush()
+    assert existing_ids(tmp_path) == {"a"}
+    assert dict(read_output(tmp_path)) == {"a": {"text": "ready"}}
+
+
 def test_read_output_healing_rule(tmp_path):
     rows = [
         {"id": "x", "out": None, "error": "transport: boom"},  # healed later

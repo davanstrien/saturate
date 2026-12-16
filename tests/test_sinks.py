@@ -133,7 +133,18 @@ def test_parquet_readers_avoid_dataset_scans_on_python_handles(tmp_path, monkeyp
             pytest.fail("pq.read_table on a Python file handle")
         return read_table(source, *args, **kwargs)
 
+    class CheckedFile(pq.ParquetFile):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._pre_buffer = kwargs.get("pre_buffer")
+
+        def read(self, *args, **kwargs):
+            if self._pre_buffer is not False or kwargs.get("use_threads") is not False:
+                pytest.fail("Parquet reads must set pre_buffer=False and use_threads=False")
+            return super().read(*args, **kwargs)
+
     monkeypatch.setattr(pq, "read_table", reject_handle)
+    monkeypatch.setattr(pq, "ParquetFile", CheckedFile)
     assert dict(read_output(uri)) == {"ok": {"text": "later column"}}
     assert ParquetSink(uri).existing_ids(retry_errors=True) == {"ok"}
 

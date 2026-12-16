@@ -102,7 +102,7 @@ def agent_mode() -> bool:
     return any(os.environ.get(v) for v in AGENT_ENV_VARS)
 
 
-def existing_ids(out_uri: str, retry_errors: bool = False) -> set[str]:
+def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:
     """Return the ids a resume skips in a Parquet output directory, without creating it.
 
     By default this includes errors. `retry_errors=True` returns only ids with at least

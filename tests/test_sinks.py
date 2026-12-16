@@ -54,7 +54,7 @@ def _filesink_pump(rows, parse, out):
         )
 
 
-def test_filesink_unwritable_rows_become_error_rows_through_pump(tmp_path, caplog):
+def test_filesink_unwritable_rows_become_error_rows_through_pump(tmp_path, caplog, monkeypatch):
     """Through pump(), a row FileSink cannot write (an unsafe id, or no `key` value in its
     record) is a logged error row, and the other rows land: the run does not abort."""
     rows = [{"id": "ok-1"}, {"id": "a/b"}, {"id": "no-key"}, {"id": "none-value"}, {"id": "ok-2"}]
@@ -66,8 +66,13 @@ def test_filesink_unwritable_rows_become_error_rows_through_pump(tmp_path, caplo
             return {"text": None}
         return {"text": body["choices"][0]["message"]["content"]}
 
+    monkeypatch.setenv("AI_AGENT", "1")
     stats = _filesink_pump(rows, parse, tmp_path / "out")
     assert (stats.rows_processed, stats.rows_failed) == (2, 3)
+    (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS: 3 rows failed")]
+    assert "leave no file" in hint and "re-run the same command" in hint
+    assert "run finished with unresolved errors" in caplog.text
+    assert "retry_errors=True" not in hint and "retry_errors=True" not in caplog.text
     assert FileSink(tmp_path / "out").existing_ids() == {"ok-1", "ok-2"}
     logged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("FileSink: row")]
     assert len(logged) == 3 and all("runs again next run" in m for m in logged), logged
@@ -277,14 +282,59 @@ def test_declared_type_mismatch_becomes_error_row(tmp_path):
     assert sink.existing_ids(retry_errors=True) == {"good"}  # bad rows durable + healable
 
 
-def test_declared_schema_requires_contract_types(tmp_path):
-    """Declared id/error must satisfy the contract."""
-    import pytest
-
+@pytest.mark.parametrize("missing", [("id",), ("error",), ("id", "error")])
+def test_declared_schema_names_missing_columns_and_shows_a_fix(tmp_path, missing):
     from saturate import ParquetSink
 
-    with pytest.raises(ValueError, match="must be string"):
-        ParquetSink(str(tmp_path), schema=pa.schema([("id", pa.int64()), ("error", pa.string())]))
+    schema = pa.schema([(n, pa.string()) for n in ("id", "error", "label") if n not in missing])
+    with pytest.raises(ValueError, match="id and error") as exc:
+        ParquetSink(tmp_path, schema=schema)
+    message = str(exc.value)
+    assert f"missing {' and '.join(missing)}." in message
+    assert 'pa.schema([("id", pa.string()), ("error", pa.string()), ("label", pa.string())])' in message
+    assert "parse() returns only your fields" in message and "saturate supplies id and error" in message
+
+
+@pytest.mark.parametrize(
+    "fields, reason",
+    [
+        ([("id", pa.int64()), ("error", pa.string())], "id must be string"),
+        ([("id", pa.string()), ("error", pa.int64())], "error must be nullable string"),
+        (
+            [("id", pa.string()), pa.field("error", pa.string(), nullable=False)],
+            "error must be nullable string",
+        ),
+    ],
+)
+def test_declared_schema_requires_contract_types(tmp_path, fields, reason):
+    from saturate import ParquetSink
+
+    with pytest.raises(ValueError, match=reason):
+        ParquetSink(tmp_path, schema=pa.schema(fields))
+
+
+@pytest.mark.parametrize(
+    "fields, dup",
+    [
+        ([("id", pa.string()), ("id", pa.int64()), ("error", pa.string())], "id"),
+        ([("id", pa.string()), ("error", pa.string()), ("error", pa.int64())], "error"),
+        ([("id", pa.string()), ("error", pa.string()), ("x", pa.int64()), ("x", pa.string())], "x"),
+    ],
+)
+def test_declared_schema_rejects_duplicate_field_names(tmp_path, fields, dup):
+    from saturate import ParquetSink
+
+    with pytest.raises(ValueError, match=f"duplicate field names.*{dup}"):
+        ParquetSink(tmp_path, schema=pa.schema(fields))
+
+
+def test_declared_schema_allows_nonnullable_id(tmp_path):
+    from saturate import ParquetSink
+
+    schema = pa.schema([pa.field("id", pa.string(), nullable=False), ("error", pa.string())])
+    sink = ParquetSink(tmp_path, schema=schema, flush_every=1)
+    sink.append({"id": "a", "error": "failed"})
+    assert sink.existing_ids() == {"a"}
 
 
 def test_declared_schema_rejects_nonnullable_user_fields(tmp_path):
@@ -294,13 +344,19 @@ def test_declared_schema_rejects_nonnullable_user_fields(tmp_path):
 
     from saturate import ParquetSink
 
-    with pytest.raises(ValueError, match="nullable"):
-        ParquetSink(
-            str(tmp_path),
-            schema=pa.schema(
-                [("id", pa.string()), ("error", pa.string()), pa.field("score", pa.float64(), nullable=False)]
-            ),
-        )
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("error", pa.string()),
+            pa.field("score", pa.float64(), nullable=False),
+            pa.field("label", pa.string(), nullable=False),
+        ]
+    )
+    with pytest.raises(ValueError, match="nullable=True") as exc:
+        ParquetSink(tmp_path, schema=schema)
+    message = str(exc.value)
+    assert "score" in message and "label" in message
+    assert "error rows leave these fields null" in message and "default" in message
 
 
 def test_declared_schema_error_row_is_durable(tmp_path):

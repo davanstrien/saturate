@@ -388,6 +388,30 @@ def _done_line(stats: Stats) -> str:
     return "done: " + ", ".join(parts)
 
 
+def _row_count(n: int) -> str:
+    return "1 row" if n == 1 else f"{n} rows"
+
+
+def _retry_hint(stats: Stats, sink: Sink) -> str | None:
+    counts = []
+    if stats.rows_failed:
+        counts.append(f"{_row_count(stats.rows_failed)} failed this run")
+    if stats.rows_errored_prior:
+        counts.append(f"{_row_count(stats.rows_errored_prior)} skipped with only prior errors")
+    if not counts:
+        return None
+    if isinstance(sink, ParquetSink):
+        advice = (
+            "Failures are recorded as error rows; a plain re-run skips them. "
+            "Inspect the error column, fix the cause, then re-run with retry_errors=True."
+        )
+    elif isinstance(sink, FileSink):
+        advice = "Failed rows leave no file. Fix the cause, then re-run the same command to retry them."
+    else:
+        advice = "Check how your sink handles errors and retries."
+    return "; ".join(counts) + ". " + advice
+
+
 async def _pump(
     rows,
     to_request,
@@ -414,7 +438,8 @@ async def _pump(
 ) -> Stats:
     stats = Stats()
     sink = as_sink(output, flush_every, schema=schema)
-    hdrs = {"User-Agent": USER_AGENT + (" (agent)" if agent_mode() else ""), **(extra_headers or {})}
+    agent = agent_mode()
+    hdrs = {"User-Agent": USER_AGENT + (" (agent)" if agent else ""), **(extra_headers or {})}
     t0 = time.monotonic()
 
     pending = stream(rows, id_key=id_key, id_fn=id_fn)
@@ -468,12 +493,6 @@ async def _pump(
     await flush_telemetry()
     stats.hints = advise(limiter.ticks, dialect, stats.final_limit, CEILING_FLAG)
     stats.hints += advise_input(limiter.ticks, prepare_workers)
-    if stats.rows_errored_prior:
-        stats.hints.append(
-            f"RETRY-ERRORS: {stats.rows_errored_prior} rows were skipped because their "
-            "only record is an error; once the cause is fixed, re-run with "
-            "retry_errors=True to retry them"
-        )
     truncated = stats.finish_reasons.get("length", 0)
     if truncated:
         noun = "completion" if truncated == 1 else "completions"
@@ -483,6 +502,12 @@ async def _pump(
         )
     for h in stats.hints:
         log.info(f"advisor: {h}")
+    retry = _retry_hint(stats, sink)
+    if retry is not None:
+        advisor = f"RETRY-ERRORS: {retry}"
+        stats.hints.append(advisor)
+        if not agent:  # in agent mode this is the resume hint below
+            log.info(f"advisor: {advisor}")
     if hooks.write_stats is not None:  # console-facing exact summary (CONTRACT §5)
         try:
             await asyncio.to_thread(hooks.write_stats, shard, stats.to_json())
@@ -492,8 +517,8 @@ async def _pump(
         await asyncio.to_thread(hooks.write_marker, shard)
     if stats.rows_done_prior:
         log.info(
-            f"resume: skipped {stats.rows_done_prior} rows already in the output "
-            f"({stats.rows_errored_prior} of them only as errors)"
+            f"resume: skipped {_row_count(stats.rows_done_prior)} already in the output "
+            f"({stats.rows_errored_prior} with only errors)"
         )
     if stats.rows_deduped:
         log.info(
@@ -502,7 +527,14 @@ async def _pump(
             "give each its own id, e.g. id_fn=lambda row: f\"{row['prompt_id']}-{row['sample']}\")"
         )
     log.info(_done_line(stats))
-    if agent_mode():
+    if agent:
         print(stats.to_json(), flush=True)  # data on stdout, one line
-        log.info("Hint: re-run the same command to resume — it is always safe.")
+        hint = "re-run the same command to resume."
+        if retry is not None:
+            issue = "error rows" if isinstance(sink, ParquetSink) else "errors"
+            hint = f"run finished with unresolved {issue}. {retry}"
+        log.info(
+            f"Hint: {hint} Resume matches by id alone. "
+            "Use a new output directory if the prompt, model or input contract changes."
+        )
     return stats

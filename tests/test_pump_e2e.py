@@ -4,6 +4,7 @@ metrics scrape, adaptive window) -> drain -> the storage CONTRACT on disk."""
 
 import asyncio
 import json
+import logging
 import os
 import threading
 import time
@@ -218,6 +219,70 @@ def test_agent_mode_stdout_is_one_json_line(stub, tmp_path, monkeypatch, capsys,
     assert line["rows_processed"] == stats.rows_processed == 5
     assert "done:" in caplog.text
     assert "re-run the same command to resume" in caplog.text
+    assert "Resume matches by id alone" in caplog.text
+    assert not any(h.startswith("RETRY-ERRORS") for h in stats.hints)
+
+
+def test_agent_reports_unresolved_errors_until_healed(stub, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AI_AGENT", "1")
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])  # default [pump] logging to stderr
+    stub.status_for = lambda req: 200 if req["messages"][0]["content"] == "row 0" else 400
+
+    def run(n, failed, prior, counts, retry=False):
+        stats = pump(rows(n), to_request, parse, stub.endpoint, tmp_path, retry_errors=retry)
+        out, err = capsys.readouterr()
+        assert out == stats.to_json() + "\n"
+        line = json.loads(out)
+        assert STATS_KEYS <= line.keys()
+        assert (line["rows_failed"], line["rows_errored_prior"]) == (failed, prior)
+        assert "Resume matches by id alone" in err
+        assert "new output directory if the prompt, model or input contract changes" in err
+        hints = [h for h in line["hints"] if h.startswith("RETRY-ERRORS:")]
+        if not (failed or prior):
+            assert not hints and "unresolved" not in err
+            assert "re-run the same command to resume" in err
+            return
+        (hint,) = hints
+        assert hint.startswith(f"RETRY-ERRORS: {counts}.")
+        assert "run finished with unresolved error rows" in err
+        assert "re-run the same command to resume" not in err
+        for text in (
+            "recorded as error rows",
+            "plain re-run skips",
+            "Inspect the error column",
+            "fix the cause",
+            "retry_errors=True",
+        ):
+            assert text in hint and text in err
+
+    run(2, 1, 0, "1 row failed this run")
+    run(2, 0, 1, "1 row skipped with only prior errors")
+    run(4, 2, 1, "2 rows failed this run; 1 row skipped with only prior errors")
+    run(4, 3, 0, "3 rows failed this run", retry=True)
+    stub.status_for = lambda req: 200
+    run(4, 0, 0, None, retry=True)
+
+
+def test_custom_sink_retry_hint_does_not_assume_parquet(stub, monkeypatch, caplog):
+    class CustomSink:
+        error_only_ids = {"row 0"}
+
+        def existing_ids(self, retry_errors=False):
+            return self.error_only_ids
+
+        def append(self, record):
+            assert record["error"]
+
+        def flush(self):
+            pass
+
+    monkeypatch.setenv("AI_AGENT", "1")
+    stats = pump(rows(2), to_request, bad_parse, stub.endpoint, CustomSink(), id_key="text")
+    (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS:")]
+    assert "1 row failed this run" in hint and "1 row skipped" in hint
+    assert "how your sink handles errors and retries" in hint
+    assert "how your sink handles errors and retries" in caplog.text
+    assert "recorded as error rows" not in caplog.text
 
 
 def test_breaker_aborts_run_when_server_dies(stub, tmp_path, monkeypatch):
@@ -513,7 +578,9 @@ def test_failures_after_a_success_are_ordinary_error_rows(stub, tmp_path):
     assert (stats.rows_processed, stats.rows_failed) == (1, 99)
 
 
-def test_fail_fast_zero_restores_storing_every_failure(stub, tmp_path):
+def test_fail_fast_zero_restores_storing_every_failure(stub, tmp_path, monkeypatch, capsys, caplog):
+    for var in saturate.AGENT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
     stats = pump(
         rows(100),
         to_request,
@@ -523,7 +590,27 @@ def test_fail_fast_zero_restores_storing_every_failure(stub, tmp_path):
         window=Fixed(4),
         fail_fast=0,
     )
+    assert capsys.readouterr().out == ""
     assert (stats.rows_processed, stats.rows_failed) == (0, 100)
+    (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS: 100 rows failed this run")]
+    assert "retry_errors=True" in hint and f"advisor: {hint}" in caplog.text
+
+
+def test_non_agent_mixed_failures_log_advisor_and_keep_stdout_empty(
+    stub, tmp_path, monkeypatch, capsys, caplog
+):
+    for var in saturate.AGENT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    stub.status_for = lambda req: 200 if req["messages"][0]["content"] == "row 0" else 400
+    pump(rows(2), to_request, parse, stub.endpoint, tmp_path, window=Fixed(2))
+    caplog.clear()
+    stats = pump(rows(4), to_request, parse, stub.endpoint, tmp_path, window=Fixed(2))
+    assert capsys.readouterr().out == ""
+    assert (stats.rows_failed, stats.rows_errored_prior) == (2, 1)
+    (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS:")]
+    assert hint.startswith("RETRY-ERRORS: 2 rows failed this run; 1 row skipped with only prior errors.")
+    assert f"advisor: {hint}" in caplog.text
+    assert "Hint:" not in caplog.text
 
 
 def test_resume_says_how_many_skipped_rows_are_errors(stub, tmp_path):

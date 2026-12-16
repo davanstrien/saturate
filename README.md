@@ -39,6 +39,8 @@ The most common shape — boot the model and pump a dataset through it, all in o
 (e.g. a single GPU Job on HF Jobs):
 
 ```python
+import sys
+
 from saturate import Engine, dataset_rows, pump
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -60,7 +62,7 @@ with Engine(MODEL, engine="vllm") as endpoint:  # needs a GPU and `vllm` on PATH
         endpoint=endpoint,
         output="out",  # a local dir, hf://datasets/you/repo/data, or hf://buckets/...
     )
-print(stats.rows_processed, stats.tokens_per_sec)
+print(stats.rows_processed, stats.tokens_per_sec, file=sys.stderr)
 ```
 
 `pump()` is a plain blocking call. Already have a server running — or want to try it with no GPU
@@ -532,7 +534,8 @@ In agent mode (env `CLAUDECODE`, `CODEX_SANDBOX` or `AI_AGENT` set), stdout carr
 one line: the run's stats as JSON. Everything for humans goes to stderr, unless you point a
 logging handler at stdout. That includes the run-end advisor (for example "server ceiling:
 running pinned at N with a standing queue for 80% of the run — relaunch with --max-num-seqs
-2N") and the hint that re-running the same command is always safe.
+2N") and a resume hint. For a Parquet output, a plain re-run skips error rows: inspect the
+`error` column, fix the cause, then re-run with `retry_errors=True`.
 
 ## Logging
 

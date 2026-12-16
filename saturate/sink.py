@@ -164,17 +164,31 @@ class ParquetSink:
         # declared mode: an immutable schema every part is cast to — the only fully
         # schema-stable option for arbitrary parse output. Must carry contract-typed id + error.
         if schema is not None:
-            if not {"id", "error"} <= set(schema.names):
-                raise ValueError("declared schema must include the id and error columns")
-            if (
-                schema.field("id").type != pa.string()
-                or schema.field("error").type != pa.string()
-                or not schema.field("error").nullable
-            ):
-                raise ValueError("declared schema: id and error must be string, error nullable")
+            dups = sorted({name for name in schema.names if schema.names.count(name) > 1})
+            if dups:
+                raise ValueError(f"declared schema: duplicate field names: {dups}")
+            missing = [name for name in ("id", "error") if name not in schema.names]
+            if missing:
+                raise ValueError(
+                    f"declared schema: missing {' and '.join(missing)}. Include id and error, e.g. "
+                    'pa.schema([("id", pa.string()), ("error", pa.string()), ("label", pa.string())]). '
+                    "parse() returns only your fields; saturate supplies id and error."
+                )
+            id_type = schema.field("id").type
+            if id_type != pa.string():
+                raise ValueError(f"declared schema: id must be string (pa.string()), got {id_type}")
+            error = schema.field("error")
+            if error.type != pa.string() or not error.nullable:
+                raise ValueError(
+                    f"declared schema: error must be nullable string, got {error}. "
+                    'Use pa.field("error", pa.string()).'
+                )
             bad = [f.name for f in schema if f.name != "id" and not f.nullable]
-            if bad:  # error rows write user fields as null: a non-nullable field would crash the flush
-                raise ValueError(f"declared schema: fields must be nullable (error rows are sparse): {bad}")
+            if bad:
+                raise ValueError(
+                    f"declared schema: error rows leave these fields null: {bad}. "
+                    "Use nullable=True (the default in pa.field(name, type))."
+                )
         self._declared = schema
         # dynamic mode: pinned at first sight, extended by new columns and new nested fields
         self._schema: pa.Schema | None = None
@@ -393,7 +407,9 @@ class ParquetSink:
             return
         outside = outside_declared(record, self._declared)
         if outside:
-            raise ValueError(f"fields outside the declared schema: {outside}")
+            raise ValueError(
+                f"fields outside the declared schema: {outside}; declare them or omit them from parse()"
+            )
         pa.Table.from_pylist([{n: record.get(n) for n in self._declared.names}], schema=self._declared)
 
     def _stored_types(self, row: pa.StructArray) -> pa.Schema:
@@ -462,7 +478,9 @@ class ParquetSink:
             for r in self._buf:
                 extra.update(outside_declared(r, self._declared))
             if extra:
-                raise ValueError(f"rows carry fields outside the declared schema: {sorted(extra)}")
+                raise ValueError(
+                    f"fields outside the declared schema: {sorted(extra)}; declare them or omit them"
+                )
             table = pa.Table.from_pylist(
                 [{n: r.get(n) for n in self._declared.names} for r in self._buf], schema=self._declared
             )

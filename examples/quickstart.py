@@ -18,6 +18,8 @@ Locally: `uv run examples/quickstart.py` on any machine with a GPU and
 `vllm` on PATH (e.g. inside the same image).
 """
 
+import sys
+
 from huggingface_hub import HfApi
 
 from saturate import Engine, dataset_rows, pump
@@ -58,7 +60,7 @@ def main() -> None:
             endpoint,
             f"hf://datasets/{repo}/data",
         )
-    print(f"done: {stats.rows_processed} rows -> hf://datasets/{repo}/data")
+    print(f"done: {stats.rows_processed} rows -> hf://datasets/{repo}/data", file=sys.stderr)
 
 
 if __name__ == "__main__":

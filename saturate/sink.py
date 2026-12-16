@@ -81,6 +81,19 @@ def _parquet_bytes(table: pa.Table) -> bytes:
     return buf.getvalue().to_pybytes()
 
 
+def _read_table(f, columns: list[str] | None = None) -> pa.Table:
+    # Arrow #50482: a dataset scan over a Python handle can hang at interpreter exit.
+    # Keep each file's I/O and decoding synchronous; resume still parallelizes across files.
+    table = pq.ParquetFile(f, pre_buffer=False).read(columns=columns, use_threads=False)
+    # ParquetFile silently omits missing columns; to_pylist keeps only the last duplicate.
+    names = table.column_names
+    if columns is not None and names != columns:
+        raise pa.ArrowInvalid(f"expected columns {columns}, got {names}")
+    if len(set(names)) != len(names):
+        raise pa.ArrowInvalid("duplicate column names in Parquet part")
+    return table
+
+
 def _list_parts(fs, root: str) -> list[str]:
     """The data parts of an output dir, in write order (the CONTRACT part-name pattern)."""
     return sorted(fs.glob(f"{root}/part-*.parquet"))
@@ -229,7 +242,7 @@ class ParquetSink:
 
     def _read_id_error(self, path: str) -> tuple[set[str], set[str]] | None:
         """(done ids, failed ids) of one manifest or part; None if the file is unreadable."""
-        t = self._read_parquet(path, lambda f: pq.read_table(f, columns=["id", "error"]))
+        t = self._read_parquet(path, lambda f: _read_table(f, columns=["id", "error"]))
         if t is None:
             return None
         done: set[str] = set()
@@ -849,7 +862,7 @@ def read_output(out_uri: str) -> Iterator[tuple[str, dict]]:
     for path in _list_parts(fs, root):
         try:
             with fs.open(path, "rb") as f:
-                rows = pq.read_table(f).to_pylist()
+                rows = _read_table(f).to_pylist()
         except Exception as e:
             log.warning(f"read_output: skipping unreadable {path}: {e}")
             continue

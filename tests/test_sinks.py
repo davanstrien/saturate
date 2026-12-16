@@ -118,6 +118,47 @@ def test_read_output_healing_rule(tmp_path):
     assert got == {"x": {"out": "good"}, "z": {"out": "latest"}}
 
 
+def test_parquet_readers_avoid_dataset_scans_on_python_handles(tmp_path, monkeypatch):
+    """Arrow #50482 can hang at exit after a successful read. Guard the trigger, not the timing."""
+    from saturate import ParquetSink
+
+    uri = f"memory://{tmp_path.name}/reads"
+    sink = ParquetSink(uri, flush_every=1)
+    sink.append({"id": "bad", "error": "failed"})
+    sink.append({"id": "ok", "text": "later column", "error": None})
+    read_table = pq.read_table
+
+    def reject_handle(source, *args, **kwargs):
+        if hasattr(source, "read"):
+            pytest.fail("pq.read_table on a Python file handle")
+        return read_table(source, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", reject_handle)
+    assert dict(read_output(uri)) == {"ok": {"text": "later column"}}
+    assert ParquetSink(uri).existing_ids(retry_errors=True) == {"ok"}
+
+
+def test_read_output_skips_duplicate_columns(tmp_path, caplog):
+    # Converting to a dict before checking the names would turn this failure into a success.
+    invalid = pa.Table.from_arrays([["x"], ["failed"], [None]], names=["id", "error", "error"])
+    pq.write_table(invalid, tmp_path / "part-bad.parquet")
+    assert dict(read_output(str(tmp_path))) == {}
+    assert "skipping unreadable" in caplog.text
+
+
+@pytest.mark.parametrize("names", [["id"], ["error"], ["id", "id", "error"]])
+def test_existing_ids_falls_back_on_missing_or_ambiguous_columns(tmp_path, names):
+    from saturate import ParquetSink
+
+    sink = ParquetSink(str(tmp_path), flush_every=1)
+    sink.append({"id": "real", "error": None})
+    manifest = next((tmp_path / "__saturate" / "manifest").glob("ids-part-*.parquet"))
+    invalid = pa.Table.from_arrays([["bogus"]] * len(names), names=names)
+    pq.write_table(invalid, manifest)  # fall back to the intact part
+    pq.write_table(invalid, tmp_path / "part-uncovered.parquet")  # unreadable part: retry its rows
+    assert sink.existing_ids() == {"real"}
+
+
 def test_mixed_success_error_parts_union(tmp_path):
     """A dir holding success-only AND error-only parts must stay readable by
     external consumers (a null-typed error column must not break the union)."""

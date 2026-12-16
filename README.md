@@ -22,6 +22,7 @@ The `[hf]` extra adds `huggingface_hub` and `datasets`, for `hf://` outputs and 
 Plain `saturate` works with your own iterables and local output.
 
 Jump to: [Quickstart](#quickstart-one-model-one-job-one-dataset) ·
+[Batch classification](https://github.com/davanstrien/saturate/blob/main/docs/batch-classification.md) ·
 [Hosted APIs (no GPU)](#hosted-apis) ·
 [What you get](#what-you-get) · [Scaling](#scaling-fan-out-to-storage) ·
 [Other routes](#other-routes) · [Composable layer](#the-composable-layer-for-building-on-top)

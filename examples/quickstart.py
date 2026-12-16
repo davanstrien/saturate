@@ -31,6 +31,9 @@ def main() -> None:
     api = HfApi()
     repo = f"{api.whoami()['name']}/saturate-quickstart"
     api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+    # exist_ok doesn't change an existing repo's visibility.
+    if api.dataset_info(repo).private is not True:
+        raise SystemExit(f"Cannot confirm {repo} is private; choose another output repo.")
 
     rows = dataset_rows(
         "databricks/databricks-dolly-15k",
@@ -59,6 +62,12 @@ def main() -> None:
             parse,
             endpoint,
             f"hf://datasets/{repo}/data",
+        )
+    unresolved = stats.rows_failed + stats.rows_errored_prior
+    if unresolved:
+        raise SystemExit(
+            f"{unresolved} unresolved error(s) in hf://datasets/{repo}/data; "
+            "inspect the error column and re-run with retry_errors=True."
         )
     print(f"done: {stats.rows_processed} rows -> hf://datasets/{repo}/data", file=sys.stderr)
 

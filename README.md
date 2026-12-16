@@ -182,6 +182,17 @@ the done ids exactly, and `retry_errors=True` retries the errored ones. When a r
 succeeds, the output holds both records for that id and readers let the success win
 (we call that **healing**).
 
+Because `pump()` records failures and returns normally, a zero exit does not mean every
+row succeeded. Before treating an output as complete, check for unresolved error rows:
+
+```python
+unresolved = stats.rows_failed + stats.rows_errored_prior
+if unresolved:
+    raise SystemExit(f"{unresolved} unresolved error(s); inspect the error column before retrying")
+# or reconcile against expected ids across runs:
+missing = expected_ids - existing_ids(output, retry_errors=True)
+```
+
 ## Tuning the window
 
 The in-flight window tunes itself. It backs off when the server shows pressure (errors,
@@ -391,6 +402,24 @@ query:
 Any iterable of dicts works as `rows`. For Hub datasets, `dataset_rows` streams by default: for
 one sequential pass, `load_dataset(streaming=True)` reads at about local-SSD speed (see
 hf.co/blog/streaming-datasets). For files in a bucket, `bucket_rows("hf://buckets/org/b/**/*.png")`.
+
+For a local or remote Parquet file (`hf://...`, `s3://...`), stream batches instead of calling
+`pq.read_table(...).to_pylist()` — reading a whole file loads it into RAM, and passing a Python
+file handle to `pq.read_table(f)` can trigger an upstream PyArrow exit hang
+([apache/arrow#50482](https://github.com/apache/arrow/issues/50482)):
+
+```python
+import fsspec
+import pyarrow.parquet as pq
+
+
+def parquet_rows(uri: str, columns: list[str]):
+    with fsspec.open(uri, "rb") as f:
+        for batch in pq.ParquetFile(f, pre_buffer=False).iter_batches(
+            columns=columns, use_threads=False
+        ):
+            yield from batch.to_pylist()
+```
 
 `to_request` runs on the event loop. Cheap work (a dict, a template) belongs there. Real work
 per row (decoding and re-encoding an image for OCR, rendering a PDF page) serialises the whole

@@ -97,6 +97,13 @@ def error_row(id_, exc: BaseException) -> dict:
 
 
 class ParquetSink:
+    """Append Parquet parts and resume manifests to a local directory or fsspec URI.
+
+    This is pump()'s default sink for paths and URIs. By default, types are fixed as
+    fields appear. A declared `schema` must include string `id` and `error` columns;
+    only `id` may be non-nullable (see pump() for an example).
+    """
+
     def __init__(
         self,
         out_uri: str,
@@ -248,7 +255,8 @@ class ParquetSink:
         """Manifest-first, exact: any part lacking its manifest sidecar is
         scanned individually (kill-safe), and any manifest whose part is absent
         is ignored so an orphan sidecar can never hide missing rows.
-        retry_errors=True excludes ids whose only record is an error."""
+        Returns all recorded ids, or just successful ids with `retry_errors=True`.
+        Either way, `error_only_ids` holds the ids with errors but no success."""
         try:
             self._parts = _list_parts(self.fs, self.root)  # one listing serves the seed too
             manifests = sorted(

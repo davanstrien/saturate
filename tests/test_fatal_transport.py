@@ -56,7 +56,7 @@ def test_nondict_parse_is_error_row(tmp_path):
 
     async def go():
         client = cast(AdaptiveClient, _OkClient())  # a stand-in with the `limiter` and `post` through uses
-        async with through(client, iter([("a", {})]), lambda r: {}, lambda r, b: None) as results:
+        async with through(client, iter([("a", {})]), lambda r: {}, lambda r, b: cast(Any, None)) as results:
             return await drain(results, sink)
 
     stats = asyncio.run(go())

@@ -18,7 +18,10 @@ import logging
 import os
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping
+from pathlib import Path
 from typing import Any
+
+import pyarrow as pa
 
 from saturate import _logs, settings
 from saturate.controller import Auto, Fixed, Obs
@@ -27,7 +30,7 @@ from saturate.engine import Engine, wait_for_health
 from saturate.pipeline import through
 from saturate.settings import Setting
 from saturate.signals import CEILING_FLAG
-from saturate.sink import FileSink, ParquetSink, Shard, as_sink, read_output
+from saturate.sink import FileSink, ParquetSink, Shard, Sink, as_sink, read_output
 from saturate.source import (
     check_shard,
     content_id,
@@ -47,7 +50,7 @@ from saturate.transport import (
     make_json_request,
     make_multipart_request,
 )
-from saturate.writer import Sink, SinkHooks, drain, sink_hooks
+from saturate.writer import SinkHooks, drain, sink_hooks
 
 log = logging.getLogger(__name__)
 _logs.install()  # [pump] lines on stderr until the caller configures logging
@@ -100,7 +103,11 @@ def agent_mode() -> bool:
 
 
 def existing_ids(out_uri: str, retry_errors: bool = False) -> set[str]:
-    """The resume anti-join set for an output directory (manifest-first, exact)."""
+    """Return the ids a resume skips in a Parquet output directory, without creating it.
+
+    By default this includes errors. `retry_errors=True` returns only ids with at least
+    one success. For error-only ids use `existing_ids(out) - existing_ids(out, retry_errors=True)`.
+    """
     return ParquetSink(out_uri, create=False).existing_ids(retry_errors=retry_errors)
 
 
@@ -190,9 +197,9 @@ class RowsLostError(RuntimeError):
 def pump(
     rows: Iterable,
     to_request: Callable[[dict], Request | dict],
-    parse: Callable,
+    parse: Callable[[dict], dict] | Callable[[dict, dict], dict],
     endpoint: str,
-    output,
+    output: str | Path | Sink,
     window: Fixed | Auto | None = None,
     shard: tuple[int, int] = (0, 1),
     flush_every: int | None = None,
@@ -201,20 +208,25 @@ def pump(
     headers: dict | None = None,
     retry_errors: bool = False,
     id_key: str | None = None,
-    id_fn: Callable | None = None,
+    id_fn: Callable[[dict], object] | None = None,
     signal_source: str = "auto",  # "auto" (scrape, blind fallback) | "none"
-    schema=None,  # pa.Schema: declared immutable output schema (CONTRACT §8) — else dynamic/sparse
+    schema: pa.Schema | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,
     timeouts: dict[str, float] | None = None,
     proxy: str | bool | None = None,
 ) -> Stats:
-    """Run every row through the endpoint and land the results; safe to re-run (resumes).
+    """Run rows through the endpoint, write the results and return Stats for this run.
+
+    Resume matches by id alone. Keep ids stable across re-runs and unique within the output.
+    If the input behind an id, prompt or model changes, use new ids or a new output
+    directory: otherwise the old results are reused.
 
     rows: iterable of dict rows (or (id, row) pairs) — the input to process.
     to_request: row -> Request (or a plain dict body posted to `route`).
-    parse: (row, response_json) -> output dict; a single-arg parse(response_json) is accepted.
+    parse: (row, response_json) -> output dict, or parse(response_json) if only one
+        positional parameter is required. Return just your fields; pump adds `id` and `error`.
     endpoint: base URL of the OpenAI-compatible server, e.g. "http://host:8000/v1".
     output: output directory or URI (local, hf://, s3://...) or a sink object.
     window: Auto (default) adapts concurrency to the engine; Fixed(n) pins it.
@@ -252,12 +264,22 @@ def pump(
         (HTTPS_PROXY, NO_PROXY; never for localhost); False uses none; a URL uses that proxy.
     route: path appended to `endpoint` when to_request returns a plain dict.
     headers: extra HTTP headers merged over the default User-Agent.
-    retry_errors: re-run rows whose stored record carries an error instead of skipping them.
+    retry_errors: Parquet resume skips both successes and errors by default. True retries
+        ids with only errors; an id with any success is still skipped.
     id_key: row field to use as the row id (default: content hash of the row).
-    id_fn: callable row -> id, an alternative to id_key.
+    id_fn: callable row -> id, an alternative to id_key. Ids are converted to strings;
+        None and the empty string are rejected at runtime.
     signal_source: "auto" probes the engine once at startup (a few GETs, 2 s at most), then
         scrapes its metrics path and falls back to blind mode; "none" never probes or scrapes.
-    schema: pa.Schema declaring an immutable output schema; None infers it per part.
+    schema: fixed Parquet schema for a path or URI (for a ParquetSink, pass it at construction).
+        None infers types as fields appear. Declare `id` and `error` as strings; `error`
+        must allow nulls for successes, and all your fields must allow nulls for failures.
+        For example, if parse returns {"text": "hello"}, use:
+
+            import pyarrow as pa
+
+            schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("text", pa.string())])
+
     prepare_workers: threads running `to_request` ahead of admission (0 = on the event loop).
         Use it when `to_request` does real work per row (image decode, PDF render, tokenising):
         on the loop that work serialises the whole pump and idles the engine — the run-end

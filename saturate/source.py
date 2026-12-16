@@ -101,10 +101,14 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
 
 
 def normalize(
-    rows: Iterable, id_key: str | None = None, id_keys: list[str] | None = None, id_fn=None
+    rows: Iterable,
+    id_key: str | None = None,
+    id_keys: list[str] | None = None,
+    id_fn: Callable[[dict], object] | None = None,
 ) -> Iterator[tuple[str, dict]]:
-    """Yield (id, row) lazily. Accepts (id, row) tuples as-is; dicts get an id
-    from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`)."""
+    """Yield (id, row) lazily. Pass (id, row) tuples or dicts; dicts get an id
+    from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`).
+    Ids are converted to strings; None and the empty string are refused."""
     for item in rows:
         if isinstance(item, tuple) and len(item) == 2:
             if id_fn is not None or id_key is not None:

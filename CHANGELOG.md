@@ -6,16 +6,33 @@ All notable changes to saturate are listed here. The format follows
 
 saturate is experimental. Before 1.0, any minor release (0.x) can change the API, the
 defaults or the output layout, often with no deprecation period. Pin an exact version
-(for example `saturate==0.3.5`) if you depend on current behaviour.
+(for example `saturate==0.3.6`) if you depend on current behaviour.
 
-## [Unreleased]
+## [0.3.6] - 2026-12-16
+
+Fixes a hang at interpreter exit after reading Parquet output or resuming a run.
+The output format and resume rules are unchanged.
 
 ### Fixed
 
-- `call_endpoint()` now fails a row immediately under a finite `retry_budget_s` whenever the
-  computed retry wait (backoff or `429` `Retry-After`) already meets or exceeds the remaining
-  budget, instead of sleeping out the entire remaining budget only to fail without retrying,
-  and names the `Retry-After` reason in the row error (#146).
+- `read_output()` and Parquet resume now read each file synchronously to work around
+  [a PyArrow shutdown bug](https://github.com/apache/arrow/issues/50482). Resume still reads
+  separate files in parallel (#152).
+- `ParquetSink`, `existing_ids()` and `read_output()` now accept `pathlib.Path` even on
+  fsspec 2024.3.0. The type hints for all three and `FileSink` accept `Path` too (#151).
+- If backoff or a `429 Retry-After` wait would use up the remaining retry budget, the row
+  now fails immediately instead of sleeping until the budget runs out. The error reports
+  when `Retry-After` was too long (#146).
+- Retries recheck the remaining budget after the circuit breaker lets them through, so an
+  expired retry is neither sent nor counted (#147).
+- The circuit breaker no longer treats a probe status below 200 as evidence that the
+  server is back up (#148).
+
+### Added
+
+- The wheel now includes `py.typed` so type checkers can use the public API annotations.
+  `pump()` and `through()` describe both parser signatures. The docstrings explain how to
+  declare a schema, which ids a rerun skips and what the `Stats` counters cover (#149).
 
 ## [0.3.5] - 2026-12-03
 

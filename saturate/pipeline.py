@@ -23,7 +23,7 @@ import anyio
 from anyio.abc import TaskGroup
 
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
-from saturate.transport import FatalTransportError, finish_reasons
+from saturate.transport import FatalTransportError, Request, finish_reasons
 
 log = logging.getLogger(__name__)
 
@@ -154,8 +154,8 @@ class _Run:
 async def through(
     client: AdaptiveClient,
     rows: Iterable[tuple[str, dict]],
-    to_request: Callable,
-    parse: Callable,
+    to_request: Callable[[dict], Request | dict],
+    parse: Callable[[dict], dict] | Callable[[dict, dict], dict],
     route: str = "/chat/completions",
     prepare_workers: int = 0,
     fail_fast: int = 32,

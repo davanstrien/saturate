@@ -101,6 +101,16 @@ def test_filesink_first_rows_check_starts_again_each_run(tmp_path):
         sink.probe({"id": "d"})
 
 
+def test_parquet_path_roundtrip(tmp_path):
+    from saturate import ParquetSink, existing_ids
+
+    sink = ParquetSink(tmp_path)
+    sink.append({"id": "a", "text": "ready", "error": None})
+    sink.flush()
+    assert existing_ids(tmp_path) == {"a"}
+    assert dict(read_output(tmp_path)) == {"a": {"text": "ready"}}
+
+
 def test_read_output_healing_rule(tmp_path):
     rows = [
         {"id": "x", "out": None, "error": "transport: boom"},  # healed later
@@ -116,6 +126,58 @@ def test_read_output_healing_rule(tmp_path):
     pq.write_table(pa.Table.from_pylist(later), tmp_path / "part-2-abc.parquet")
     got = dict(read_output(str(tmp_path)))
     assert got == {"x": {"out": "good"}, "z": {"out": "latest"}}
+
+
+def test_parquet_readers_avoid_dataset_scans_on_python_handles(tmp_path, monkeypatch):
+    """Arrow #50482 can hang at exit after a successful read. Guard the trigger, not the timing."""
+    from saturate import ParquetSink
+
+    uri = f"memory://{tmp_path.name}/reads"
+    sink = ParquetSink(uri, flush_every=1)
+    sink.append({"id": "bad", "error": "failed"})
+    sink.append({"id": "ok", "text": "later column", "error": None})
+    read_table = pq.read_table
+
+    def reject_handle(source, *args, **kwargs):
+        if hasattr(source, "read"):
+            pytest.fail("pq.read_table on a Python file handle")
+        return read_table(source, *args, **kwargs)
+
+    class CheckedFile(pq.ParquetFile):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._pre_buffer = kwargs.get("pre_buffer")
+
+        def read(self, *args, **kwargs):
+            if self._pre_buffer is not False or kwargs.get("use_threads") is not False:
+                pytest.fail("Parquet reads must set pre_buffer=False and use_threads=False")
+            return super().read(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", reject_handle)
+    monkeypatch.setattr(pq, "ParquetFile", CheckedFile)
+    assert dict(read_output(uri)) == {"ok": {"text": "later column"}}
+    assert ParquetSink(uri).existing_ids(retry_errors=True) == {"ok"}
+
+
+def test_read_output_skips_duplicate_columns(tmp_path, caplog):
+    # Converting to a dict before checking the names would turn this failure into a success.
+    invalid = pa.Table.from_arrays([["x"], ["failed"], [None]], names=["id", "error", "error"])
+    pq.write_table(invalid, tmp_path / "part-bad.parquet")
+    assert dict(read_output(str(tmp_path))) == {}
+    assert "skipping unreadable" in caplog.text
+
+
+@pytest.mark.parametrize("names", [["id"], ["error"], ["id", "id", "error"]])
+def test_existing_ids_falls_back_on_missing_or_ambiguous_columns(tmp_path, names):
+    from saturate import ParquetSink
+
+    sink = ParquetSink(str(tmp_path), flush_every=1)
+    sink.append({"id": "real", "error": None})
+    manifest = next((tmp_path / "__saturate" / "manifest").glob("ids-part-*.parquet"))
+    invalid = pa.Table.from_arrays([["bogus"]] * len(names), names=names)
+    pq.write_table(invalid, manifest)  # fall back to the intact part
+    pq.write_table(invalid, tmp_path / "part-uncovered.parquet")  # unreadable part: retry its rows
+    assert sink.existing_ids() == {"real"}
 
 
 def test_mixed_success_error_parts_union(tmp_path):

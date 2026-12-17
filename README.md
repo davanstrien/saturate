@@ -1,9 +1,11 @@
 # saturate
 
-**Data → model → nicer data.** A Python library for crash-safe, self-tuning batch inference
-against any OpenAI-compatible endpoint. Run every row of a dataset or every file in a
-bucket through a model. What comes out is a Parquet dataset you can publish, not a pile
-of responses.
+**Data → model → nicer data.** A Python library for fast, crash-safe batch inference
+against any OpenAI-compatible endpoint. `saturate` automatically adjusts how many requests
+to send in parallel to get as much throughput as your endpoint can sustain.
+
+Run every row of a dataset or every file in a bucket through a model. What comes out is a
+Parquet dataset you can publish, not a pile of responses.
 
 <picture>
   <source media="(prefers-reduced-motion: no-preference)" srcset="./docs/assets/saturate.svg">
@@ -12,8 +14,10 @@ of responses.
        alt="saturate cuts the parallel request limit from 5 to 3 when the OCR endpoint is busy. After an interruption it skips 4,450 saved pages and adds the remaining 550 to Parquet without duplicates.">
 </picture>
 
-Each blue lane represents one request slot. This example shows five. On the
-[real OCR rerun](https://github.com/davanstrien/saturate/blob/v0.3.7/spikes/RESULTS.md#L222-L226),
+Each blue lane represents one request slot. If three parallel requests deliver the same
+throughput as five, `saturate` prefers three.
+
+On the [real OCR rerun](https://github.com/davanstrien/saturate/blob/v0.3.7/spikes/RESULTS.md#L222-L226),
 saturate settled on a limit of 58 parallel requests and processed just the remaining 550 pages.
 
 Use the same pattern to
@@ -22,8 +26,8 @@ Use the same pattern to
 
 Point `pump()` at a server you run (vLLM, SGLang, llama.cpp, TEI), an Inference Endpoint
 or a hosted API. You write two functions: `to_request` turns a row into a request and
-`parse` turns the response into output columns. `saturate` adjusts how many requests it
-keeps in flight, retries transient failures and writes results as it goes.
+`parse` turns the response into output columns. `saturate` retries transient failures and
+writes results as it goes.
 
 ```bash
 uv pip install 'saturate[hf]'   # or: pip install 'saturate[hf]'

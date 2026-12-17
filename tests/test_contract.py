@@ -1279,8 +1279,8 @@ class Sequence:
 
 def test_a_cancellation_right_after_an_immediate_admission_leaks_no_slot():
     """A task admitted at once and cancelled at its next await must give the slot back.
-    The slot takes a free token without awaiting: anyio <= 4.15.1 releases the wrong borrower when
-    a cancel lands at that await (#52)."""
+    (anyio before 4.16.0 released the wrong borrower when a cancel landed at that checkpoint:
+    this test pins the anyio>=4.16.0 floor.)"""
 
     async def go():
         async with AdaptiveLimiter(Fixed(2)) as limiter:

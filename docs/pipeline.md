@@ -93,7 +93,7 @@ in an async generator. `through` and `drain` stay separate so they can be used a
 never waits. No row can be parsed and then lost before it is queued.
 
 **Slots never move between tasks.** A row task acquires and releases its own slot (`_Slot` in
-`saturate/core.py`), including the anyio workaround tracked in #52.
+`saturate/core.py`).
 
 **Prepare and backlog limits.** The feeder takes one of each per row before starting the row's
 task. The prepare limit is returned once the row has a slot. The backlog limit is returned when

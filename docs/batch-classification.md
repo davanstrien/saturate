@@ -35,9 +35,20 @@ snapshot changes**: resume looks only at ids, not at what you asked about them.
 
 ## If a label is missing
 
-A truncated reply, missing content or unexpected label becomes an error row. A normal re-run
-skips errors too. The script exits nonzero if any id in the requested sample lacks a successful
-label, even if this run had no new failures. Inspect the local Parquet files for diagnostics:
+A truncated reply, missing content or unexpected label becomes an error row. A normal rerun
+skips saved errors too. Suppose `r3` was never written and `r4` failed. Here's what each
+command sends to the model, starting from the same output:
+
+```text
+                           r1      r2      r3       r4
+Saved in Parquet           label   label   no row   error
+                           ─────   ─────   ──────   ─────
+--limit 4                  skip    skip    send     skip
+--limit 4 --retry-errors   skip    skip    send     retry
+```
+
+The script exits nonzero if any id in the requested sample lacks a successful label, even if
+this run had no new failures. Inspect the local Parquet files for diagnostics:
 
 ```bash
 uv run --no-project --with pyarrow python -c \
@@ -51,10 +62,13 @@ a two-row retry won't visit a failed fourth row. For a failure in the four-row r
 uv run examples/classify.py --endpoint "$endpoint" --limit 4 --retry-errors
 ```
 
-This passes `retry_errors=True` to `pump`. The old error stays in Parquet alongside the new
-success. The example declares a schema so every part has the same columns, even if all rows
-in the first part failed. Both local and Hub runs use `read_output`, which keeps one row per
-id where `error` is null and skips error-only ids.
+This passes `retry_errors=True` to `pump`. If the retry succeeds, the old error stays in
+Parquet alongside the new label. Once an ID has a successful result, subsequent runs skip
+it, even with `--retry-errors`.
+
+The example declares a schema so every part has the same columns, even if all rows in the
+first part failed. Both local and Hub runs use `read_output`, which keeps one row per id
+where `error` is null and skips error-only ids.
 
 ## Instead, run on HF Jobs
 

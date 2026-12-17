@@ -17,15 +17,27 @@ Three pieces:
 - **a storage contract** — the output is append-only parquet plus a manifest, so it is
   itself a dataset, and resume works by reading it back
 
-```mermaid
-flowchart LR
-    D[(dataset / bucket /\nany iterable)] --> S[source:\nids + skip done]
-    S --> W[adaptive\nwindow]
-    W --> E[any OpenAI-compatible\nendpoint]
-    E --> P[parse]
-    P --> K[(parquet parts\n+ manifest)]
-    K -. done ids, next run .-> S
+With the default Parquet output, you supply the rows and two functions:
+
+```text
+              ┌────────── saved ids on rerun ──────────┐
+              ▼                                        │
+        ┌────────────────────────────────┐      ┌──────┴──────┐
+rows ──▶│        saturate.pump()         │─────▶│   Parquet   │
+        │         Skip saved ids         │      │  + manifest │
+        │   Tune concurrency and retry   │      └─────────────┘
+        └───────┬────────────────▲───────┘
+                │                │
+            to_request         parse        ← your functions
+                │                │
+                ▼                │
+        ┌────────────────────────────────┐
+        │         Model endpoint         │
+        └────────────────────────────────┘
 ```
+
+`to_request` builds the request. `parse` returns your output fields. Raise an exception
+for an invalid response. `saturate` supplies `id` and `error`.
 
 The endpoint is anything that speaks the OpenAI HTTP API — vLLM, SGLang, llama.cpp,
 TEI, an Inference Endpoint, a colleague's server. The library can boot a server for you
@@ -43,7 +55,7 @@ source (any iterable / dataset_rows / bucket_rows)
   → to_request(row)                                  pipeline.py
   → admission: wait for a window slot                core.py (AdaptiveLimiter)
   → HTTP POST (+retry ladder, circuit breaker)       transport.py, http.py
-  → parse(row, response) → success or error record   pipeline.py
+  → parse(row, response) → output dict               pipeline.py
   → writer thread: buffered append → parquet part    writer.py, sink.py
       + manifest sidecar (flush_every rows or the flush age)
 ```

@@ -48,11 +48,17 @@ Saved in Parquet           label   label   no row   error
 ```
 
 The script exits nonzero if any id in the requested sample lacks a successful label, even if
-this run had no new failures. Inspect the local Parquet files for diagnostics:
+this run had no new failures. Inspect error rows across parts for diagnostics:
 
 ```bash
-uv run --no-project --with pyarrow python -c \
-    'import pyarrow.parquet as pq; print(pq.read_table("saturate-reviews-v1").to_pylist())'
+uv run --no-project --with pyarrow python -c '
+import glob, pyarrow.parquet as pq
+for p in sorted(glob.glob("saturate-reviews-v1/part-*.parquet")):
+    t = pq.ParquetFile(p, pre_buffer=False).read(columns=["id", "error"], use_threads=False)
+    for r in t.to_pylist():
+        if r["error"] is not None:
+            print(r)
+'
 ```
 
 Fix the cause, then add `--retry-errors` to the same command. **Keep the same `--limit`**:
@@ -76,7 +82,7 @@ Preview the configuration with the `hf` CLI. Set a write-capable `HF_TOKEN` in y
 not in the command:
 
 ```bash
-hf jobs uv run --dry-run --image vllm/vllm-openai:v0.22.1 --flavor a10g-small \
+hf jobs uv run --dry-run --image vllm/vllm-openai:v0.30.0 --flavor a10g-small \
     --timeout 20m --secrets HF_TOKEN examples/classify.py --job --limit 2
 ```
 

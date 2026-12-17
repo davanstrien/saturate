@@ -89,7 +89,7 @@ The runnable version is
 — a self-contained uv script (PEP 723) that works the same on your machine and on HF Jobs:
 
 ```bash
-hf jobs uv run --image vllm/vllm-openai:v0.22.1 --flavor a10g-small \
+hf jobs uv run --image vllm/vllm-openai:v0.30.0 --flavor a10g-small \
     --secrets HF_TOKEN examples/quickstart.py
 ```
 
@@ -642,8 +642,10 @@ Each engine version gets its own archive; delete old ones by hand (`hf buckets r
 also how to start cold again. One writer per key at a time: the last save wins, with a
 warning. A failed download or upload is logged and recorded, never raised, and an archive that
 could not be read is never replaced. It needs `saturate[hf]` and a token that can write to the
-bucket. The archive holds code (`.py`, `.so`, cubins) that the engine runs: keep it in your
-own private bucket.
+bucket when saving. Pass `save=False` to restore read-only from an existing bucket with no
+write token (for example a shared team or recipe cache). The archive holds code (`.py`, `.so`,
+cubins) that the engine runs: only restore from a bucket you trust, and keep writable caches in
+your own private bucket.
 
 ## Status
 
@@ -680,6 +682,7 @@ writes, so never call it in a `finally` or `except` path: exit code 0 would hide
 
 ## More
 
+- [docs/batch-classification.md](https://github.com/davanstrien/saturate/blob/main/docs/batch-classification.md) — walkthrough: try a sample, extend it and retry failed rows (local or HF Jobs)
 - [docs/design.md](https://github.com/davanstrien/saturate/blob/main/docs/design.md) — the architecture
 - [docs/pipeline.md](https://github.com/davanstrien/saturate/blob/main/docs/pipeline.md) — how a row moves through `through()` and `drain()`
 - [docs/why.md](https://github.com/davanstrien/saturate/blob/main/docs/why.md) — "why not just use X", with receipts

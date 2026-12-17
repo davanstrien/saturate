@@ -114,7 +114,8 @@ class ParquetSink:
 
     This is pump()'s default sink for paths and URIs. By default, types are fixed as
     fields appear. A declared `schema` must include string `id` and `error` columns;
-    only `id` may be non-nullable (see pump() for an example).
+    only `id` may be non-nullable (see pump() for an example). Top-level nullability is
+    checked at construction; nested non-nullable struct/list fields surface at flush time.
     """
 
     def __init__(

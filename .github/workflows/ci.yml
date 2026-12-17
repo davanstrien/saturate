@@ -121,7 +121,7 @@ jobs:
       - run: uv python install 3.10
       - run: uv sync --python 3.10 --resolution lowest-direct
       - run: uv pip list | grep -iE "^(aiohttp|anyio|fsspec|pyarrow|huggingface-hub|datasets) "
-      - run: uv run pytest tests/ -q
+      - run: uv run --no-sync pytest tests/ -q
       # the core floors are pinned by hand here (keep in sync with pyproject.toml); the hf-extra tests need huggingface_hub and are skipped
       - run: >-
           uv run --isolated --no-project --python 3.10 --with pyarrow==21.0.0 --with "numpy<2.3"

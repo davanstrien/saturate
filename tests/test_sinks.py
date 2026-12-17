@@ -1467,7 +1467,9 @@ def test_hf_a_missing_output_read_then_created_is_writable(monkeypatch):
     """fsspec shares one HfFileSystem per process. A resume check on an output whose repo does
     not exist yet caches "missing"; the sink then creates the repo, and must clear that entry,
     or every write fails with FileNotFoundError. A real HfFileSystem, with the Hub calls mocked."""
-    import httpx2
+    from types import SimpleNamespace
+    from typing import Any, cast
+
     import huggingface_hub
     from huggingface_hub import HfFileSystem
     from huggingface_hub.errors import RepositoryNotFoundError
@@ -1480,8 +1482,11 @@ def test_hf_a_missing_output_read_then_created_is_writable(monkeypatch):
 
     def repo_info(self, repo_id, *args, **kwargs):
         if repo_id == repo and not exists["repo"]:
-            response = httpx2.Response(404, request=httpx2.Request("GET", "https://huggingface.co"))
-            raise RepositoryNotFoundError(f"{repo_id} not found", response=response)
+            # Avoid importing httpx/httpx2 directly: huggingface_hub 1.x uses httpx while 2.x uses httpx2.
+            response = SimpleNamespace(
+                status_code=404, headers={}, request=SimpleNamespace(url="https://huggingface.co")
+            )
+            raise RepositoryNotFoundError(f"{repo_id} not found", response=cast(Any, response))
         return object()
 
     class FakeApi:

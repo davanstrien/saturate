@@ -1,18 +1,33 @@
 # saturate
 
-**Data → model → nicer data.** A Python library for crash-safe, self-tuning batch inference
-against any OpenAI-compatible endpoint. Run every row of a dataset — or every file in a
-bucket — through a model: OCR a corpus of page scans, embed 10M texts, classify, extract,
-translate, synthesize. What comes out is a dataset (resumable parquet you can publish),
-not a pile of responses.
+**Data → model → nicer data.** A Python library for fast, crash-safe batch inference
+against any OpenAI-compatible endpoint. `saturate` automatically adjusts how many requests
+to send in parallel to get as much throughput as your endpoint can sustain.
 
-Point it at a server you run (vLLM, SGLang, llama.cpp, TEI), an Inference Endpoint, or a
-hosted OpenAI-compatible API (HF Inference Providers, OpenAI, …), and give it two functions:
-one that turns a row into a request, one that turns a response into output columns. It
-handles everything between: how many requests to keep in flight (congestion-aware, like TCP
-— it finds the endpoint's sustainable throughput and holds it there; you never pick a
-concurrency number), retries, crash-safe output, and resume. Killing it at any point is
-fine. Re-running the same command is always safe.
+Run every row of a dataset or every file in a bucket through a model. What comes out is a
+Parquet dataset you can publish, not a pile of responses.
+
+<picture>
+  <source media="(prefers-reduced-motion: no-preference)" srcset="./docs/assets/saturate.svg">
+  <source media="(prefers-reduced-motion: reduce)" srcset="./docs/assets/saturate-static.svg">
+  <img src="https://raw.githubusercontent.com/davanstrien/saturate/main/docs/assets/saturate-static.svg"
+       alt="saturate cuts the parallel request limit from 5 to 3 when the OCR endpoint is busy. After an interruption it skips 4,450 saved pages and adds the remaining 550 to Parquet without duplicates.">
+</picture>
+
+Each blue lane represents one request slot. If three parallel requests deliver the same
+throughput as five, `saturate` prefers three.
+
+On the [real OCR rerun](https://github.com/davanstrien/saturate/blob/v0.3.7/spikes/RESULTS.md#L222-L226),
+saturate settled on a limit of 58 parallel requests and processed just the remaining 550 pages.
+
+Use the same pattern to
+[classify reviews](https://github.com/davanstrien/saturate/blob/main/docs/batch-classification.md),
+[embed text or transcribe audio](#other-routes).
+
+Point `pump()` at a server you run (vLLM, SGLang, llama.cpp, TEI), an Inference Endpoint
+or a hosted API. You write two functions: `to_request` turns a row into a request and
+`parse` turns the response into output columns. `saturate` retries transient failures and
+writes results as it goes.
 
 ```bash
 uv pip install 'saturate[hf]'   # or: pip install 'saturate[hf]'

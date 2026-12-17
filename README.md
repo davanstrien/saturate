@@ -574,7 +574,10 @@ With `nest_asyncio` applied, `asyncio.run` nests, and `pump()` runs in a cell as
 
 ## Running under an agent
 
-In agent mode (env `CLAUDECODE`, `CODEX_SANDBOX` or `AI_AGENT` set), stdout carries exactly
+In agent mode (when `AI_AGENT`, `AGENT`, or a supported coding-agent env var such as
+`CLAUDECODE`, `CODEX_SANDBOX`, `CODEX_CI`, `PI_CODING_AGENT`, `ANTIGRAVITY_AGENT`,
+`GEMINI_CLI`, `OPENCODE_CLIENT`, or `CURSOR_AGENT` is set — see `saturate.AGENT_ENV_VARS`),
+stdout carries exactly
 one line: the run's stats as JSON. Everything for humans goes to stderr, unless you point a
 logging handler at stdout. That includes the run-end advisor (for example "server ceiling:
 running pinned at N with a standing queue for 80% of the run — relaunch with --max-num-seqs

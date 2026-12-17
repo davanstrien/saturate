@@ -206,8 +206,24 @@ def test_error_rows_and_heal(stub, tmp_path):
     assert all(out[i]["text"].startswith("echo: poison") for i in poisoned)
 
 
+def test_agent_mode_detects_standard_and_harness_env_vars(monkeypatch):
+    for var in saturate.AGENT_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    assert not saturate.agent_mode()
+
+    monkeypatch.setenv("AI_AGENT", "   ")
+    assert not saturate.agent_mode()
+    monkeypatch.delenv("AI_AGENT", raising=False)
+
+    for var in saturate.AGENT_ENV_VARS:
+        monkeypatch.setenv(var, "1")
+        assert saturate.agent_mode(), var
+        monkeypatch.delenv(var, raising=False)
+    assert not saturate.agent_mode()
+
+
 def test_agent_mode_stdout_is_one_json_line(stub, tmp_path, monkeypatch, capsys, caplog):
-    for var in ("CLAUDECODE", "CODEX_SANDBOX"):
+    for var in saturate.AGENT_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("AI_AGENT", "1")
     stats = pump(rows(5), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(2))

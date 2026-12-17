@@ -346,3 +346,132 @@ def test_a_shard_that_is_not_a_pair_raises_a_clear_error():
     for bad in bad_shards:
         with pytest.raises(TypeError, match="pair of ints"):
             check_shard(bad)
+
+
+def test_dataset_rows_skip_filters_before_decoding(monkeypatch):
+    """skip= drops done ids before decoding on repo-loaded datasets (streaming or not),
+    keeps limit as an input-prefix limit, and still filters already-loaded datasets."""
+    calls = decode_counter(monkeypatch)
+    big = Dataset.from_dict({"key": [f"k{i}" for i in range(20)]})
+
+    for loaded in (big.to_iterable_dataset(), big):  # streaming=True, streaming=False
+        _loaded(monkeypatch, loaded)
+        first_ten = [i for i, _ in dataset_rows("org/keys", limit=10)]
+        skip = first_ten[:7]  # any Collection[str] works, not just set
+        calls.clear()
+        rest = list(dataset_rows("org/keys", limit=10, skip=skip, streaming=loaded is not big))
+        assert [i for i, _ in rest] == first_ten[7:]
+        assert calls == [f"k{i}" for i in range(7, 10)]  # skipped rows were never decoded
+
+        # Column ids also skip before decoding.
+        calls.clear()
+        col_rest = list(
+            dataset_rows("org/keys", ids="key", limit=6, skip={"k0", "k2", "k4"}, streaming=loaded is not big)
+        )
+        assert [i for i, _ in col_rest] == ["k1", "k3", "k5"]
+        assert calls == ["k1", "k3", "k5"]
+
+    # Already-loaded dataset (fallback path) still filters accurately.
+    all_loaded = [i for i, _ in dataset_rows(big, limit=5)]
+    assert [i for i, _ in dataset_rows(big, limit=5, skip=set(all_loaded[:3]))] == all_loaded[3:]
+
+
+def test_late_decode_preserves_non_value_column_ids_and_skips_media_decode(monkeypatch):
+    """dataset.decode(False) leaves non-Value features (e.g. Json) serialized. Late decoding
+    must still compute the exact decoded ID without decoding media columns of skipped rows."""
+    import datasets
+
+    from saturate import shard_of
+
+    for feature_type, values in (
+        (datasets.Json(), ["alpha", "beta"]),
+        (datasets.ClassLabel(names=["alpha", "beta"]), ["alpha", "beta"]),
+    ):
+        features = datasets.Features(
+            {"id": feature_type, "text": datasets.Value("string"), "img": datasets.Image()}
+        )
+        ds_typed = Dataset.from_dict(
+            {
+                "id": values,
+                "text": ["first", "second"],
+                "img": [{"bytes": b"not-an-image", "path": None}, {"bytes": b"also-bad", "path": None}],
+            },
+            features=features,
+        )
+        for loaded in (ds_typed.to_iterable_dataset(), ds_typed):
+            _loaded(monkeypatch, loaded)
+            plain_ids = [
+                rid
+                for rid, _ in dataset_rows(
+                    "org/typed", ids="id", columns=["text"], streaming=loaded is not ds_typed
+                )
+            ]
+            got = list(
+                dataset_rows(
+                    "org/typed",
+                    ids="id",
+                    columns=["text"],
+                    skip={plain_ids[0]},
+                    streaming=loaded is not ds_typed,
+                )
+            )
+            assert got == [(plain_ids[1], {"text": "second"})]
+
+            rank = shard_of(plain_ids[0], 4)
+            sharded = list(
+                dataset_rows(
+                    "org/typed",
+                    ids="id",
+                    columns=["text"],
+                    shard=(rank, 4),
+                    streaming=loaded is not ds_typed,
+                )
+            )
+            assert [rid for rid, _ in sharded] == [rid for rid in plain_ids if shard_of(rid, 4) == rank]
+
+    # Even with all columns kept (including Image), skipping row 0 avoids decoding its bad image.
+    pytest.importorskip("PIL")
+    import io
+
+    from PIL import Image as PILImage
+
+    png = io.BytesIO()
+    PILImage.new("RGB", (2, 2)).save(png, format="PNG")
+    ds_img = Dataset.from_dict(
+        {
+            "id": ["alpha", "beta"],
+            "img": [{"bytes": b"not-an-image", "path": None}, {"bytes": png.getvalue(), "path": None}],
+        },
+        features=datasets.Features({"id": datasets.Json(), "img": datasets.Image()}),
+    )
+    _loaded(monkeypatch, ds_img.to_iterable_dataset())
+    kept = list(dataset_rows("org/json-img", ids="id", skip={"alpha"}))
+    assert [rid for rid, _ in kept] == ["beta"]
+    assert kept[0][1]["img"].size == (2, 2)
+
+
+def test_late_decode_raises_on_missing_columns_even_when_all_rows_skipped(monkeypatch):
+    """columns=['missing'] must still raise KeyError when every row is skipped or out of shard."""
+    big = Dataset.from_dict({"key": ["k0", "k1"]})
+    for loaded in (big.to_iterable_dataset(), big):
+        _loaded(monkeypatch, loaded)
+        with pytest.raises(KeyError, match="missing"):
+            list(
+                dataset_rows(
+                    "org/keys",
+                    ids="key",
+                    columns=["missing"],
+                    skip={"k0", "k1"},
+                    streaming=loaded is not big,
+                )
+            )
+
+
+def test_empty_features_dict_does_not_crash_late_decode(monkeypatch):
+    """An empty features dict ({}) is rejected by decode(False) and must fall back cleanly."""
+    from datasets import Features, IterableDataset
+
+    empty_schema = IterableDataset.from_generator(lambda: iter(()), features=Features({}))
+    assert empty_schema.features == {}
+    _loaded(monkeypatch, empty_schema)
+    assert list(dataset_rows("org/empty-schema", skip={"x"}, shard=(0, 2))) == []

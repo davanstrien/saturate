@@ -1,0 +1,220 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="800" height="216" viewBox="0 0 800 216" role="img" aria-labelledby="title description">
+  <!--
+    Edit saturate.svg. To regenerate the static fallback, run in docs/assets:
+    awk '/^  <style id="motion">/,/^  <\/style>/ {next} 1' saturate.svg > saturate-static.svg
+
+    The five slots illustrate concurrency, not a trace of the controller. The interruption
+    and final counts come from the 5,000-page OCR run (the rerun settled at 58 slots):
+    https://github.com/davanstrien/saturate/blob/v0.3.7/spikes/RESULTS.md#L222-L226
+  -->
+  <title id="title">saturate: from scanned pages to a Parquet dataset</title>
+  <desc id="description">
+    Each blue lane is one request slot. In this example, saturate raises the limit from 1 to 3
+    to 5, cuts it to 3 when the endpoint is busy, then returns to 5. The job stops with 4,450
+    pages saved. Rerunning the same command adds just 550 more, giving 5,000 unique rows.
+  </desc>
+  <style>
+    svg {
+      --paper: #f8fafc; --bar: #fff; --border: #d4dce5; --grid: #dde4eb;
+      --ink: #192537; --muted: #50637a; --track: #dee6ee; --wire: #c0ccda;
+      --blue: #215edb; --soft-blue: #c7dafa; --sheet: #f8fbff;
+      --green: #008566; --soft-green: #b9e9d9; --table: #f5fffb;
+      --amber: #bc5700; --pin: #697f98; --chip: #19283e; --edge: #435973;
+      --led: #81eff1; --well: #334964; --head: #007c60;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --paper: #0d141e; --bar: #151e29; --border: #303e50; --grid: #202e40;
+        --ink: #eff5ff; --muted: #afbed2; --track: #334055; --wire: #394d66;
+        --blue: #7aafff; --soft-blue: #214477; --sheet: #122847;
+        --green: #4cdcb1; --soft-green: #105245; --table: #0d2c2a;
+        --amber: #ffbc61; --pin: #7e92ad; --chip: #19283e; --edge: #5f7793;
+      }
+    }
+    text { font: 600 16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; fill: var(--ink) }
+    .mono text { font: 600 16px ui-monospace, 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; font-variant-numeric: tabular-nums }
+    .icon { fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round }
+    .in { color: var(--blue) } .out { color: var(--green) }
+    .bus { fill: none; stroke: var(--wire); stroke-width: 1.5; opacity: .6 }
+    .open { fill: none; stroke: currentColor; stroke-width: 2.2; opacity: .43 }
+    .signal { fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 5; stroke-dasharray: 6 94; stroke-dashoffset: var(--phase) }
+    .pause, .done, .stage, .digits, .busy, .change { opacity: 0 }
+    .change text { font: 700 21px ui-monospace, 'SFMono-Regular', Consolas, monospace; text-anchor: middle; fill: currentColor }
+    .change .from { fill: var(--muted); font-weight: 500; font-size: 18px }
+    .busy { fill: var(--amber) }
+    .limits { transform: translate(217px,0) }
+    @media (max-width: 550px) {
+      text { font-size: 22px }
+      .mono text { font-size: 21px }
+      .bar { transform: translate(417px,182.5px) scale(.54,1) }
+      .number { transform: translateX(-24px) }
+      .limits { transform: translate(278px,0) scale(1.23) }
+    }
+  </style>
+  <defs>
+    <pattern id="dots" width="14" height="14" x="1" y="0" patternUnits="userSpaceOnUse">
+      <circle cx="7" cy="7" r=".9" fill="var(--grid)"/>
+    </pattern>
+    <!-- Parallel requests fan out to the model; results converge on the writer. -->
+    <path id="a" pathLength="100" d="M146 69H169C224 69 218 41 274 41H350"/>
+    <path id="b" pathLength="100" d="M146 69H169C224 69 218 55 274 55H350"/>
+    <path id="c" pathLength="100" d="M146 69H350"/>
+    <path id="d" pathLength="100" d="M146 69H169C224 69 218 83 274 83H350"/>
+    <path id="e" pathLength="100" d="M146 69H169C224 69 218 97 274 97H350"/>
+    <path id="f" pathLength="100" d="M450 41H526C582 41 576 69 631 69H650"/>
+    <path id="g" pathLength="100" d="M450 55H526C582 55 576 69 631 69H650"/>
+    <path id="h" pathLength="100" d="M450 69H650"/>
+    <path id="i" pathLength="100" d="M450 83H526C582 83 576 69 631 69H650"/>
+    <path id="j" pathLength="100" d="M450 97H526C582 97 576 69 631 69H650"/>
+    <g id="lanes">
+      <use xlink:href="#a"/><use xlink:href="#b"/><use xlink:href="#c"/><use xlink:href="#d"/><use xlink:href="#e"/>
+      <use xlink:href="#f"/><use xlink:href="#g"/><use xlink:href="#h"/><use xlink:href="#i"/><use xlink:href="#j"/>
+    </g>
+    <path id="increase" class="icon" d="M13 0H34m-6 -6 6 6-6 6"/>
+    <g id="pixels">
+      <rect x="-28" y="-3" width="6" height="6" rx="1.5"/><rect x="-18" y="-3" width="6" height="6" rx="1.5"/>
+      <rect x="-8" y="-3" width="6" height="6" rx="1.5"/><rect x="2" y="-3" width="6" height="6" rx="1.5"/>
+      <rect x="12" y="-3" width="6" height="6" rx="1.5"/><rect x="22" y="-3" width="6" height="6" rx="1.5"/>
+    </g>
+    <g id="pins" stroke="var(--pin)" stroke-width="5" stroke-linecap="round">
+      <path d="M-48 -28h9m-9 14h9m-9 14h9m-9 14h9m-9 14h9M48 -28h-9m9 14h-9m9 14h-9m9 14h-9m9 14h-9"/>
+    </g>
+    <g id="row" stroke="var(--green)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+      <path d="M-33 0h7"/><path d="M25 0l3 3 6-6"/>
+    </g>
+    <clipPath id="progress"><rect width="280" height="9" rx="4.5"/></clipPath>
+    <clipPath id="counter"><rect x="627" y="174" width="76" height="26"/></clipPath>
+  </defs>
+
+  <rect x=".5" y=".5" width="799" height="215" rx="14" fill="var(--paper)" stroke="var(--border)"/>
+  <path d="M1 158H799V202Q799 215 786 215H14Q1 215 1 202Z" fill="var(--bar)"/>
+  <path d="M1 158.5H799" stroke="var(--border)"/>
+  <rect x="22" y="14" width="756" height="100" fill="url(#dots)"/>
+  <use class="bus" xlink:href="#lanes"/>
+  <g class="traffic">
+    <g class="open in">
+      <use xlink:href="#c"/>
+      <g class="inner"><use xlink:href="#b"/><use xlink:href="#d"/></g>
+      <g class="outer"><use xlink:href="#a"/><use xlink:href="#e"/></g>
+    </g>
+    <g class="open out">
+      <use xlink:href="#h"/>
+      <g class="inner"><use xlink:href="#g"/><use xlink:href="#i"/></g>
+      <g class="outer"><use xlink:href="#f"/><use xlink:href="#j"/></g>
+    </g>
+    <g class="in">
+      <use class="signal" xlink:href="#c" style="--phase:-10px"/>
+      <g class="inner"><use class="signal" xlink:href="#b" style="--phase:-78px"/><use class="signal" xlink:href="#d" style="--phase:-44px"/></g>
+      <g class="outer"><use class="signal" xlink:href="#a" style="--phase:-27px"/><use class="signal" xlink:href="#e" style="--phase:-61px"/></g>
+    </g>
+    <g class="out">
+      <use class="signal" xlink:href="#h" style="--phase:-88px"/>
+      <g class="inner"><use class="signal" xlink:href="#g" style="--phase:-56px"/><use class="signal" xlink:href="#i" style="--phase:-22px"/></g>
+      <g class="outer"><use class="signal" xlink:href="#f" style="--phase:-5px"/><use class="signal" xlink:href="#j" style="--phase:-39px"/></g>
+    </g>
+  </g>
+  <path fill="var(--blue)" d="M345 63l10 6-10 6z"/>
+  <path fill="var(--green)" d="M644 63l10 6-10 6z"/>
+
+  <!-- Scanned pages -->
+  <g transform="translate(100 69)" stroke="var(--blue)" stroke-width="2" stroke-linejoin="round">
+    <rect x="-36" y="-38" width="57" height="73" rx="4" fill="var(--soft-blue)" transform="rotate(-11)"/>
+    <rect x="-31" y="-37" width="57" height="74" rx="4" fill="var(--sheet)" transform="rotate(-5)"/>
+    <path fill="var(--sheet)" d="M-20 -36H19L34 -21V37Q34 41 30 41H-20Q-24 41 -24 37V-32Q-24 -36 -20 -36Z"/>
+    <path fill="var(--soft-blue)" d="M19 -36V-25Q19 -21 23 -21H34Z"/>
+    <path d="M-15 -25H9" stroke-width="3" stroke-linecap="round"/>
+    <path d="M-16 4h5m8 0h5m-16 0 7-18 7 18m-11-6h9" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    <path d="M9 -12h16M9 -4h16M9 4h11M-15 14h40M-15 22h40M-15 30h25" stroke-linecap="round" stroke-width="2.4"/>
+  </g>
+
+  <!-- Model endpoint -->
+  <g transform="translate(400 69)">
+    <use xlink:href="#pins"/><use xlink:href="#pins" transform="rotate(90) scale(.89 .85)"/>
+    <rect x="-42" y="-37" width="84" height="74" rx="11" fill="var(--chip)" stroke="var(--edge)" stroke-width="2"/>
+    <rect x="-35" y="-30" width="70" height="60" rx="6" fill="none" stroke="var(--edge)"/>
+    <g class="lights">
+      <g fill="var(--well)">
+        <use xlink:href="#pixels" y="-20"/><use xlink:href="#pixels" y="-10"/><use xlink:href="#pixels"/><use xlink:href="#pixels" y="10"/><use xlink:href="#pixels" y="20"/>
+      </g>
+      <g class="active" fill="var(--led)">
+        <use xlink:href="#pixels"/>
+        <g class="inner" opacity=".9"><use xlink:href="#pixels" y="-10"/><use xlink:href="#pixels" y="10"/></g>
+        <g class="outer" opacity=".75"><use xlink:href="#pixels" y="-20"/><use xlink:href="#pixels" y="20"/></g>
+      </g>
+    </g>
+    <g class="pause" fill="#ffc060"><rect x="-13" y="-15" width="9" height="30" rx="2"/><rect x="4" y="-15" width="9" height="30" rx="2"/></g>
+    <path class="done" d="M-16 0l11 11 22-23" fill="none" stroke="#67efbf" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+  </g>
+
+  <!-- A Parquet part is still here when the process stops. -->
+  <g transform="translate(700 69)" stroke-linejoin="round">
+    <rect x="-38" y="-32" width="84" height="75" rx="6" stroke="var(--green)" stroke-width="2" fill="var(--soft-green)"/>
+    <rect x="-43" y="-37" width="84" height="75" rx="6" stroke="var(--green)" stroke-width="2" fill="var(--table)"/>
+    <path d="M-43 -16V-31Q-43 -37 -37 -37H35Q41 -37 41 -31V-16Z" fill="var(--head)"/>
+    <path d="M-17 -16V37M-42 -3H40M-42 11H40M-42 24H40" stroke="var(--soft-green)" stroke-width="1.4"/>
+    <text x="-30" y="-23" text-anchor="middle" style="fill:white;font:bold 12px monospace">id</text>
+    <text x="-9" y="-23" style="fill:white;font:bold 12px monospace">text</text>
+    <g class="live" stroke="var(--green)" stroke-width="2.5" stroke-linecap="round">
+      <g class="row1"><use xlink:href="#row" y="-9.5"/><path d="M-8 -9.5h25"/></g>
+      <g class="row2"><use xlink:href="#row" y="4"/><path d="M-8 4h17"/></g>
+      <g class="row3"><use xlink:href="#row" y="17.5"/><path d="M-8 17.5h21"/></g>
+      <g class="row4"><use xlink:href="#row" y="31"/><path d="M-8 31h24"/></g>
+    </g>
+  </g>
+  <g text-anchor="middle">
+    <text x="100" y="139">5,000 scans</text>
+    <text class="normal" x="400" y="139">Your OCR endpoint</text>
+    <text class="busy" x="400" y="139">OCR endpoint busy</text>
+    <text x="700" y="139">Parquet dataset</text>
+  </g>
+
+  <!-- Only the current limit change or job status is visible in the bottom strip. -->
+  <g transform="translate(37 187)">
+    <g class="stage tune">
+      <path class="icon in" d="M-10 -7h5m5 0h10M-10 0H2m5 0h3M-10 7h2m5 0h13M-4 -10v6M5 -3v6M-6 4v6"/>
+      <text x="23" y="6">Max parallel requests</text>
+      <g class="limits in">
+        <g class="change single"><text x="48" y="7">1</text></g>
+        <g class="change expand"><text class="from" y="6">1</text><use xlink:href="#increase"/><text x="48" y="7">3</text></g>
+        <g class="change full"><text class="from" y="6">3</text><use xlink:href="#increase"/><text x="48" y="7">5</text></g>
+        <g class="change backoff" color="var(--amber)"><text class="from" y="6">5</text><use xlink:href="#increase"/><text x="48" y="7">3</text></g>
+      </g>
+    </g>
+    <g class="stage stop">
+      <g class="icon" color="var(--amber)"><circle r="10"/><path d="M-3 -3.5v7M3 -3.5v7"/></g>
+      <text x="23" y="6">Job interrupted. Progress saved.</text>
+    </g>
+    <g class="stage resume">
+      <path class="icon in" d="M-9 -1a9 9 0 1 1 1 6M-10 -8v7h7"/>
+      <text x="23" y="6">Rerun skips 4,450 saved rows</text>
+    </g>
+    <g class="stage finish">
+      <g class="icon out"><circle r="10"/><path d="M-4 0l3 3 5-6"/></g>
+      <text x="23" y="6">550 new rows. 0 duplicates.</text>
+    </g>
+    <g class="summary">
+      <g class="icon out"><circle r="10"/><path d="M-4 0l3 3 5-6"/></g>
+      <text x="23" y="6">4,450 saved + 550 on rerun</text>
+    </g>
+  </g>
+  <g class="bar" transform="translate(342 182.5)" clip-path="url(#progress)">
+    <rect width="280" height="9" fill="var(--track)"/>
+    <g class="live"><rect class="level" width="249.2" height="9" fill="var(--green)"/>
+      <g transform="translate(251 0)"><rect class="end" width="29" height="9" fill="var(--blue)"/></g>
+    </g>
+  </g>
+  <g class="mono" text-anchor="end">
+    <text x="774" y="193" style="fill:var(--muted)">/ 5,000</text>
+    <text class="summary number" x="694" y="193">5,000</text>
+    <g clip-path="url(#counter)" class="live number">
+      <g class="digits">
+        <text x="694" y="193">0</text><text x="694" y="225">100</text><text x="694" y="257">250</text><text x="694" y="289">550</text>
+        <text x="694" y="321">1,000</text><text x="694" y="353">1,550</text><text x="694" y="385">2,100</text><text x="694" y="417">2,450</text>
+        <text x="694" y="449">2,750</text><text x="694" y="481">3,050</text><text x="694" y="513">3,450</text><text x="694" y="545">3,950</text>
+        <text x="694" y="577">4,450</text><text x="694" y="609">4,550</text><text x="694" y="641">4,650</text><text x="694" y="673">4,750</text>
+        <text x="694" y="705">4,850</text><text x="694" y="737">4,950</text><text x="694" y="769">5,000</text>
+      </g>
+    </g>
+  </g>
+</svg>

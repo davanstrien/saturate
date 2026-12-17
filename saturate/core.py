@@ -88,16 +88,10 @@ class _Slot:
         capacity = self._l._capacity
         # the slot itself is the borrower, not the task: one task may hold several slots
         try:
-            # A free token is taken without awaiting. anyio <= 4.15.1 releases the wrong borrower
-            # when a native asyncio cancellation lands right after an immediate acquisition
-            # (fixed upstream in anyio 9e6b71e, not yet released; removal tracked in #52).
-            capacity.acquire_on_behalf_of_nowait(self)
-        except anyio.WouldBlock:
-            try:
-                await capacity.acquire_on_behalf_of(self)
-            except BaseException:
-                self._entered = False
-                raise
+            await capacity.acquire_on_behalf_of(self)
+        except BaseException:
+            self._entered = False
+            raise
         admitted = time.monotonic()
         self._l._wait["acquire"] += admitted - t
         try:

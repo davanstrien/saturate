@@ -22,7 +22,7 @@ Needs `datasets` (the [hf] extra); the import is lazy so the core never pays.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 
 from saturate.source import check_shard, content_id, rolling_map, shard_of
 
@@ -70,6 +70,7 @@ def dataset_rows(
     ids: str | Callable = "index",
     token: str | None = None,
     shard: tuple[int, int] | None = None,
+    skip: Collection[str] | None = None,
 ) -> Iterator[tuple[str, dict]]:
     """Rows from a Hub dataset (repo id) or an already-loaded
     Dataset/IterableDataset object (pass your own for custom loading; tests do).
@@ -106,16 +107,19 @@ def dataset_rows(
     hang during interpreter exit, after pump has returned (see the README).
 
     `shard=(rank, world)` yields only the rows whose id belongs to that shard
-    (`shard_of`, CONTRACT §2). When `dataset` is a repo id and the id is an
-    index or a column, an example of another shard is skipped before it is
-    decoded (images, audio). An already-loaded object is iterated as it is:
-    every example is decoded, then the other shards' rows are dropped. Content
-    and callable ids need the decoded example, so they decode every example
-    too. The rows are the same either way; only the cost differs. Every shard
-    still streams the whole dataset. Pass the same `shard` to pump().
+    (`shard_of`, CONTRACT §2), and `skip` drops already-done ids (for example
+    `skip=existing_ids(output)`). When `dataset` is a repo id with known features
+    and the id is an index or a column, a skipped or other-shard example is dropped
+    before its media columns (images, audio) are decoded. An already-loaded object,
+    unknown features, or content/callable ids decode every example first and then
+    drop skipped or other-shard rows. The rows are the same either way; only the
+    cost differs. Every shard still streams the whole dataset. Pass the same `shard`
+    to pump(); when using `skip=` with `pump(retry_errors=True)`, pass
+    `existing_ids(output, retry_errors=True)` so error rows are not excluded.
     """
     if shard is not None:
         shard = check_shard(shard)
+    skip_set = None if skip is None else (skip if isinstance(skip, (set, frozenset)) else set(skip))
     repo = None
     if isinstance(dataset, str):
         try:
@@ -153,15 +157,18 @@ def dataset_rows(
                 dataset = dataset.select_columns(sorted(keep))
             except Exception:
                 pass  # unknown names surface naturally at first iteration
-    # Decoding only this shard's examples needs the id before the decode (an index or a
-    # column), a dataset loaded here (so nothing upstream decoded it already), and known
-    # features to decode with (a JSON or CSV repo without dataset_info has none).
+    if limit is not None and limit <= 0:
+        return iter(())
+    # Decoding only kept examples needs the id before the decode (an index or a column),
+    # a dataset loaded here (so nothing upstream decoded it already), and non-empty known
+    # features to decode with (a JSON/CSV repo without dataset_info has None, and an empty
+    # features dict is rejected by decode(False)).
     if (
-        shard is not None
+        (shard is not None or skip_set is not None)
         and repo is not None
-        and not callable(ids)
+        and isinstance(ids, str)
         and ids != "content"
-        and dataset.features is not None
+        and bool(dataset.features)
     ):
         from datasets import Dataset
 
@@ -169,8 +176,8 @@ def dataset_rows(
             if len(dataset) == 0:  # to_iterable_dataset() cannot shard an empty Dataset
                 return iter(())
             dataset = dataset.to_iterable_dataset()
-        return _iter_decoding_late(dataset, repo, token, ids, columns, limit, prefix, shard)
-    return _iter_dataset(dataset, ids, columns, limit, prefix, shard)
+        return _iter_decoding_late(dataset, repo, token, ids, columns, limit, prefix, shard, skip_set)
+    return _iter_dataset(dataset, ids, columns, limit, prefix, shard, skip_set)
 
 
 def _iter_dataset(
@@ -180,14 +187,17 @@ def _iter_dataset(
     limit: int | None,
     prefix: str,
     shard: tuple[int, int] | None,
+    skip: set[str] | frozenset[str] | None = None,
 ) -> Iterator[tuple[str, dict]]:
-    """(id, row) for each example as `dataset` yields it, keeping only shard `shard`'s rows."""
+    """(id, row) for each example as `dataset` yields it, applying `shard` and `skip`."""
     for i, ex in enumerate(dataset):
         if limit is not None and i >= limit:
             return
         row = {k: ex[k] for k in columns} if columns is not None else dict(ex)
         rid = _row_id(ids, ex, row, i, prefix)
         if shard is not None and shard_of(rid, shard[1]) != shard[0]:
+            continue
+        if skip is not None and rid in skip:
             continue
         yield rid, row
 
@@ -200,18 +210,36 @@ def _iter_decoding_late(
     columns: list[str] | None,
     limit: int | None,
     prefix: str,
-    shard: tuple[int, int],
+    shard: tuple[int, int] | None,
+    skip: set[str] | frozenset[str] | None = None,
 ) -> Iterator[tuple[str, dict]]:
     """Like `_iter_dataset` for an IterableDataset loaded here from `repo`, with an index or
     column id: the id is known before the example is decoded, so the examples are read
-    undecoded and only shard `shard`'s are decoded (an image or audio decode is the cost)."""
+    undecoded and only kept examples are decoded (an image or audio decode is the cost)."""
+    from datasets import Features, Value
+
     features = dataset.features
-    token_per_repo_id = {repo: token} if token is not None else None
+    token_per_repo_id: dict[str, str | bool | None] | None = {repo: token} if token is not None else None
+    id_decoder = (
+        Features({ids: features[ids]})
+        if ids != "index" and ids in features and not isinstance(features[ids], Value)
+        else None
+    )
     for i, ex in enumerate(dataset.decode(False)):
         if limit is not None and i >= limit:
             return
-        rid = _row_id(ids, ex, None, i, prefix)
-        if shard_of(rid, shard[1]) != shard[0]:
+        if columns is not None and i == 0:
+            for col in columns:
+                if col not in ex:
+                    raise KeyError(col)
+        if id_decoder is not None:
+            id_ex = id_decoder.decode_example({ids: ex[ids]}, token_per_repo_id=token_per_repo_id)
+            rid = _row_id(ids, id_ex, None, i, prefix)
+        else:
+            rid = _row_id(ids, ex, None, i, prefix)
+        if shard is not None and shard_of(rid, shard[1]) != shard[0]:
+            continue
+        if skip is not None and rid in skip:
             continue
         ex = features.decode_example(ex, token_per_repo_id=token_per_repo_id)
         yield rid, ({k: ex[k] for k in columns} if columns is not None else dict(ex))
@@ -222,7 +250,7 @@ def bucket_rows(
     *,
     ids: str | Callable = "path",
     root: str | None = None,
-    skip: set[str] | None = None,
+    skip: Collection[str] | None = None,
     limit: int | None = None,
     read: bool = True,
     prefetch: int = 8,
@@ -272,6 +300,7 @@ def bucket_rows(
         )
     if shard is not None:
         shard = check_shard(shard)
+    skip_set = None if skip is None else (skip if isinstance(skip, (set, frozenset)) else set(skip))
 
     # url_to_fs resolves the scheme (and chained URIs like zip://...::archive.zip)
     # and returns the filesystem-native path — glob and id derivation both use IT,
@@ -314,7 +343,7 @@ def bucket_rows(
             raise ValueError(f"id strategy produced no id for {p!r}")
         if shard is not None and shard_of(rid, shard[1]) != shard[0]:
             continue
-        if skip is not None and rid in skip:
+        if skip_set is not None and rid in skip_set:
             continue
         selected.append((rid, p))
 

@@ -95,11 +95,37 @@ except importlib.metadata.PackageNotFoundError:  # source tree without an instal
     __version__ = "0.0.0+unknown"
 
 USER_AGENT = f"saturate/{__version__}"
-AGENT_ENV_VARS = ("CLAUDECODE", "CODEX_SANDBOX", "AI_AGENT")
+# Standard agent env vars + unambiguous coding-agent harness vars from
+# https://huggingface.co/api/agent-harnesses (excludes general editor/terminal vars
+# such as ZED_TERM or REPL_ID that a human sets interactively).
+AGENT_ENV_VARS = (
+    "AI_AGENT",
+    "AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "CLAUDE_CODE_IS_COWORK",
+    "CODEX_SANDBOX",
+    "CODEX_CI",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_AGENT",
+    "PI_CODING_AGENT",
+    "GEMINI_CLI",
+    "OPENCODE_CLIENT",
+    "CURSOR_AGENT",
+    "CLINE_ACTIVE",
+    "ROO_ACTIVE",
+    "GOOSE_TERMINAL",
+    "AUGMENT_AGENT",
+    "OPENCLAW_SHELL",
+    "QWEN_CODE",
+    "HERMES_SESSION_ID",
+    "DSH_SHELL",
+    "DEVIN_DIR",
+)
 
 
 def agent_mode() -> bool:
-    return any(os.environ.get(v) for v in AGENT_ENV_VARS)
+    return any((os.environ.get(v) or "").strip() for v in AGENT_ENV_VARS)
 
 
 def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:

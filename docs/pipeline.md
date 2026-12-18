@@ -24,7 +24,7 @@ completed rows are kept.
 | **feeder** | starts a task for each row, when there is room | the event loop |
 | **row task** | builds the request, waits for a slot, sends it, parses the reply | the event loop (`to_request` can run in threads) |
 | **drain** | takes finished rows and hands them to the writer | the event loop |
-| **writer** | the only code that writes to the output | its own thread, so a slow write never blocks requests |
+| **writer** | the only code that writes the output's data rows | its own thread, so a slow write never blocks requests |
 
 ## A row's life
 
@@ -48,7 +48,7 @@ completed rows are kept.
 |---|---|
 | the window | requests in flight; the controller tunes it |
 | the prepare limit | request bodies built but not yet sent (bodies can be large: images) |
-| the backlog limit | rows started but not yet taken by drain, so a slow output cannot fill memory; when it bites, the run reports "the sink is the bottleneck" |
+| the backlog limit | rows started but not yet taken by drain, so a slow output cannot fill memory; when it bites, the tick's `bound_by` is `sink` and the run-end hint reads `SINK-BOUND: …` |
 | the writer's queue | rows waiting to be written; a full one makes drain wait, which in turn holds the backlog |
 
 ## When something goes wrong
@@ -58,15 +58,16 @@ Finished rows (step 6) are always written. What happens to the others depends on
 | what failed | rows in flight | finished rows | then |
 |---|---|---|---|
 | your input raised an error | finish normally | written | the input's error is raised |
-| the endpoint is gone (breaker gave up) | cancelled | written | that error is raised |
+| the endpoint is gone (breaker gave up) | cancelled | written (except early error rows still held by `fail_fast`, which stay unwritten so a re-run retries them) | that error is raised |
 | the first N rows all failed (`fail_fast`) | cancelled | nothing stored, so a re-run retries them | that error is raised |
 | writing the output failed | cancelled | as many as were written | the write error is raised |
 | you cancelled (Ctrl-C) | cancelled | written | the cancellation continues |
 
 If two things fail, the first one is the error you see; later ones are logged. A second Ctrl-C
-stops waiting: finished rows not yet handed to the writer are logged as lost, and a write already
-in progress finishes in the background (never half a file). Rows cancelled in flight were still
-work for the engine; the policy trades that for stopping promptly.
+stops waiting: `drain` raises at once while the hand-over and writes carry on in the background
+(finished rows are still written, in order; a write already in progress finishes, never half a
+file). Rows cancelled in flight were still work for the engine; the policy trades that for
+stopping promptly.
 
 ## How it is checked
 

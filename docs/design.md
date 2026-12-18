@@ -75,11 +75,11 @@ errored id is called healing; readers let the success win.
 | `http.py` | `HttpClient`: one pooled aiohttp session per client |
 | `transport.py` | typed `Request` (json ⊕ multipart), retry ladder, circuit breaker |
 | `core.py` | `AdaptiveLimiter` (slot/observe; the admission window is an anyio `CapacityLimiter` the controller resizes each tick) → `AdaptiveClient` (+HTTP) |
-| `pipeline.py` | `through()`: rows in, a stream of `Done` results out (id, row, output, error, token usage); [pipeline.md](pipeline.md) |
-| `writer.py` | `drain()`: finished rows to the sink on one writer thread; the `Sink` protocol and `sink_hooks()` |
+| `pipeline.py` | `through()`: rows in, a stream of `Done` results out (`id`, `row`, `out`, `error`, `usage`, `finish_reasons`); [pipeline.md](pipeline.md) |
+| `writer.py` | `drain()`: finished rows to the sink on one writer thread; `sink_hooks()` |
 | `source.py` | `stream` (lazy normalize, content-hash ids), `skip_done` (anti-join + dedup), `shard_of` / `shard_select` (fan-out by a hash of the id), `prepare_ahead` |
 | `sources.py` | HF-native inputs (`[hf]` extra, lazy): `dataset_rows` (streaming Hub datasets), `bucket_rows` (raw objects by fsspec glob, bounded prefetch) |
-| `sink.py` | `ParquetSink` (full contract), `FileSink`, `read_output` |
+| `sink.py` | `Sink` / `Resumable` protocols, `ParquetSink` (full contract), `FileSink`, `read_output` |
 | `schema.py` | type rules for `ParquetSink`'s pinned schema |
 | `engine.py` | optional server lifecycle: boot templates, readiness gate, process-group kill |
 | `telemetry.py` | per-tick records (CONTRACT §6) + run-end advisor |
@@ -95,8 +95,10 @@ Terms used below:
 
 - **tick** — the controller runs on a ~2-second cadence; each tick it sees an `Obs`
   snapshot and returns the new window limit.
-- **gauges** — engine-reported queue metrics scraped from `/metrics`: `waiting`
-  (queued requests), `kv` (KV-cache utilization, 0–1), `hits` (prefix-cache hit
+- **gauges** — engine-reported metrics scraped from `/metrics`: `waiting`
+  (queued requests), `running` (active requests; used by the advisor), `kv` (KV-cache
+  utilization, 0–1), `preempts` (cumulative preemptions / SGLang retractions; gates `cut:kv`),
+  and `hits` (prefix-cache hit
   rate: SGLang's gauge, over the engine's own window; on vLLM, new hit tokens over new query
   tokens between two scrapes of its `prefix_cache_{queries,hits}_total` counters, per engine
   series, vLLM 0.12 or later — before it they count preempted requests' recompute as reuse. On
@@ -112,7 +114,9 @@ Terms used below:
 or completions/s when tokens are not reported). Then it tries one move, a *trial*: the window
 times the next factor of `MOVES` (×2, ×4, ×1.5, ×1.25, ×⅞, then over again). Once the trial
 window's own readings have arrived (two latencies at that window, by Little's law, and three
-ticks), its throughput is compared with the reading just before the move. A gain of 5% keeps
+ticks — a wider trial that already shows a gain of `improve` is kept as soon as its evidence
+window is in; only a loss waits for the settle), its throughput is compared with the reading
+just before the move. A gain of 5% keeps
 a wider window and starts `MOVES` over at ×2, so while each doubling pays it keeps doubling
 (slow-start). A narrower window is kept unless throughput fell 5%, and a run of moves down is
 judged against the reading where the run began. Anything else reverts, moves on to the next
@@ -131,7 +135,7 @@ Per tick, the first rule that applies wins and names itself as the tick's `reaso
 ```mermaid
 flowchart TD
     CD{settling after a cut\nor revert?} -- yes --> HOLD[hold]
-    CD -- no --> BP{backpressure share?\n429 / timeout / 5xx}
+    CD -- no --> BP{backpressure share?\n429 no Retry-After / timeout / 5xx}
     BP -- yes --> CUT[halve, or step under\na known ceiling]
     BP -- no --> KV{KV high AND hit rate low\nAND a preemption, if counted?}
     KV -- yes --> CUT
@@ -142,7 +146,7 @@ flowchart TD
     IB -- no --> HI{queue above band?}
     HI -- yes --> DOWN[step down by\nthe excess queue]
     HI -- no --> TR{trial open?}
-    TR -- yes --> J[judge once its readings\nare in: keep or revert]
+    TR -- yes --> J[judge when gain shows\nor settled: keep or revert]
     TR -- no --> U{window ≥80% used\nand queue below band?}
     U -- no --> HOLD
     U -- yes --> S[after the backoff:\nopen the next trial]
@@ -151,25 +155,25 @@ flowchart TD
 | reason | when | action |
 |---|---|---|
 | `hold:cooldown` | after a cut or revert: at least max(2 ticks, the last latency) (3 ticks when unknown), and longer while the oldest request in flight predates the change (draining capped at the stall patience) | hold; the old window's completions are not evidence |
-| `cut:bp` | backpressure (429 / timeout / 5xx) on at least `bp_frac` of this tick's outcomes | halve and remember the window as a ceiling (growth stops ⅛ under it); at a ceiling met before, step under it instead — unless the previous cut already stepped below a ceiling while holding and backpressure continues, in which case halve (capacity dropped). A ceiling is released after 300 s, because a provider's limit can rise; the first move past a released ceiling goes at most ⅛ past it |
+| `cut:bp` | backpressure (429 without `Retry-After`, timeouts/transport failures, 5xx; a `Retry-After` 429 is waited out, never cut) on at least `bp_frac` of this tick's outcomes | halve and remember the window as a ceiling (growth stops ⅛ under it); at a ceiling met before, step under it instead — unless the previous cut already stepped below a ceiling while holding and backpressure continues, in which case halve (capacity dropped). A ceiling is released after 300 s, because a provider's limit can rise; the first move past a released ceiling goes at most ⅛ past it |
 | `cut:kv` | KV ≥ 0.9 AND prefix-hit rate < 0.5 or absent (no evidence of reuse this tick) AND, when this observation carries a preemption counter (vLLM; SGLang retractions), a preemption since the last reading (the first reading, or the first after a missing one, is a baseline; a counter that goes down counts as a preemption) | halve — a full cache without preemptions is a busy engine (a large model runs there); high KV with healthy hits is cache reuse |
-| `cut:stall` | window full and nothing completed for max(3 ticks, 3× latency); once per episode | halve — a wedged engine reads as an empty queue because nothing new is admitted |
+| `cut:stall` | window full and nothing completed for max(3 ticks, 3× latency), after at least one completion has arrived since the last change or run start (`stall_armed`); once per episode | halve — a wedged engine reads as an empty queue because nothing new is admitted (a cold-start hang before any completion is left to request timeouts) |
 | `hold:input_bound` | the source, not the engine, starves admission | hold; starved ticks are not evidence |
 | `cut:queue` | queue above band (not before the first completion ever) | step down by the excess queue: at least `step`, at most half the window |
 | `hold:kept` / `revert` | a trial's readings are in: kept on a gain (up) or no loss (down), else reverted | a kept move up restarts `MOVES`; a revert advances it and doubles the backoff |
 | `hold` | window under 80% used, or a queue at or above the band's low end | hold |
-| `hold:ack` | waiting for an evidence window (`limit` completions and two throughput samples), or for a trial to settle | hold |
+| `hold:ack` | waiting for an evidence window (`limit` completions and two throughput samples), or for a trial to settle — and no trial opens on a zero-throughput reading or a silent tick | hold |
 | `hold:plateau` | waiting out the backoff between trials | hold |
 | `hold:jitter` | the backoff is out, after a failed trial (backoff > 1): a random 0–4 more ticks on which the trial is due, drawn once per trial; other holds do not count | hold — clients sharing one endpoint fall out of step, and a hold they all see (a shared queue in band) does not put them back in step |
 | `trial:up` / `trial:down` | the next move opens | move the window; judged later |
-| `hold:ceiling` / `hold:floor` | a move would cross `max_limit` or a backpressure ceiling / `min_limit`, or a cut is already at `min_limit` | skip to the next move; a cut arms nothing |
+| `hold:ceiling` / `hold:floor` | a move would cross `max_limit` or a backpressure ceiling (or try a narrower move at an active backpressure ceiling) / `min_limit`, or a cut is already at `min_limit` | skip to the next move; a cut arms nothing |
 
 A cut during a trial counts as a failed trial: the window goes no higher than where the trial
 began (except a queue cut, which steps by what the gauge shows). Latency is the p50 of successful
 attempts only — retries, backoff, breaker waits and
 poison rows are excluded — and waits are integrated in seconds from the measured tick.
-Trial jitter follows BBR's probe timing (a fixed base plus a uniform random wait, none during
-Startup) and the additive jitter of stamina and tenacity. Without it, clients that share one
+Trial jitter is inspired by BBR's probe desynchronisation and the additive jitter of stamina and
+tenacity (a uniform 0–4 extra ticks when `backoff > 1`, none during Startup). Without it, clients that share one
 endpoint (sharded Jobs, or a team on one server) open their trials on the same tick, all see the
 shared queue or the shared 429s, and all cut at once: a sawtooth. `Auto(seed=...)` fixes the
 schedule (tests); by default each Auto draws its own. Blind clients sharing one engine (no
@@ -187,7 +191,7 @@ signals are off) for three things. Its capacity: SGLang `/v1/loads` or `/get_ser
 `max_running_requests`, llama.cpp `/props` `total_slots`, TEI `/info`
 `max_concurrent_requests`, TensorRT-LLM `/server_info` `max_batch_size` (1.3 and later); vLLM
 reports none. Its engine, from the same response shapes. And, on llama.cpp, whether its metrics
-endpoint is on (`/props` `endpoint_metrics`). The paths are asked at once, with 2 s timeouts,
+endpoint is on (`/props` `endpoint_metrics`). The paths are asked at once, with 2 s per-phase timeouts (up to 6 s per path),
 and each is read by its engine's own response shape.
 
 Unless the caller set `initial`, `Auto` starts at the capacity (`Auto.begin`, once per run, from
@@ -210,7 +214,8 @@ engine that reports its metrics off is never scraped. Blind mode names why the r
 (unreachable, an HTTP status, no engine gauges in the reply) and, for a known engine, the flag
 that turns its gauges on (`signals.METRICS_FLAG`).
 
-`Fixed(n)` bypasses all of it. Defaults: `Auto(target_waiting=8, initial=None (the engine's
+`Fixed(n)` bypasses the `Auto` search (its capacity start, moves, and bounds); the startup
+probe, gauge scrape, and TEI budget still run. Defaults: `Auto(target_waiting=8, initial=None (the engine's
 capacity, else 64),
 max_limit=512, step=8)`; cap `max_limit` (~128) for vision workloads — in-flight
 images live in host RAM.

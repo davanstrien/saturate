@@ -219,12 +219,11 @@ In agent mode, a handler you point at stdout puts its lines next to the stats JS
 
 ## Lab: keep the engine's compile cache in a Bucket
 
-Lab helpers: not part of the contract; may change or be removed in any release, without
-deprecation.
+> Experimental helper — may change or be removed without deprecation.
 
-`saturate.labs.compile_cache` keeps vLLM's or SGLang's start-up caches (compiled graphs,
-Triton and FlashInfer kernels, autotune results) as one archive in a Bucket, so the next Job
-on the same model, engine version and GPU can reuse them:
+`saturate.labs.compile_cache` archives vLLM or SGLang start-up caches (compiled graphs,
+Triton/FlashInfer kernels, autotune results) into a Hub Bucket so later Jobs with the same
+model, engine version, and GPU can reuse them:
 
 ```python
 from saturate.labs.compile_cache import compile_cache
@@ -236,29 +235,21 @@ with compile_cache(engine="vllm", model=MODEL) as cache:
 print(cache.report.to_json())  # what was restored, refused, new, saved; errors as text
 ```
 
-The short form keeps the archive in `hf://buckets/<you>/compile-cache` (`<you>` from the
-token) under `default_key(engine, model)`: the engine, the model, the GPUs and the engine
-version installed. The long form names both, e.g. to add the image to the key (coarse on
-purpose; the engine checks its own hashes):
-`compile_cache("hf://buckets/<you>/jobs-cache", engine="vllm", key=default_key("vllm", MODEL, image=IMAGE))`.
-
-It restores the archive before the engine starts (so it goes outside `Engine`; any server
-works, and `cache.restore()` / `cache.save()` / `cache.close()` do the same without a with
-block). It uploads a new archive only when a cache file is new or changed size; whether the
-engine reuses a restored file is the engine's own decision. `skip={"deep_gemm"}` leaves a group
-of folders out (groups: `compile`, `triton`, `flashinfer`, `deep_gemm`, and `jit` for SGLang).
-The CUDA driver's PTX cache is not archived: restoring it gave no measured gain and it grew
-the archive on every run. Archives measured 25–120 MB; the warm runs that saved found
-nothing new or one changed file.
-
-Each engine version gets its own archive; delete old ones by hand (`hf buckets rm`), which is
-also how to start cold again. One writer per key at a time: the last save wins, with a
-warning. A failed download or upload is logged and recorded, never raised, and an archive that
-could not be read is never replaced. It needs `saturate[hf]` and a token that can write to the
-bucket when saving. Pass `save=False` to restore read-only from an existing bucket with no
-write token (for example a shared team or recipe cache). The archive holds code (`.py`, `.so`,
-cubins) that the engine runs: only restore from a bucket you trust, and keep writable caches in
-your own private bucket.
+- **Keys & location:** defaults to `hf://buckets/<you>/compile-cache` under
+  `default_key(engine, model)` (engine, model, GPU, engine version). Pass an explicit bucket and
+  `key=default_key("vllm", MODEL, image=IMAGE)` to include the image tag (coarse on purpose; the
+  engine checks its own hashes).
+- **Restore & save:** place outside `Engine` so caches restore before server boot (any server
+  works; `restore()`, `save()`, and `close()` work without a `with` block). Uploads only when
+  cache files are new or changed, skipping CUDA's PTX cache (no measured gain; grows every run).
+  Typical archive size: 25–120 MB.
+- **Options:** `save=False` restores read-only from a shared team or recipe bucket with no write
+  token; `skip={"deep_gemm"}` excludes cache groups (`compile`, `triton`, `flashinfer`,
+  `deep_gemm`, plus `jit` for SGLang).
+- **Caveats & safety:** one writer per key (last save wins, with a warning); download/upload
+  failures log and never raise; delete old archives by hand with `hf buckets rm`. Needs
+  `saturate[hf]` (and a write token when saving). Archives hold executable code (`.py`, `.so`,
+  cubins) — only restore from buckets you trust, and keep writable caches private.
 
 ### Measured startup savings
 

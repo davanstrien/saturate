@@ -281,9 +281,9 @@ including prior errors — and `retry_errors=True` retries error-only ids. When 
 readers let the `error IS NULL` row win (**healing**).
 
 Except for run-fatal errors (`FatalTransportError` on `fail_fast` or a dead circuit breaker, and
-`RowsLostError` per CONTRACT §5), `pump()` records row failures and returns normally — so a zero
-exit does not mean every row succeeded. Check for unresolved errors before treating an output as
-complete:
+`RowsLostError` if row accounting doesn't balance), `pump()` records row failures and returns
+normally — so a zero exit does not mean every row succeeded. Check for unresolved errors before
+treating an output as complete:
 
 ```python
 unresolved = stats.rows_failed + stats.rows_errored_prior
@@ -516,6 +516,6 @@ an upstream PyArrow shutdown bug — see the
 - [docs/design.md](https://github.com/davanstrien/saturate/blob/main/docs/design.md) — the architecture
 - [docs/pipeline.md](https://github.com/davanstrien/saturate/blob/main/docs/pipeline.md) — how a row moves through `through()` and `drain()`
 - [docs/why.md](https://github.com/davanstrien/saturate/blob/main/docs/why.md) — "why not just use X", with receipts
-- [CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md) — the storage protocol
+- [CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md) — on-disk output format and stdout JSON schema
 - [spikes/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/spikes/RESULTS.md) and [bench/README.md](https://github.com/davanstrien/saturate/blob/main/bench/README.md) — benchmark numbers with job ids
 - [docs/history/decisions.md](https://github.com/davanstrien/saturate/blob/main/docs/history/decisions.md) — the decision log

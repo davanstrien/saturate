@@ -82,7 +82,8 @@ def test_seam_1_cancel_during_wait_and_mid_send_trial_handoff(monkeypatch):
     monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.005)
 
     async def go():
-        # Subcase A: simultaneous event set + cancel inside _wait_event never swallows cancellation.
+        # Subcase A: simultaneous event-set + cancel AND simultaneous timeout-fire + cancel
+        # inside _wait_event and _send ALWAYS propagate CancelledError (Python 3.10–3.14 safe).
         ev = asyncio.Event()
         t_wait = asyncio.create_task(transport._wait_event(ev, 10.0))
         await asyncio.sleep(0)
@@ -90,6 +91,33 @@ def test_seam_1_cancel_during_wait_and_mid_send_trial_handoff(monkeypatch):
         t_wait.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t_wait
+
+        # Timeout fires (wait_s=0.001) and outer cancel lands in the same turn before resume.
+        ev_to = asyncio.Event()
+        t_to = asyncio.create_task(transport._wait_event(ev_to, 0.001))
+        await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.001, t_to.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await t_to
+
+        # Same simultaneous timeout-fire + outer cancel on _send(cap_s=...).
+        class _HangPost:
+            timeouts = Timeouts()
+
+            async def post(self, *a, **kw):
+                await asyncio.sleep(10.0)
+                return Reply(200, {}, b"{}")
+
+        t_send = asyncio.create_task(
+            transport._send(
+                cast(HttpClient, _HangPost()), "http://x/r", make_json_request("/r", {}), cap_s=0.001
+            )
+        )
+        await asyncio.sleep(0)
+        loop.call_later(0.001, t_send.cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await t_send
 
         # Subcase B: active trial cancelled mid-_send() releases lease so queued waiter recovers.
         in_send = asyncio.Event()
@@ -233,30 +261,34 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
                 )
             assert b.dead and not b.is_open
 
-        # C: Stale closed 200 and closed 5th-attempt failure after death both raise FatalTransportError.
-        class _DiesMidFlight:
+        # C: Stale closed 200 AND a real closed 5th-attempt failure after death raise FatalTransportError.
+        class _DiesOnAttempt:
             timeouts = Timeouts()
 
-            def __init__(self, target_breaker: Breaker, rep: Reply) -> None:
-                self._b, self._rep = target_breaker, rep
+            def __init__(self, target_breaker: Breaker, rep: Reply, die_at: int) -> None:
+                self._b, self._rep, self._die_at, self.posts = target_breaker, rep, die_at, 0
 
             async def post(self, *a, **kw):
-                self._b._die()
+                self.posts += 1
+                if self.posts == self._die_at:
+                    self._b._die()
                 return self._rep
 
-        for reply in (Reply(200, {}, b'{"ok": true}'), Reply(500, {}, b"err")):
+        async def fast_sleep_c(self, seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        monkeypatch.setattr(Breaker, "sleep", fast_sleep_c)
+        monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.001)
+        for rep, die_at in ((Reply(200, {}, b'{"ok": true}'), 1), (Reply(500, {}, b"err"), 5)):
             now = 0.0
-            b = Breaker(threshold=2, probe_interval=0.1, max_open_s=5.0)
-            monkeypatch.setattr(transport, "RETRY_ACTIVE", False)
+            b = Breaker(threshold=8, probe_interval=0.1, max_open_s=5.0)
+            c = _DiesOnAttempt(b, rep, die_at)
             with pytest.raises(FatalTransportError):
                 await call_endpoint(
-                    cast(HttpClient, _DiesMidFlight(b, reply)),
-                    "http://x",
-                    make_json_request("/r", {}),
-                    b,
-                    lambda _: None,
+                    cast(HttpClient, c), "http://x", make_json_request("/r", {}), b, lambda _: None
                 )
-        monkeypatch.setattr(transport, "RETRY_ACTIVE", True)
+            assert c.posts == die_at
 
         # D: Retry-budget expiry right after trial acquire releases the lease via __aexit__.
         now = 0.0
@@ -375,18 +407,21 @@ def test_seam_4_seven_failed_trials_telemetry_retry_after_and_zero_budget(monkey
     monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
     monkeypatch.setattr(transport, "_wait_event", fake_wait)
 
-    # A: 7 failed trials (with a 503 Retry-After: 4 on trial #2) then 200 on trial #8.
+    # A: 7 failed trials (with 503 Retry-After: 4 on trial #2) then 200 on trial #8; also verify
+    # wire retries after trial #1 are capped by row budget_s (2.0s), NOT full max_open_s (100.0s).
     b = Breaker(threshold=1, probe_interval=1.0, max_open_s=100.0)
     b.fail()
     attempts: list[Attempt] = []
     posts = 0
+    seen_reads: list[float | None] = []
 
     class _SevenFailsThenOk:
         timeouts = Timeouts()
 
-        async def post(self, *a, **kw):
+        async def post(self, *a, timeouts=None, **kw):
             nonlocal posts, now
             posts += 1
+            seen_reads.append(timeouts.read if isinstance(timeouts, Timeouts) else None)
             now += 0.5  # trial duration must be credited back to row budget (budget_s=2.0)
             if posts == 2:
                 return Reply(503, {"retry-after": "4"}, b"overloaded")
@@ -406,15 +441,40 @@ def test_seam_4_seven_failed_trials_telemetry_retry_after_and_zero_budget(monkey
     )
     assert fail is None and resp is not None and not b.is_open
     assert posts == 8
+    assert seen_reads[0] == pytest.approx(100.0)  # 1st wire send uses remaining outage deadline
+    assert all(r is not None and r <= 2.0 for r in seen_reads[1:])  # wire retries respect budget_s=2.0
     assert sum(a.retry for a in attempts) == 7  # CONTRACT §6: every wire resend counted
     assert sum(a.pressure for a in attempts) == 1  # deduplicated once per row
     assert 4.0 in waits_seen  # honored Retry-After: 4 on trial #2
 
-    # B: Threshold-reaching 503 Retry-After: 100000 is not shortened below server delay.
+    # A2: First failure diagnostic is preserved across a failed trial (503) -> poison reply (422).
+    now = 0.0
+    b_diag = Breaker(threshold=1, probe_interval=1.0, max_open_s=100.0)
+    b_diag.fail()
+    diag_replies = [Reply(503, {}, b"server down"), Reply(422, {}, b"bad schema")]
+
+    class _DiagSeq:
+        timeouts = Timeouts()
+
+        async def post(self, *a, **kw):
+            return diag_replies.pop(0)
+
+    r_diag, f_diag = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, _DiagSeq()), "http://x", make_json_request("/r", {}), b_diag, lambda _: None
+        )
+    )
+    assert r_diag is None and f_diag is not None and not b_diag.is_open
+    assert f_diag.kind == "http 422" and "first attempt: http 503" in f_diag.message
+
+    # B: Finite max_open_s keeps valid Retry-After unshortened; infinite clamps at MAX_RETRY_WAIT_S.
     now = 0.0
     b_ra = Breaker(threshold=1, probe_interval=1.0, max_open_s=200000.0)
     b_ra.fail(retry_after=100000.0)
     assert b_ra._outage is not None and b_ra._outage.next_trial_at == 100000.0
+    b_ra_inf = Breaker(threshold=1, probe_interval=1.0, max_open_s=math.inf)
+    b_ra_inf.fail(retry_after=10**10)
+    assert b_ra_inf._outage is not None and b_ra_inf._outage.next_trial_at == transport.MAX_RETRY_WAIT_S
 
     # C: Infinite budget rejects excessive/non-finite Retry-After on a trial explicitly.
     class _HugeRa:
@@ -476,9 +536,9 @@ def test_seam_4_seven_failed_trials_telemetry_retry_after_and_zero_budget(monkey
 
 @pytest.mark.internals
 def test_seam_5_interruptible_backoff_discovers_outage_deadline():
-    """1) Closed sleeper (30s backoff) is woken when a sibling trips max_open_s=0.15s and exits
-       immediately -> sleeper aborts at ~0.15s instead of sleeping 30s (kills M03).
-    2) Single admitted row with Retry-After > max_open_s aborts at max_open_s."""
+    """1) Closed sleeper (30s backoff) woken when sibling trips max_open_s=0.12s -> aborts on time (M03).
+    2) Single admitted row receiving 503 Retry-After: 30 with max_open_s=0.12s aborts at ~0.12s.
+    3) Open -> close -> reopen during a single backoff still honors the second outage's deadline."""
 
     async def go():
         # A: Closed sleeper interrupted by sibling trip, then discovers deadline when tripper is gone.
@@ -491,7 +551,31 @@ def test_seam_5_interruptible_backoff_discovers_outage_deadline():
             await asyncio.wait_for(sleeper, timeout=1.5)
         assert time.monotonic() - t0 < 1.0 and b.dead
 
-        # B: Open -> close -> reopen during a single backoff still honors the second outage's deadline.
+        # B: Single admitted row with 503 Retry-After: 30 and large budget aborts at max_open_s=0.12s.
+        b_single = Breaker(threshold=1, probe_interval=10.0, max_open_s=0.12)
+
+        class _LongRa503:
+            timeouts = Timeouts()
+
+            async def post(self, *a, **kw):
+                return Reply(503, {"retry-after": "30"}, b"overloaded")
+
+        t1_start = time.monotonic()
+        with pytest.raises(FatalTransportError):
+            await asyncio.wait_for(
+                call_endpoint(
+                    cast(HttpClient, _LongRa503()),
+                    "http://x",
+                    make_json_request("/r", {}),
+                    b_single,
+                    lambda _: None,
+                    budget_s=120.0,
+                ),
+                timeout=1.5,
+            )
+        assert time.monotonic() - t1_start < 1.0 and b_single.dead
+
+        # C: Open -> close -> reopen during a single backoff still honors the second outage's deadline.
         b2 = Breaker(threshold=1, probe_interval=10.0, max_open_s=0.12)
         b2.fail()
         async with b2.attempt() as t1:
@@ -550,33 +634,61 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
         endpoint = f"http://127.0.0.1:{srv.server_address[1]}"
 
         async def go():
-            # A: Zero-inflight recovery + Auto pause/boundary tick hold.
+            from dataclasses import replace
+
+            from saturate.controller import Reading, Sample, Steady, Trial
+
+            # A: Zero-inflight recovery + parked on_admit + Auto pause collapsing Trial/samples/silent_s.
             auto = Auto(initial=4, min_limit=2, max_limit=16, stall_ticks=2)
             async with AdaptiveClient(endpoint, window=auto, signal_source="none") as client:
-                # Warm up Auto so stall_armed=True and silent_s starts accumulating.
-                client.limiter.observe(Attempt(ok=True, latency_s=0.1, tokens=10))
-                await client.limiter._tick()
-                assert auto.state.stall_armed is True
+                # Seed an active Trial + non-empty samples + accumulated silent_s + preempts baseline.
+                auto.state = replace(
+                    auto.state,
+                    phase=Trial(origin=4, ref=Reading(50.0, 5.0), opened=0.0, widen=2.0, move=0, backoff=1),
+                    samples=(Sample(1.0, 50.0, 5.0, 5),),
+                    silent_s=4.0,
+                    stall_armed=True,
+                    preempts=3.0,
+                    preempted=1.0,
+                )
                 # Two failures open breaker and leave inflight == 0.
                 _, f1 = await client.send(make_json_request("/r", {}))
                 _, f2 = await client.send(make_json_request("/r", {}))
                 assert f1 is not None and f2 is not None
                 assert client.breaker.is_open and client.limiter.inflight == 0
 
-                # Simulate several ticks while breaker is open: Auto must hold limit, never cut:stall.
+                # Hold a full window (inflight == limit == 4) while open and tick 4 times:
+                # note_pause() collapses Trial -> Steady, clears samples/silent_s/preempts, never cuts.
                 limit_before = client.limiter.limit
-                for _ in range(4):
-                    await client.limiter._tick()
+                slots = [client.limiter.slot() for _ in range(limit_before)]
+                for s in slots:
+                    await s.__aenter__()
+                try:
+                    assert client.limiter.inflight == limit_before
+                    for _ in range(4):
+                        await client.limiter._tick()
+                finally:
+                    for s in slots:
+                        await s.__aexit__(None, None, None)
                 assert client.limiter.limit == limit_before
                 assert client.limiter.ticks[-1]["reason"] == "hold"
-                assert auto.state.silent_s == 0.0 and auto.state.samples == ()
+                assert isinstance(auto.state.phase, Steady)
+                assert auto.state.samples == () and auto.state.silent_s == 0.0
+                assert auto.state.preempts is None and auto.state.preempted == 0
 
-                # Next row recovers cleanly and closes circuit; boundary tick also holds cleanly.
-                admitted = []
-                resp3, f3 = await asyncio.wait_for(
-                    client.send(make_json_request("/r", {}), on_admit=lambda: admitted.append(1)), timeout=2.0
-                )
-                assert f3 is None and resp3 is not None and admitted == [1]
+                # While a trial lease is held, a parked caller's on_admit MUST NOT fire until recovery.
+                admitted_parked: list[int] = []
+                async with client.breaker.attempt() as held_trial:
+                    assert held_trial.is_trial
+                    parked = asyncio.create_task(
+                        client.send(make_json_request("/r", {}), on_admit=lambda: admitted_parked.append(1))
+                    )
+                    for _ in range(6):
+                        await asyncio.sleep(0)
+                    assert admitted_parked == [] and not parked.done()
+                    # Release lease -> parked row becomes the sole trial, fires on_admit, and closes breaker!
+                resp3, f3 = await asyncio.wait_for(parked, timeout=2.0)
+                assert f3 is None and resp3 is not None and admitted_parked == [1]
                 assert not client.breaker.is_open and client.breaker.opens == 1
                 await client.limiter._tick()
                 assert client.limiter.ticks[-1]["reason"] == "hold" and client.limiter.limit == limit_before
@@ -614,12 +726,12 @@ def test_seam_7_one_shot_multipart_and_strict_binary_tts_recovery(tmp_path, monk
     class _MockClient:
         timeouts = Timeouts()
 
-        def __init__(self, status: int) -> None:
-            self.status, self.posts = status, 0
+        def __init__(self, status: int, headers: dict[str, str] | None = None) -> None:
+            self.status, self.headers, self.posts = status, headers or {"content-type": "application/json"}, 0
 
         async def post(self, *a, **kw):
             self.posts += 1
-            return Reply(self.status, {"content-type": "application/json"}, b'{"text": "hi"}')
+            return Reply(self.status, self.headers, b'{"text": "hi"}')
 
     b1 = Breaker(threshold=1, probe_interval=0.01, max_open_s=10.0)
     b1.fail()
@@ -636,21 +748,25 @@ def test_seam_7_one_shot_multipart_and_strict_binary_tts_recovery(tmp_path, monk
         )
     assert e1 is None and r1 is not None and c1.posts == 1 and not b1.is_open
 
-    b2 = Breaker(threshold=1, probe_interval=0.01, max_open_s=10.0)
-    b2.fail()
-    c2 = _MockClient(503)
-    with f_down.open("rb") as fh:
-        with pytest.raises(FatalTransportError, match="one-shot multipart"):
-            asyncio.run(
-                call_endpoint(
-                    cast(HttpClient, c2),
-                    "http://x",
-                    make_multipart_request("/asr", {}, {"file": fh}),
-                    b2,
-                    lambda _: None,
+    # Both ordinary 503 AND 503 with excessive Retry-After under budget_s=inf MUST raise FatalTransportError
+    # for a consumed one-shot multipart trial (never persist a durable error row).
+    for hdrs, bgt in (({}, 30.0), ({"retry-after": "86401"}, math.inf)):
+        b2 = Breaker(threshold=1, probe_interval=0.01, max_open_s=10.0)
+        b2.fail()
+        c2 = _MockClient(503, hdrs)
+        with f_down.open("rb") as fh:
+            with pytest.raises(FatalTransportError, match="one-shot multipart"):
+                asyncio.run(
+                    call_endpoint(
+                        cast(HttpClient, c2),
+                        "http://x",
+                        make_multipart_request("/asr", {}, {"file": fh}),
+                        b2,
+                        lambda _: None,
+                        budget_s=bgt,
+                    )
                 )
-            )
-    assert c2.posts == 1 and b2.is_open and b2._outage is not None and b2._outage.owner is None
+        assert c2.posts == 1 and b2.is_open and b2._outage is not None and b2._outage.owner is None
 
     # Real HTTP binary TTS endpoint that returns 500 on any synthetic chat probe.
     seen_payloads: list[dict[str, Any]] = []
@@ -1055,7 +1171,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             self.loop.close()
 
 
-_BreakerStateMachine.TestCase.settings = settings(stateful_step_count=30)
+_BreakerStateMachine.TestCase.settings = settings(max_examples=80, stateful_step_count=30)
 TestBreakerStateMachine = pytest.mark.internals(pytest.mark.timeout(240)(_BreakerStateMachine.TestCase))
 
 

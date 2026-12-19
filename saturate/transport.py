@@ -29,7 +29,6 @@ from datetime import timezone
 from email.message import Message
 from typing import Any, Literal
 
-import anyio
 from multidict import CIMultiDict, CIMultiDictProxy
 
 from saturate.http import HttpClient, Reply, TransportError, multipart, resendable
@@ -165,9 +164,11 @@ class _Outage:
 
 
 async def _wait_event(ev: asyncio.Event, wait_s: float) -> bool:
-    """Wait until `ev` is set or `wait_s` seconds elapse. Returns True if `ev` fired,
-    False if `wait_s` elapsed. Uses AnyIO's `move_on_after` to avoid CPython 3.10/3.11's
-    `asyncio.wait_for` simultaneous completion/cancellation race."""
+    """Wait until `ev` is set or `wait_s` seconds elapse (True iff `ev` fired).
+
+    Never cancels the host task or catches `CancelledError`: a `loop.call_later` timer resolves
+    a plain waiter `Future`, so external `Task.cancel()` propagates cleanly on Python 3.10–3.14
+    even on simultaneous event-set/timeout + cancel interleavings."""
     if ev.is_set():
         return True
     if wait_s <= 0:
@@ -175,9 +176,18 @@ async def _wait_event(ev: asyncio.Event, wait_s: float) -> bool:
     if not math.isfinite(wait_s):
         await ev.wait()
         return True
-    with anyio.move_on_after(wait_s) as scope:
-        await ev.wait()
-    return not scope.cancelled_caught
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[bool] = loop.create_future()
+    ev_task = loop.create_task(ev.wait())
+    ev_task.add_done_callback(lambda t: None if (t.cancelled() or done.done()) else done.set_result(True))
+    handle = loop.call_later(wait_s, lambda: None if done.done() else done.set_result(False))
+    try:
+        return await done
+    finally:
+        handle.cancel()
+        if not ev_task.done():
+            ev_task.cancel()
+            ev_task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
 
 
 class _BreakerAttempt:
@@ -280,13 +290,17 @@ class Breaker:
                 f"circuit breaker gave up after {self.max_open_s}s — server is not coming back"
             )
 
+    def _bounded_delay(self, base: float, retry_after: float | None) -> float:
+        delay = base
+        if retry_after is not None and math.isfinite(retry_after) and retry_after > delay:
+            delay = retry_after
+        if not math.isfinite(self.max_open_s) and delay > MAX_RETRY_WAIT_S:
+            return MAX_RETRY_WAIT_S
+        return delay
+
     def _trip(self, now: float, retry_after: float | None = None) -> None:
         self.opens += 1
-        first_delay = (
-            retry_after
-            if (retry_after is not None and math.isfinite(retry_after) and retry_after > 0)
-            else 0.0
-        )
+        first_delay = self._bounded_delay(0.0, retry_after)
         self._outage = _Outage(deadline=now + self.max_open_s, next_trial_at=now + first_delay)
         self._expire_if_due(now)  # max_open_s == 0 transitions immediately to dead
         if self._outage is not None:
@@ -307,10 +321,7 @@ class Breaker:
         if outage is not None:
             if owner is not None and outage.owner is owner:
                 outage.owner = None
-                delay = self.probe_interval
-                if retry_after is not None and math.isfinite(retry_after) and retry_after > delay:
-                    delay = retry_after
-                outage.next_trial_at = now + delay
+                outage.next_trial_at = now + self._bounded_delay(self.probe_interval, retry_after)
                 self._notify()
             return
         self.consecutive += 1
@@ -584,6 +595,7 @@ async def call_endpoint(
     delay, t0 = BACKOFF_BASE_S, time.monotonic()
     pressured = False
     sent_once = False
+    first_error: str | None = None
     errors: list[str] = []
     last_kind = "retry budget exhausted"
 
@@ -592,7 +604,12 @@ async def call_endpoint(
 
     def fail_out() -> tuple[None, Failure]:
         breaker.check_alive()  # terminal breaker death dominates every row-failure exit
-        return None, Failure(last_kind if errors else "retry budget exhausted", _row_error(errors))
+        chain = (
+            [first_error, *errors]
+            if first_error is not None and (not errors or errors[0] != first_error)
+            else errors
+        )
+        return None, Failure(last_kind if chain else "retry budget exhausted", _row_error(chain))
 
     def excessive_retry_after(result: Outcome, *, is_trial: bool = False) -> str | None:
         ra = result.retry_after
@@ -609,13 +626,13 @@ async def call_endpoint(
 
     attempt = 0
     while attempt < 5:
-        if attempt and (not RETRY_ACTIVE or left() <= 0):
-            return fail_out()  # hard wall-clock deadline: no attempt starts past it
+        if sent_once and (not RETRY_ACTIVE or left() <= 0):
+            return fail_out()  # hard wall-clock deadline: no wire retry starts past it
         g0 = time.monotonic()
         async with breaker.attempt() as slot:
             t0 += time.monotonic() - g0  # breaker-open wait never consumes the row budget
             rem = left()
-            if attempt and (not RETRY_ACTIVE or rem <= 0):
+            if sent_once and (not RETRY_ACTIVE or rem <= 0):
                 return fail_out()  # __aexit__ auto-releases unsettled trial lease
 
             cap_s: float | None = None
@@ -623,9 +640,11 @@ async def call_endpoint(
                 trial_left = slot.trial_timeout_s()  # atomic check: dies & raises if <= 0
                 assert trial_left is not None
                 cap_s = (
-                    min(rem, trial_left) if (attempt and RETRY_ACTIVE and not math.isinf(rem)) else trial_left
+                    min(rem, trial_left)
+                    if (sent_once and RETRY_ACTIVE and not math.isinf(rem))
+                    else trial_left
                 )
-            elif attempt and RETRY_ACTIVE and not math.isinf(rem):
+            elif sent_once and RETRY_ACTIVE and not math.isinf(rem):
                 cap_s = rem
 
             if not sent_once:
@@ -662,24 +681,26 @@ async def call_endpoint(
             if result.breaker_fail:
                 bad_ra = excessive_retry_after(result, is_trial=slot.is_trial)
                 # Under infinite/non-finite Retry-After, release the trial with default pacing
-                # and reject this row explicitly rather than clamping to 24h or poisoning next_trial_at.
+                # and reject this row explicitly rather than poisoning next_trial_at.
                 trial_ra = None if bad_ra is not None else result.retry_after
                 slot.failed(retry_after=trial_ra)
                 if slot.is_trial:
                     t0 += time.monotonic() - a0  # outage trial time does not consume row budget
-                    if bad_ra is not None:
-                        errors.append(bad_ra)
-                        last_kind = result.kind
-                        return fail_out()
                     if not _resendable(req):
                         raise FatalTransportError(
                             "circuit breaker is open and one-shot multipart request cannot be retried "
                             "— pass bytes for retryable uploads"
                         )
+                    if bad_ra is not None:
+                        errors.append(bad_ra)
+                        last_kind = result.kind
+                        return fail_out()
                     if not RETRY_ACTIVE or budget <= 0:
                         errors.append(result.error)
                         last_kind = result.kind
                         return fail_out()
+                    if first_error is None and not errors:
+                        first_error = result.error
                     if breaker.probe_interval == 0:
                         await asyncio.sleep(0)  # yield point so synchronous stubs cannot starve others
                     continue
@@ -715,13 +736,31 @@ def _resendable(req: Request) -> bool:
 
 async def _send(client: HttpClient, url: str, req: Request, cap_s: float | None = None) -> Reply:
     """One attempt on the wire. A multipart body is built anew for each attempt; when `cap_s`
-    is finite (retries and half-open trials), phase timeouts and wall-clock are capped to it;
-    a closed first attempt gets the client's full windows (long generations are legitimate)."""
+    is finite (retries and half-open trials), phase timeouts and wall-clock are capped to it
+    without cancelling the host task (avoiding Python 3.10/3.11 timeout+cancel races); a closed
+    first attempt gets the client's full windows (long generations are legitimate)."""
     form = multipart(req.data, req.files or {}) if req.kind == "multipart" else None
     if cap_s is not None and math.isfinite(cap_s):
         capped = client.timeouts.capped(cap_s)
-        with anyio.fail_after(cap_s):
-            return await client.post(url, json=req.json, form=form, timeouts=capped)
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(client.post(url, json=req.json, form=form, timeouts=capped))
+        done: asyncio.Future[bool] = loop.create_future()
+        task.add_done_callback(lambda _t: None if done.done() else done.set_result(True))
+        handle = loop.call_later(cap_s, lambda: None if done.done() else done.set_result(False))
+        try:
+            finished = await done
+            if not finished:
+                task.cancel()
+                await asyncio.wait({task})
+                if not task.cancelled() and task.exception() is None:
+                    return task.result()
+                raise TimeoutError(f"attempt timed out after {cap_s:g}s")
+            return task.result()
+        finally:
+            handle.cancel()
+            if not task.done():
+                task.cancel()
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
     return await client.post(url, json=req.json, form=form)
 
 

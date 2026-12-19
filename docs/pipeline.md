@@ -39,8 +39,10 @@ completed rows are kept.
 6. It calls your `parse` on the reply and puts the finished row in the results queue. From this
    moment the row counts as **finished**: whatever happens next, it will be written.
 7. **drain** takes it from the queue and hands it to the **writer**, which adds it to the output
-   and writes a file when `flush_every` rows have built up, or when the oldest buffered row reaches
-   the output's flush interval (10 s local, 60 s remote).
+   and writes a file when `flush_every` rows have built up, when estimated buffered payload bytes
+   reach `ParquetSink`'s `flush_bytes` soft part threshold (128 MiB by default, checked after each
+   append; `None` disables), or when the oldest buffered row reaches the output's flush interval
+   (10 s local, 60 s remote).
 
 ## What keeps memory and concurrency in check
 
@@ -50,6 +52,7 @@ completed rows are kept.
 | the prepare limit | request bodies built but not yet sent (bodies can be large: images) |
 | the backlog limit | rows started but not yet taken by drain, so a slow output cannot fill memory; when it bites, the tick's `bound_by` is `sink` and the run-end hint reads `SINK-BOUND: …` |
 | the writer's queue | rows waiting to be written; a full one makes drain wait, which in turn holds the backlog |
+| `ParquetSink.flush_bytes` | soft per-part estimated payload trigger (128 MiB default, checked after append, allowing single-row overshoot); triggers Parquet part flushes rather than bounding total process RAM (upstream queues are row-counted) |
 
 ## When something goes wrong
 
@@ -122,9 +125,11 @@ group.
 
 **The writer thread.** One `ThreadPoolExecutor(1)`: every call that touches the output's state
 (`probe`, `append`, `flush`) runs there, in order. Each time, it takes every row already waiting
-(so batches form on their own under load, and a lone row is not held back). When no row arrives
-before the oldest buffered row reaches the output's flush interval, it calls `flush()`; with the
-age check inside `append`, that bounds how long any row waits. The final stats and marker are
+(so batches form on their own under load, and a lone row is not held back). `ParquetSink` flushes
+inside `append` on `flush_every`, `flush_bytes` (a soft per-part threshold, not a process RAM
+limit), or age; when no row arrives before the oldest buffered row reaches the output's flush
+interval, the writer calls `flush()` itself (mirroring `buffered_since()` after each batch so
+size- or byte-triggered flushes restart the quiet-buffer timer). The final stats and marker are
 written after the writer has finished, on a worker thread. The thread is never abandoned:
 abandoning a write could leave half a file, so shutdown waits for the call in progress. Outputs
 must bound their own I/O (fsspec and HfFileSystem have transport timeouts). Telemetry rewrites run

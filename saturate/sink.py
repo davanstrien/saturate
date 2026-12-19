@@ -18,8 +18,10 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import sys
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -27,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from . import settings
 from .file_sink import (
     FIRST_ROWS as FIRST_ROWS,
 )
@@ -46,6 +49,7 @@ from .schema import (
     without_untyped,
     without_untyped_schema,
 )
+from .settings import Setting
 
 if TYPE_CHECKING:
     from saturate.writer import drain as drain
@@ -65,9 +69,425 @@ TELEMETRY_DIR = f"{SIDECAR_DIR}/telemetry"
 
 LOCAL_FLUSH_INTERVAL_S = 10.0  # a local output's oldest buffered row is written within this
 REMOTE_FLUSH_INTERVAL_S = 60.0  # a remote output's: each write there is a slow commit or upload
+DEFAULT_FLUSH_BYTES = 128 * 1024 * 1024  # 128 MiB soft part-size threshold (not a process RAM bound)
+_FLUSH_BYTES_SETTING = Setting("flush_bytes", whole=True, low=1, optional=True)
+_ESTIMATE_MAX_NODES = 4096  # caps traversal work per record
+_SEQ_BATCH = 256  # max sequence elements scanned per turn so wide lists cannot starve siblings
+_SEQ_CONTAINER_BATCH = 32  # pause container sequences so nested dicts/structs score before siblings
+_UNVISITED_SEQ_SAMPLES = 8  # probe points for sequences still unentered at traversal cap
+_TAIL_PROBE_NODES = 32  # bounded one-level budget when probing a sampled tail container at cap
 
 
 Shard = tuple[int, int]  # (rank, world): this run's shard of a fan-out
+
+
+class ArrowSchemaLike(Protocol):
+    """Any schema carrier exposing `.arrow_schema` (e.g. `datasets.Features`), duck-typed."""
+
+    @property
+    def arrow_schema(self) -> pa.Schema: ...
+
+
+def _resolve_schema(schema: pa.Schema | ArrowSchemaLike | None) -> pa.Schema | None:
+    """Resolve and validate a declared `pyarrow.Schema` or `.arrow_schema` carrier."""
+    if schema is None:
+        return None
+    if isinstance(schema, pa.Schema):
+        declared = schema
+    else:
+        arrow = getattr(schema, "arrow_schema", None)
+        if not isinstance(arrow, pa.Schema):
+            raise TypeError(
+                "declared schema must be a pyarrow.Schema or an object with .arrow_schema "
+                f"returning a pyarrow.Schema (e.g. datasets.Features), got {type(schema).__name__}"
+            )
+        declared = arrow
+
+    dups = sorted({name for name in declared.names if declared.names.count(name) > 1})
+    if dups:
+        raise ValueError(f"declared schema: duplicate field names: {dups}")
+    missing = [name for name in ("id", "error") if name not in declared.names]
+    if missing:
+        raise ValueError(
+            f"declared schema: missing {' and '.join(missing)}. Include id and error, e.g. "
+            'pa.schema([("id", pa.string()), ("error", pa.string()), ("label", pa.string())]). '
+            "parse() returns only your fields; saturate supplies id and error."
+        )
+    id_type = declared.field("id").type
+    if id_type != pa.string():
+        raise ValueError(f"declared schema: id must be string (pa.string()), got {id_type}")
+    error = declared.field("error")
+    if error.type != pa.string() or not error.nullable:
+        raise ValueError(
+            f"declared schema: error must be nullable string, got {error}. "
+            'Use pa.field("error", pa.string()).'
+        )
+    bad = [f.name for f in declared if f.name != "id" and not f.nullable]
+    if bad:
+        raise ValueError(
+            f"declared schema: error rows leave these fields null: {bad}. "
+            "Use nullable=True (the default in pa.field(name, type))."
+        )
+    return declared
+
+
+def _str_bytes(s: str) -> int:
+    """UTF-8 byte length of `s` (O(1) fast path for ASCII and large non-ASCII strings)."""
+    if s.isascii():
+        return len(s)
+    if len(s) <= 65536:
+        return len(s.encode("utf-8", "surrogatepass"))
+    return max(len(s) * 2, sys.getsizeof(s) - 80)
+
+
+def _positive_int(val: object) -> int | None:
+    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+
+
+def _buffer_size(buf: object) -> int | None:
+    if isinstance(buf, pa.Buffer):
+        return buf.size
+    if isinstance(buf, (bytes, bytearray)):
+        return len(buf)
+    if isinstance(buf, memoryview):
+        return buf.nbytes
+    return _positive_int(getattr(buf, "size", None))
+
+
+def _arrow_scalar_bytes(value: pa.Scalar) -> int | None:
+    try:
+        if not value.is_valid:
+            return 8
+        if isinstance(value, pa.StructScalar):
+            return None
+        if isinstance(value, pa.ListScalar):
+            return value.values.nbytes if value.values is not None else 8
+        as_buffer = getattr(value, "as_buffer", None)
+        if callable(as_buffer):
+            buf = as_buffer()
+            if isinstance(buf, pa.Buffer):
+                return buf.size
+        return 8
+    except Exception:
+        return 64
+
+
+def _leaf_bytes(value: object) -> int | None:
+    """Estimated byte weight of a non-container value, or None for containers to traverse.
+
+    Never raises on hostile objects (e.g. raising `@property nbytes` / `as_buffer` / `size`).
+    """
+    if value is None or isinstance(value, (bool, int, float)):
+        return 8
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, str):
+        return _str_bytes(value)
+    if isinstance(value, (dict, list, tuple)):
+        return None
+    if isinstance(value, (memoryview, pa.Buffer)):
+        try:
+            return _buffer_size(value) or 0
+        except Exception:
+            return 64
+    if isinstance(value, pa.Scalar):
+        return _arrow_scalar_bytes(value)
+    try:
+        as_buffer = getattr(value, "as_buffer", None)
+        if callable(as_buffer):
+            size = _buffer_size(as_buffer())
+            if size is not None:
+                return size
+    except Exception:
+        pass
+    try:
+        nbytes = _positive_int(getattr(value, "nbytes", None))
+        if nbytes is not None:
+            return nbytes
+    except Exception:
+        pass
+    return 64
+
+
+def _fold_dag_weights(
+    root_cid: int,
+    self_bytes: dict[int, int],
+    child_refs: dict[int, dict[int, int]],
+) -> int:
+    """Fold container weights from `root_cid`: shared DAG aliases multiply by reference count
+    (matching Arrow serialization), while active cycle back-edges contribute 0."""
+    if not child_refs:
+        return self_bytes.get(root_cid, 0)
+
+    memo: dict[int, int] = {}
+    visiting: set[int] = {root_cid}
+    # Frame: (cid, mult_for_parent, iterator of (child_cid, count), accumulated_bytes)
+    stack: list[tuple[int, int, Iterator[tuple[int, int]], int]] = [
+        (root_cid, 1, iter(child_refs.get(root_cid, {}).items()), self_bytes.get(root_cid, 0))
+    ]
+
+    while stack:
+        cid, mult, it, acc = stack[-1]
+        pushed = False
+        for child_cid, count in it:
+            if child_cid in memo:
+                acc += count * memo[child_cid]
+                continue
+            if child_cid in visiting:
+                continue  # active back-edge: break cycle cleanly
+            if child_cid not in child_refs:
+                w = self_bytes.get(child_cid, 0)
+                memo[child_cid] = w
+                acc += count * w
+                continue
+            stack[-1] = (cid, mult, it, acc)
+            visiting.add(child_cid)
+            stack.append(
+                (child_cid, count, iter(child_refs[child_cid].items()), self_bytes.get(child_cid, 0))
+            )
+            pushed = True
+            break
+        if not pushed:
+            stack.pop()
+            visiting.discard(cid)
+            memo[cid] = acc
+            if stack:
+                p_cid, p_mult, p_it, p_acc = stack[-1]
+                stack[-1] = (p_cid, p_mult, p_it, p_acc + mult * acc)
+    return memo[root_cid]
+
+
+@dataclasses.dataclass(slots=True)
+class _SeqCursor:
+    seq: list[Any] | tuple[Any, ...]
+    idx: int = 0
+    leaf_bytes: int = 0
+    leaves: int = 0
+    saw_container: bool = False
+
+
+def _probe_container(item: object, max_nodes: int) -> int | None:
+    """One-level bounded estimate for a sampled container when traversal hits cap."""
+    return _estimate_bytes(item, max_nodes=_TAIL_PROBE_NODES) if max_nodes > _TAIL_PROBE_NODES else None
+
+
+class _ByteWalk:
+    """Shallow-first, cycle-safe, DAG-aware byte walk with bounded node budget."""
+
+    __slots__ = (
+        "max_nodes",
+        "nodes",
+        "nested_bytes",
+        "nested_containers",
+        "enqueued",
+        "self_bytes",
+        "child_refs",
+        "mappings",
+        "sequences",
+    )
+
+    def __init__(self, root: object, max_nodes: int) -> None:
+        self.max_nodes = max_nodes
+        self.nodes = 0
+        self.nested_bytes = 0  # non-root container bytes (prevents root-blob skew on cap)
+        self.nested_containers = 0
+        self.enqueued: dict[int, object] = {id(root): root}  # keeps containers alive (no id reuse)
+        self.self_bytes: dict[int, int] = {}
+        self.child_refs: dict[int, dict[int, int]] = {}
+        self.mappings: deque[tuple[dict[Any, Any] | pa.StructScalar, bool]] = deque()
+        self.sequences: deque[_SeqCursor] = deque()
+        if isinstance(root, (dict, pa.StructScalar)):
+            self.mappings.append((root, True))
+        elif isinstance(root, (list, tuple)):
+            self.sequences.append(_SeqCursor(root))
+
+    def _link_child(self, parent_cid: int, child: object) -> bool:
+        """Record a parent -> child container edge and enqueue `child` once; return True if new."""
+        child_cid = id(child)
+        refs = self.child_refs.setdefault(parent_cid, {})
+        refs[child_cid] = refs.get(child_cid, 0) + 1
+        if child_cid in self.enqueued:
+            return False
+        self.enqueued[child_cid] = child
+        if isinstance(child, (dict, pa.StructScalar)):
+            self.mappings.append((child, False))
+        elif isinstance(child, (list, tuple)):
+            self.sequences.append(_SeqCursor(child))
+        return True
+
+    def _step_mapping(self, cur: dict[Any, Any] | pa.StructScalar, is_root: bool) -> None:
+        cid = id(cur)
+        if cid in self.self_bytes:
+            return
+        own = 64
+        if not is_root:
+            self.nested_containers += 1
+            self.nested_bytes += 64
+        inspected = 0
+        dict_bytes = 0
+        dict_total = len(cur) if isinstance(cur, dict) else len(cur.type)
+        for k, v in cur.items():
+            if self.nodes >= self.max_nodes:
+                rem = max(0, dict_total - inspected)
+                per_entry = max(64, (dict_bytes + inspected - 1) // inspected) if inspected else 64
+                extra = rem * per_entry
+                own += extra
+                if not is_root:
+                    self.nested_bytes += extra
+                break
+            self.nodes += 1
+            inspected += 1
+            kb = _str_bytes(k) if type(k) is str else (_leaf_bytes(k) or 64)
+            vb = _leaf_bytes(v)
+            if vb is not None:
+                entry = kb + vb
+                own += entry
+                dict_bytes += entry
+                if not is_root:
+                    self.nested_bytes += entry
+                continue
+            own += kb
+            dict_bytes += kb + 64
+            if not is_root:
+                self.nested_bytes += kb
+            self._link_child(cid, v)
+        self.self_bytes[cid] = own
+
+    def _step_sequence(self, cur: _SeqCursor) -> None:
+        seq = cur.seq
+        cid = id(seq)
+        if cur.idx == 0:
+            if cid in self.self_bytes:
+                return
+            self.self_bytes[cid] = 32
+            self.nested_containers += 1
+            self.nested_bytes += 32
+
+        n = len(seq)
+        end = cur.idx + min(n - cur.idx, self.max_nodes - self.nodes, _SEQ_BATCH)
+        scalar_count = 0
+        chunk_leaves = 0
+        chunk_leaf_bytes = 0
+        queued_containers = 0
+        for pos in range(cur.idx, end):
+            item = seq[pos]
+            ti = type(item)
+            if ti is float or ti is int or ti is bool or item is None:
+                scalar_count += 1
+                continue
+            if ti is bytes or ti is bytearray:
+                chunk_leaf_bytes += len(item)
+                chunk_leaves += 1
+                continue
+            if ti is str:
+                chunk_leaf_bytes += _str_bytes(item)
+                chunk_leaves += 1
+                continue
+            ib = _leaf_bytes(item)
+            if ib is not None:
+                chunk_leaf_bytes += ib
+                chunk_leaves += 1
+                continue
+            cur.saw_container = True
+            if self._link_child(cid, item):
+                queued_containers += 1
+                if queued_containers >= _SEQ_CONTAINER_BATCH:
+                    end = pos + 1
+                    break
+
+        self.nodes += end - cur.idx
+        cur.idx = end
+        cur.leaves += chunk_leaves + scalar_count
+        own_add = chunk_leaf_bytes + scalar_count * 8
+        if own_add:
+            self.self_bytes[cid] += own_add
+            self.nested_bytes += own_add
+            cur.leaf_bytes += own_add
+        if cur.idx < n:
+            (self.sequences.append if self.nodes < self.max_nodes else self.sequences.appendleft)(cur)
+
+    def _score_unvisited(self) -> None:
+        """Attach conservative remainder estimates to containers still queued at max_nodes."""
+        avg_container = (
+            max(64, self.nested_bytes // self.nested_containers)
+            if self.nested_containers
+            else max(64, sum(self.self_bytes.values()))
+        )
+        for m, _is_root in self.mappings:
+            mid = id(m)
+            if mid not in self.self_bytes:
+                m_len = len(m) if isinstance(m, dict) else len(m.type)
+                self.self_bytes[mid] = max(avg_container, 64 + m_len * 64)
+
+        for cur in self.sequences:
+            sid = id(cur.seq)
+            rem = len(cur.seq) - cur.idx
+            if rem <= 0:
+                continue
+            if cur.idx == 0:
+                if sid not in self.self_bytes:
+                    self.self_bytes[sid] = self._estimate_unentered_seq(cur.seq, rem, avg_container)
+                continue
+            if cur.saw_container:
+                self.self_bytes[sid] = self.self_bytes.get(sid, 32) + rem * avg_container
+                continue
+            avg_leaf = max(8, (cur.leaf_bytes + cur.leaves - 1) // max(1, cur.leaves))
+            last_b = _leaf_bytes(cur.seq[-1])
+            if last_b is None:
+                last_b = _probe_container(cur.seq[-1], self.max_nodes)
+            tail_est = (
+                last_b + (rem - 1) * avg_leaf if last_b is not None and last_b > avg_leaf else rem * avg_leaf
+            )
+            self.self_bytes[sid] = self.self_bytes.get(sid, 32) + tail_est
+
+    def _estimate_unentered_seq(
+        self, seq: list[Any] | tuple[Any, ...], length: int, avg_container: int
+    ) -> int:
+        k = min(length, _UNVISITED_SEQ_SAMPLES)
+        sample_max = 8
+        saw_sub = False
+        for j in range(k):
+            pos = (j * (length - 1)) // max(1, k - 1) if k > 1 else 0
+            item = seq[pos]
+            sb = _leaf_bytes(item)
+            if sb is None:
+                saw_sub = True
+                sb = _probe_container(item, self.max_nodes)
+            if sb is not None and sb > sample_max:
+                sample_max = sb
+        per_item = max(avg_container, sample_max) if saw_sub else sample_max
+        return 32 + length * per_item
+
+    def run(self, root_cid: int) -> int:
+        while (self.mappings or self.sequences) and self.nodes < self.max_nodes:
+            if self.mappings:
+                self._step_mapping(*self.mappings.popleft())
+            else:
+                self._step_sequence(self.sequences.popleft())
+        if self.mappings or self.sequences:
+            self._score_unvisited()
+        return _fold_dag_weights(root_cid, self.self_bytes, self.child_refs)
+
+
+def _estimate_bytes(value: object, max_nodes: int = _ESTIMATE_MAX_NODES) -> int:
+    """Shallow-first, cycle-safe, DAG-aware approximate byte weight for `flush_bytes`.
+
+    Scores direct scalars, UTF-8 strings, blobs, and Arrow buffers on each mapping before
+    descending into sequences, multiplies shared container aliases as Arrow serializes them,
+    and conservatively extrapolates unvisited entries if `max_nodes` is reached.
+    """
+    leaf = _leaf_bytes(value)
+    if leaf is not None:
+        return leaf
+    return _ByteWalk(value, max_nodes).run(id(value))
+
+
+def _safe_estimate_bytes(value: object) -> int:
+    """Failure-safe wrapper around `_estimate_bytes`: estimation must never abort `append()`."""
+    try:
+        return _estimate_bytes(value)
+    except Exception:
+        return 64
 
 
 class Resumable(Protocol):
@@ -164,22 +584,31 @@ class ParquetSink:
     """Append Parquet parts and resume manifests to a local directory or fsspec URI.
 
     This is pump()'s default sink for paths and URIs. By default, types are fixed as
-    fields appear. A declared `schema` must include string `id` and `error` columns;
-    only `id` may be non-nullable (see pump() for an example). Top-level nullability is
-    checked at construction; nested non-nullable struct/list fields surface at flush time.
+    fields appear. A declared `schema` accepts a `pyarrow.Schema` or any object exposing
+    `.arrow_schema` (such as `datasets.Features`, preserving Arrow metadata), and must
+    include string `id` and `error` columns; only `id` may be non-nullable (see pump() for
+    an example). Top-level nullability is checked at construction; nested non-nullable
+    struct/list fields surface at flush time. `flush_bytes` (default 128 MiB; `None`
+    disables) is a soft per-part buffered payload threshold, not a process RAM bound.
     """
 
     def __init__(
         self,
         out_uri: str | Path,
         flush_every: int | None = None,
-        schema: pa.Schema | None = None,
+        schema: pa.Schema | ArrowSchemaLike | None = None,
         read_workers: int = 16,
         flush_interval_s: float | None = None,
         create: bool = True,
+        flush_bytes: int | None = DEFAULT_FLUSH_BYTES,
     ):
         """`create=False` opens the output for reading only: no repo, bucket or directory is
         created, and a missing output reads as empty (resume checks, existing_ids())."""
+        checked_bytes = settings.coerce("ParquetSink", (_FLUSH_BYTES_SETTING,), {"flush_bytes": flush_bytes})[
+            "flush_bytes"
+        ]
+        declared = _resolve_schema(schema)
+
         import fsspec
 
         self.fs, self.root = fsspec.url_to_fs(os.fspath(out_uri))
@@ -197,14 +626,13 @@ class ParquetSink:
                 pass
         # a flush writes a part and its manifest (one batch upload on hf://buckets, one commit on
         # hf://datasets, two files elsewhere), and 10-row local flushes capped a fast run
-        # (embeddings) at ~1,100 rows/s. Outputs flush by size or age: 1000 rows, or the oldest
-        # buffered row 10 s old locally (60 s remotely, where every write is slow), counted from
-        # the oldest buffered row whether or not rows keep arriving (the writer flushes a quiet
-        # buffer on the same clock): a crash loses at most that many seconds of rows, which a
-        # resume re-requests.
-        # Rows are counted, not bytes: if parse returns large payloads (images), pass a smaller
-        # flush_every.
+        # (embeddings) at ~1,100 rows/s. Outputs flush by rows (1000), buffered bytes (128 MiB
+        # soft part cap), or age (10 s locally, 60 s remotely, where every write is slow), counted
+        # from the oldest buffered row whether or not rows keep arriving (the writer flushes a
+        # quiet buffer on the same clock): a crash loses at most the sink's unflushed buffer (plus
+        # any rows still queued in the writer/pipeline), which a resume re-requests.
         self.flush_every = flush_every if flush_every is not None else 1000
+        self.flush_bytes: int | None = checked_bytes
         self.flush_interval_s = (
             flush_interval_s
             if flush_interval_s is not None
@@ -213,43 +641,16 @@ class ParquetSink:
         self.read_workers = read_workers  # resume read concurrency; 1 = sequential
         self.error_only_ids: set[str] = set()
         self._buf: list[dict[str, Any]] = []
+        self._buf_bytes: int = 0
         self._buf_since: float | None = None  # monotonic time of the oldest buffered row
-        # declared mode: an immutable schema every part is cast to — the only fully
-        # schema-stable option for arbitrary parse output. Must carry contract-typed id + error.
-        if schema is not None:
-            dups = sorted({name for name in schema.names if schema.names.count(name) > 1})
-            if dups:
-                raise ValueError(f"declared schema: duplicate field names: {dups}")
-            missing = [name for name in ("id", "error") if name not in schema.names]
-            if missing:
-                raise ValueError(
-                    f"declared schema: missing {' and '.join(missing)}. Include id and error, e.g. "
-                    'pa.schema([("id", pa.string()), ("error", pa.string()), ("label", pa.string())]). '
-                    "parse() returns only your fields; saturate supplies id and error."
-                )
-            id_type = schema.field("id").type
-            if id_type != pa.string():
-                raise ValueError(f"declared schema: id must be string (pa.string()), got {id_type}")
-            error = schema.field("error")
-            if error.type != pa.string() or not error.nullable:
-                raise ValueError(
-                    f"declared schema: error must be nullable string, got {error}. "
-                    'Use pa.field("error", pa.string()).'
-                )
-            bad = [f.name for f in schema if f.name != "id" and not f.nullable]
-            if bad:
-                raise ValueError(
-                    f"declared schema: error rows leave these fields null: {bad}. "
-                    "Use nullable=True (the default in pa.field(name, type))."
-                )
-        self._declared = schema
+        self._declared: pa.Schema | None = declared
         # dynamic mode: pinned at first sight, extended by new columns and new nested fields
         self._schema: pa.Schema | None = None
         self._pinned: dict[str, pa.DataType] = {}  # name -> pinned type (empty until pinned)
         self._fits: dict[tuple[str, pa.DataType], pa.DataType | None] = {}  # (column, value type) -> fit()
-        if schema is not None:
-            self._pin(schema)
-        self._seeded = schema is not None  # dynamic mode reads its pin back from existing parts
+        if declared is not None:
+            self._pin(declared)
+        self._seeded = declared is not None  # dynamic mode reads its pin back from existing parts
         self.rows_demoted = 0  # rows flush turned into error rows (type conflicts, cumulative)
         self._seq = 0  # per-sink flush counter: sorted(part names) == write order on ms collisions
         self._telemetry_names: dict[int, str] = {}  # shard rank -> this run's telemetry file
@@ -354,7 +755,7 @@ class ParquetSink:
         if len(manifests) > 1000:
             log.info(
                 f"resume: reading {len(manifests)} manifest files "
-                "(fewer, larger parts: a larger flush_every, or flush_interval_s on ParquetSink)"
+                "(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
             )
         read = self._read_many(manifests)
         covered = {path.rsplit("/", 1)[-1][4:] for path in read}
@@ -498,6 +899,7 @@ class ParquetSink:
     def append(self, record: dict) -> None:
         if self._declared is None:  # track the buffer's types so probe() can see the whole batch
             cached = self._probe_cache
+            self._probe_cache = None
             try:
                 stored = (
                     cached[1] if cached and cached[0] is record else self._stored_types(pa.array([record]))
@@ -505,9 +907,11 @@ class ParquetSink:
                 self._buf_schema = self._widen_buffer(stored)
             except UNSTORABLE:
                 pass  # a direct append of a row that does not fit: flush demotes it (the guarantee)
+        est = _safe_estimate_bytes(record) if self.flush_bytes is not None else 0
         if not self._buf:
             self._buf_since = time.monotonic()
         self._buf.append(record)
+        self._buf_bytes += est
         if self._flush_due():
             self.flush()
 
@@ -516,8 +920,11 @@ class ParquetSink:
         return self._buf_since
 
     def _flush_due(self) -> bool:
-        """Enough rows buffered, or the oldest buffered row older than the flush interval."""
+        """Enough rows buffered, enough estimated bytes buffered, or the oldest buffered row
+        older than the flush interval."""
         if len(self._buf) >= self.flush_every:
+            return True
+        if self.flush_bytes is not None and self._buf_bytes >= self.flush_bytes:
             return True
         if self.flush_interval_s is None or self._buf_since is None:
             return False
@@ -572,15 +979,20 @@ class ParquetSink:
             self._write(f"{self.root}/{name}", table)
             try:  # manifest second: a crash in between leaves an uncovered part -> scanned
                 self.fs.makedirs(f"{self.root}/{MANIFEST_DIR}", exist_ok=True)
-                self._write(f"{self.root}/{MANIFEST_DIR}/ids-{name}", table.select(["id", "error"]))
+                self._write(
+                    f"{self.root}/{MANIFEST_DIR}/ids-{name}",
+                    table.select(["id", "error"]).replace_schema_metadata(),
+                )
             except Exception as e:
                 log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
         if pinned_schema is not None:
             self._pin(pinned_schema)
         self.rows_written += len(self._buf)
         self._buf.clear()
+        self._buf_bytes = 0
         self._buf_schema = None
         self._buf_since = None
+        self._probe_cache = None
 
     def _hf_target(self) -> tuple[str, str, str] | None:
         """`(kind, repo_id, prefix)` for a real HfFileSystem bucket or dataset root, else None.
@@ -616,7 +1028,7 @@ class ParquetSink:
         part_key = f"{prefix}/{name}" if prefix else name
         man_key = f"{prefix}/{MANIFEST_DIR}/ids-{name}" if prefix else f"{MANIFEST_DIR}/ids-{name}"
         part_bytes = _parquet_bytes(table)
-        man_bytes = _parquet_bytes(table.select(["id", "error"]))
+        man_bytes = _parquet_bytes(table.select(["id", "error"]).replace_schema_metadata())
 
         if kind == "buckets":
             try:
@@ -759,6 +1171,10 @@ class ParquetSink:
         bad += sum(1 for c, t in zip(conformed, tables, strict=True) if c is not None and t is None)
         tables = [pa.Table.from_pylist([self._buf[i]]) if t is None else t for i, t in enumerate(tables)]
         self.rows_demoted += bad
+        if self.flush_bytes is not None:
+            # Demoted rows replaced larger payloads in place: refresh byte accounting so a
+            # failed write after salvage does not retain stale pre-demotion weights.
+            self._buf_bytes = sum(_safe_estimate_bytes(r) for r in self._buf)
         log.warning(f"{bad} of {len(self._buf)} rows do not fit the pinned schema: written as error rows")
         return pa.concat_tables(tables, promote_options="permissive")
 
@@ -828,7 +1244,9 @@ class ParquetSink:
 
 
 def as_sink(
-    output: str | Path | Sink, flush_every: int | None = None, schema: pa.Schema | None = None
+    output: str | Path | Sink,
+    flush_every: int | None = None,
+    schema: pa.Schema | ArrowSchemaLike | None = None,
 ) -> Sink:
     """A string or Path is a ParquetSink (the CONTRACT); anything with
     existing_ids/append/flush passes through."""

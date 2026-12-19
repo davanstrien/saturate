@@ -180,22 +180,83 @@ def cast_columns(table: pa.Table, schema: pa.Schema) -> pa.Table:
     return table
 
 
-def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
-    """The paths of the dict keys in `value` (at any depth, inside lists too) that
-    `declared_type` has no struct field for, e.g. "m.b" or "items[].z"."""
-    found = []
-    if isinstance(value, dict) and pa.types.is_struct(declared_type):
-        names = [field.name for field in declared_type]
+def _is_declared_sequence(arrow_type: pa.DataType) -> bool:
+    """List-like Arrow types whose items live in `.value_type` (for declared-schema key checks)."""
+    return (
+        is_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+        or pa.types.is_list_view(arrow_type)
+        or pa.types.is_large_list_view(arrow_type)
+    )
+
+
+def _pair_key(item: object) -> str | None:
+    """Field name if `item` is a `(str, value)` pair, else None."""
+    if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+        return item[0]
+    return None
+
+
+def _undeclared_struct(value: object, struct_type: pa.StructType, path: str) -> list[str]:
+    """Undeclared keys for any Python representation PyArrow accepts for a struct:
+    a dict, a positional tuple, or a list of `(name, value)` pairs."""
+    if isinstance(value, tuple) and len(value) == len(struct_type):
+        return [
+            k
+            for f, inner in zip(struct_type, value, strict=True)
+            for k in _undeclared_keys(inner, f.type, f"{path}.{f.name}")
+        ]
+    if isinstance(value, dict):
+        fields: dict[str, pa.DataType] = {}
+        for f in struct_type:
+            fields.setdefault(f.name, f.type)
+        found: list[str] = []
         for key, inner in value.items():
-            if key in names:
-                inner_type = declared_type.field(names.index(key)).type
-                found.extend(_undeclared_keys(inner, inner_type, f"{path}.{key}"))
+            if key in fields:
+                found.extend(_undeclared_keys(inner, fields[key], f"{path}.{key}"))
             else:
                 found.append(f"{path}.{key}")
-    elif isinstance(value, (list, tuple)) and is_list(declared_type):
-        for item in value:
-            found.extend(_undeclared_keys(item, declared_type.value_type, f"{path}[]"))
+        return found
+    if not isinstance(value, list):
+        return []
+    # PyArrow reads pair-lists positionally up to len(struct_type) and ignores trailing items.
+    limit = len(struct_type)
+    found = []
+    for idx, item in enumerate(value):
+        key = _pair_key(item)
+        if idx >= limit:
+            found.append(f"{path}.{key}" if key is not None else f"{path}[{idx}]")
+            continue
+        if key is None:
+            continue
+        field = struct_type[idx]
+        if key == field.name:
+            found.extend(_undeclared_keys(item[1], field.type, f"{path}.{key}"))
+        else:
+            found.append(f"{path}.{key}")
     return found
+
+
+def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
+    """The paths of the dict keys in `value` (at any depth, inside lists and maps too) that
+    `declared_type` has no struct field for, e.g. "m.b" or "items[].z"."""
+    if pa.types.is_struct(declared_type):
+        return _undeclared_struct(value, declared_type, path)
+    if isinstance(value, (list, tuple)) and _is_declared_sequence(declared_type):
+        return [k for item in value for k in _undeclared_keys(item, declared_type.value_type, f"{path}[]")]
+    if pa.types.is_map(declared_type):
+        if isinstance(value, dict):
+            key_path = f"{path}[].{declared_type.key_field.name}"
+            item_path = f"{path}[].{declared_type.item_field.name}"
+            found: list[str] = []
+            for k, v in value.items():
+                found.extend(_undeclared_keys(k, declared_type.key_type, key_path))
+                found.extend(_undeclared_keys(v, declared_type.item_type, item_path))
+            return found
+        if isinstance(value, (list, tuple)):
+            entry_type = pa.struct([declared_type.key_field, declared_type.item_field])
+            return [k for entry in value for k in _undeclared_keys(entry, entry_type, f"{path}[]")]
+    return []
 
 
 def outside_declared(record: dict, schema: pa.Schema) -> list[str]:

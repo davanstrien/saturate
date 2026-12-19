@@ -32,7 +32,7 @@ from saturate.engine import Engine, wait_for_health
 from saturate.pipeline import through
 from saturate.settings import Setting
 from saturate.signals import CEILING_FLAG
-from saturate.sink import FileSink, ParquetSink, Shard, Sink, as_sink, read_output
+from saturate.sink import ArrowSchemaLike, FileSink, ParquetSink, Shard, Sink, as_sink, read_output
 from saturate.source import (
     check_shard,
     content_id,
@@ -79,6 +79,7 @@ __all__ = [
     "skip_done",
     "drain",
     "read_output",
+    "ArrowSchemaLike",
     "Sink",
     "sink_hooks",
     "ParquetSink",
@@ -239,7 +240,7 @@ def pump(
     id_key: str | None = None,
     id_fn: Callable[[dict[str, Any]], object] | None = None,
     signal_source: Literal["auto", "none"] = "auto",  # "auto" (scrape, blind fallback) | "none"
-    schema: pa.Schema | None = None,
+    schema: pa.Schema | ArrowSchemaLike | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,
@@ -270,10 +271,13 @@ def pump(
         must be split by `shard_of` (or `shard_select`); split any other way, pass no `shard`
         and give each Job its own output.
     flush_every: rows buffered before a parquet part is written. None (default) = 1000 rows,
-        or sooner once the oldest buffered row is 10 s old (60 s for a remote output, hf://,
-        s3://..., where each write is slow), whichever comes first: a row's output appears
-        within that long, and a crash loses at most that long of rows, which a resume
-        re-requests. Rows are counted, not bytes: lower it if parse returns large payloads.
+        or sooner once estimated buffered payload bytes reach ParquetSink's soft part trigger
+        (128 MiB by default, checked after each append, allowing single-row overshoot) or the
+        oldest buffered row is 10 s old (60 s for a remote output, hf://, s3://..., where each
+        write is slow), whichever comes first: a row's output appears within that long, and a
+        crash loses at most the sink's unflushed buffer plus any rows still queued in the
+        writer/pipeline, which a resume re-requests. To tune or disable the byte trigger, pass
+        `output=ParquetSink(..., flush_bytes=...)`.
     read_timeout: seconds to wait for the next part of a response (long generations are
         legitimate). 0 or None: no read limit; None needs an explicit retry_budget_s.
     retry_budget_s: active-work budget for one row's attempts, retries and backoff included.
@@ -301,9 +305,11 @@ def pump(
     signal_source: "auto" probes the engine once at startup (a few GETs, 2 s at most), then
         scrapes its metrics path and falls back to blind mode; "none" never probes or scrapes.
     schema: fixed Parquet schema for a path or URI (for a ParquetSink, pass it at construction).
-        None infers types as fields appear. Declare `id` and `error` as strings; `error`
-        must allow nulls for successes, and all your fields must allow nulls for failures.
-        For example, if parse returns {"text": "hello"}, use:
+        Accepts a `pyarrow.Schema` or any object exposing `.arrow_schema` (such as
+        `datasets.Features`, preserving Arrow metadata). None infers types as fields appear.
+        Declare `id` and `error` as strings; `error` must allow nulls for successes, and all
+        your fields must allow nulls for failures. For example, if parse returns
+        {"text": "hello"}, use:
 
             import pyarrow as pa
 
@@ -458,7 +464,7 @@ async def _pump(
     id_key: str | None,
     id_fn: Callable[[dict[str, Any]], object] | None,
     signal_source: Literal["auto", "none"],
-    schema: pa.Schema | None = None,
+    schema: pa.Schema | ArrowSchemaLike | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,

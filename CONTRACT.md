@@ -46,7 +46,9 @@ out/
   `{id, error}` with user columns `null`. `saturate` writes no token/latency columns itself;
   when your `parse` emits them, conventional names are `prompt_tokens`, `completion_tokens`,
   `latency_s` (observed values only, never guessed).
-- **Declared schema (`schema=`):** must include `id: string`, nullable `error: string`, and
+- **Declared schema (`schema=`):** accepts a `pyarrow.Schema` or any object exposing
+  `.arrow_schema` (such as `datasets.Features`, preserving Arrow schema metadata such as
+  `b"huggingface"` on every data part). Must include `id: string`, nullable `error: string`, and
   nullable output fields (no duplicate names). Every part has the exact same schema, so
   `load_dataset`, `pq.read_table`, and `pyarrow.dataset` load the directory directly. Rows with
   extra or mistyped fields (at any depth, including inside lists) become error rows under
@@ -105,9 +107,11 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
   duplicate IDs are admitted once, and repeats are skipped and counted in `rows_deduped`.
 - **Manifest-first scan:** reads manifest sidecars concurrently for existing parts (order-independent;
   orphan sidecars whose part is absent are ignored with a warning), scans any part missing its
-  sidecar, and skips unreadable files (≤ one flush — `flush_every` rows — of rework, never a
-  hard error). Logs at INFO past 1,000 sidecars (raise `flush_every` or `flush_interval_s` on
-  `ParquetSink` to write fewer files).
+  sidecar, and skips unreadable files (at most one part per unreadable uncovered part —
+  triggered by `flush_every` rows, `flush_bytes` estimated buffered payload bytes on `ParquetSink`
+  checked after append, or the flush interval, whichever comes first, plus any single-row
+  overshoot — of rework, never a hard error). Logs at INFO past 1,000 sidecars (raise
+  `flush_every`, `flush_bytes`, or `flush_interval_s` on `ParquetSink` to write fewer files).
 - **Breaker probes & run-fatal exception:** while the circuit is open, the breaker probes the
   run's real route about once a second for up to `max_open_s` (600 s default) with a one-token
   request (on a hosted API those probes may count toward a quota). Rows in flight when the

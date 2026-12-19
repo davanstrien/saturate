@@ -57,7 +57,7 @@ source (any iterable / dataset_rows / bucket_rows)
   → HTTP POST (+retry ladder, circuit breaker)       transport.py, http.py
   → parse(row, response) → output dict               pipeline.py
   → writer thread: buffered append → parquet part    writer.py, sink.py
-      + manifest sidecar (flush_every rows or the flush age)
+      + manifest sidecar (flush_every rows, flush_bytes, or the flush age)
 ```
 
 Failures become durable *error rows* (never gaps); a re-run skips done ids exactly and

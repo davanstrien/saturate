@@ -2306,7 +2306,6 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
             "error": datasets.Value("string"),
             "img": datasets.Image(),
             "label": datasets.ClassLabel(names=["cat", "dog"]),
-            "fixed_items": datasets.List({"k": datasets.Value("string")}, length=1),
         }
     )
     buf = io.BytesIO()
@@ -2316,45 +2315,58 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
     out = tmp_path / "ds_out"
     sink = ParquetSink(out, flush_every=1, schema=features)
     rows = [
-        Done(
-            "ok-1",
-            {},
-            {"img": {"bytes": png_bytes, "path": "a.png"}, "label": 1, "fixed_items": [{"k": "v"}]},
-            None,
-            {},
-        ),
+        Done("ok-1", {}, {"img": {"bytes": png_bytes, "path": "a.png"}, "label": 1}, None, {}),
         Done("bad-extra", {}, {"img": {"bytes": png_bytes, "oops": 1}, "label": 0}, None, {}),
-        Done(
-            "bad-fixed-list",
-            {},
-            {"img": None, "label": 0, "fixed_items": [{"k": "v", "unexpected": 42}]},
-            None,
-            {},
-        ),
         Done("err-1", {}, None, "http 500", {}),
     ]
     stats = asyncio.run(drain(iter_async(rows), sink))
-    assert (stats.rows_processed, stats.rows_failed) == (1, 3)
-
-    # Probe and direct flush both reject undeclared keys inside fixed-length datasets.List.
-    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
-        sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
-    direct = ParquetSink(tmp_path / "direct_fixed", flush_every=10, schema=features)
-    direct.append({"id": "d", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
-    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
-        direct.flush()
+    assert (stats.rows_processed, stats.rows_failed) == (1, 2)
 
     loaded = datasets.load_dataset(str(out), split="train")
     assert loaded.features["label"].names == ["cat", "dog"]
     by_id = {row["id"]: row for row in loaded}
-    assert set(by_id) == {"ok-1", "bad-extra", "bad-fixed-list", "err-1"}
+    assert set(by_id) == {"ok-1", "bad-extra", "err-1"}
     assert isinstance(by_id["ok-1"]["img"], pil_image.Image)
     assert by_id["ok-1"]["img"].size == (6, 4)
     assert by_id["ok-1"]["label"] == 1
-    assert by_id["ok-1"]["fixed_items"] == [{"k": "v"}]
     assert by_id["err-1"]["img"] is None and by_id["err-1"]["label"] is None
     assert by_id["bad-extra"]["error"] is not None and by_id["bad-extra"]["img"] is None
-    assert by_id["bad-fixed-list"]["error"] is not None and by_id["bad-fixed-list"]["fixed_items"] is None
+
+    # Fixed-length datasets.List(..., length=1) maps to pa.FixedSizeListType: probe, drain, and
+    # direct flush must all reject undeclared nested keys rather than letting Arrow drop them.
+    # Kept separate from `out` because PyArrow < 25 raises on reading Parquet files containing
+    # null rows in a FixedSizeList<Struct> column.
+    fixed_features = datasets.Features(
+        {
+            "id": datasets.Value("string"),
+            "error": datasets.Value("string"),
+            "fixed_items": datasets.List({"k": datasets.Value("string")}, length=1),
+        }
+    )
+    fixed_out = tmp_path / "fixed_out"
+    fixed_sink = ParquetSink(fixed_out, flush_every=1, schema=fixed_features)
+    fixed_rows = [
+        Done("ok-1", {}, {"fixed_items": [{"k": "v"}]}, None, {}),
+        Done("bad-fixed-list", {}, {"fixed_items": [{"k": "v", "unexpected": 42}]}, None, {}),
+        Done("err-1", {}, None, "http 500", {}),
+    ]
+    fixed_stats = asyncio.run(drain(iter_async(fixed_rows), fixed_sink))
+    assert (fixed_stats.rows_processed, fixed_stats.rows_failed) == (1, 2)
+    assert fixed_sink.existing_ids() == {"ok-1", "bad-fixed-list", "err-1"}
+    assert fixed_sink.existing_ids(retry_errors=True) == {"ok-1"}
+
+    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
+        fixed_sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
+    direct = ParquetSink(tmp_path / "direct_fixed", flush_every=10, schema=fixed_features)
+    direct.append({"id": "d", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
+    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
+        direct.flush()
+
+    fixed_ok_out = tmp_path / "fixed_ok_out"
+    fixed_ok_sink = ParquetSink(fixed_ok_out, flush_every=1, schema=fixed_features)
+    fixed_ok_sink.append({"id": "ok-1", "fixed_items": [{"k": "v"}], "error": None})
+    loaded_fixed = datasets.load_dataset(str(fixed_ok_out), split="train")
+    assert loaded_fixed[0] == {"id": "ok-1", "error": None, "fixed_items": [{"k": "v"}]}
 
 
 def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tmp_path):

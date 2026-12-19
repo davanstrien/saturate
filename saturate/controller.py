@@ -28,6 +28,8 @@ MAX_EVIDENCE_TICKS = 1024  # cap on ticks kept for one evidence window (~34 min 
 
 @dataclasses.dataclass
 class Obs:
+    """One controller observation: signals and counters measured over a tick."""
+
     waiting: int | None = None  # engine queue depth (None = no gauges)
     running: int | None = None
     inflight: int = 0  # our requests currently in flight
@@ -53,6 +55,8 @@ def as_obs(obs: Obs | dict) -> Obs:
 
 
 class Fixed:
+    """Fixed concurrency window: holds the admission limit constant at `n`."""
+
     last_reason: Reason = "hold"
 
     def __init__(self, n: int):

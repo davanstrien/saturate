@@ -163,6 +163,7 @@ def test_a_cancelled_controller_loop_fails_admissions():
 
     async def go():
         async with AdaptiveLimiter(Fixed(4)) as limiter:
+            assert limiter._task is not None
             limiter._task.cancel()
             await asyncio.sleep(0)
             async with limiter.slot():

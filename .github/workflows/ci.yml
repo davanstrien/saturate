@@ -93,8 +93,22 @@ jobs:
           cd "$dist"  # the checkout must not shadow the installed package
           cat > consumer.py <<'PY'
           from pathlib import Path
-          from typing import assert_type
-          from saturate import FileSink, ParquetSink, Stats, existing_ids, pump, read_output
+          from typing import Any, assert_type
+          from saturate import (
+              AdaptiveClient,
+              AdaptiveLimiter,
+              Done,
+              FileSink,
+              ParquetSink,
+              Request,
+              Stats,
+              existing_ids,
+              make_json_request,
+              make_multipart_request,
+              pump,
+              read_output,
+              through,
+          )
 
           out = Path("out")
           stats = pump([], lambda row: row, lambda body: body, "url", out)
@@ -103,11 +117,33 @@ jobs:
           assert_type(existing_ids(out), set[str])
           read_output(out)
           ParquetSink(out)
-          pump([], lambda row: row, lambda row, body: body, "url", FileSink(Path("files")))
+          req_j = make_json_request("/chat/completions", {"model": "m"})
+          req_m = make_multipart_request("/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", b"")})
+          assert_type(req_j, Request)
+          assert_type(req_m, Request)
+          pump([], lambda row: req_j, lambda row, body: body, "url", FileSink(Path("files")))
           pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]
+
+
+          async def check_async() -> None:
+              async with AdaptiveLimiter() as limiter:
+                  assert_type(limiter, AdaptiveLimiter)
+              async with AdaptiveClient("http://localhost:8000") as client:
+                  assert_type(client, AdaptiveClient)
+                  body, err = await client.post(req_j)
+                  assert_type(body, dict[Any, Any] | None)
+                  assert_type(err, str | None)
+                  async with through(client, [], lambda row: row, lambda row, b: b) as results:
+                      async for done in results:
+                          assert_type(done, Done)
           PY
+          cat > pyrightconfig.json <<'JSON'
+          {"typeCheckingMode": "standard", "reportUnnecessaryTypeIgnoreComment": "error"}
+          JSON
           uv run --isolated --no-project --with ./saturate-*.whl --with mypy==1.15.0 \
             mypy --warn-unused-ignores consumer.py
+          uv run --isolated --no-project --with ./saturate-*.whl --with basedpyright==1.40.2 \
+            basedpyright consumer.py
   lowest:
     # the declared dependency floors: an unlocked sync only ever tests the newest releases
     runs-on: ubuntu-latest

@@ -66,15 +66,29 @@ def test_request_xor_and_response_mode_validation():
     assert request_model(req_m) == "whisper-v3"
 
     with pytest.raises(ValueError, match="Request.kind"):
-        Request(cast(Any, "xml"), "/r")
+        Request(cast(Any, "xml"), "/r", json={})
     with pytest.raises(ValueError, match="Request.response"):
         Request("json", "/r", json={}, response=cast(Any, "xml"))
+    with pytest.raises(ValueError, match="requires json"):
+        Request("json", "/r")
+    with pytest.raises(TypeError, match="Request.json"):
+        Request("json", "/r", json=cast(Any, [1, 2]))
     with pytest.raises(ValueError, match="cannot set data or files"):
         Request("json", "/r", json={}, data={"a": 1})
     with pytest.raises(ValueError, match="cannot set data or files"):
         Request("json", "/r", json={}, files={"f": b"x"})
     with pytest.raises(ValueError, match="cannot set json"):
         Request("multipart", "/r", json={"a": 1}, files={"f": b"x"})
+    with pytest.raises(ValueError, match="requires files"):
+        Request("multipart", "/r", data={"a": 1})
+    with pytest.raises(ValueError, match="non-empty files"):
+        Request("multipart", "/r", data={"a": 1}, files={})
+    with pytest.raises(TypeError, match="make_json_request"):
+        make_json_request("/r", cast(Any, None))
+    with pytest.raises(TypeError, match="make_multipart_request"):
+        make_multipart_request("/r", {}, cast(Any, None))
+    with pytest.raises(ValueError, match="non-empty files"):
+        make_multipart_request("/r", {"a": 1}, {})
 
 
 def test_response_headers_always_case_insensitive_and_response_parser_non_callable():
@@ -82,6 +96,8 @@ def test_response_headers_always_case_insensitive_and_response_parser_non_callab
     assert isinstance(resp.headers, CIMultiDictProxy)
     assert resp.headers["x-sample-rate"] == "24000"
     assert resp.headers["CONTENT-TYPE"] == "audio/wav"
+    with pytest.raises(TypeError):
+        cast(Any, resp.headers)["x-sample-rate"] = "48000"  # read-only proxy
 
     fail = Failure("http 408", "http 408 after retries: timeout")
     assert str(fail) == fail.message
@@ -102,21 +118,26 @@ def test_transport_has_zero_vendor_headers_or_mime_prefix_lists():
 
 
 @pytest.mark.parametrize(
-    "raw_ct, expected_ct, expected_charset",
+    "raw_ct, expected",
     [
-        ("", "", None),
-        ("   ", "", None),
-        ("invalid-no-slash", "", None),
-        ("; charset=utf-8", "", "utf-8"),
-        ("application/json", "application/json", None),
-        ("application/problem+json; charset=UTF-8", "application/problem+json", "UTF-8"),
-        ('text/plain; charset="ISO-8859-1"', "text/plain", "ISO-8859-1"),
-        ("text/plain; charset*=utf-8''iso-8859-1", "text/plain", "iso-8859-1"),
-        ("application/json; charset=", "application/json", None),
+        ("", ("", None, False)),
+        ("   ", ("", None, False)),
+        ("invalid-no-slash", ("", None, False)),
+        ("foo/bar/baz", ("", None, False)),
+        ("/plain", ("", None, False)),
+        ("text/", ("", None, False)),
+        ("; charset=utf-8", ("", "utf-8", False)),
+        ("application/json", ("application/json", None, False)),
+        ("application/problem+json; charset=UTF-8", ("application/problem+json", "UTF-8", False)),
+        ('text/plain; charset="ISO-8859-1"', ("text/plain", "ISO-8859-1", False)),
+        ("text/plain; charset*=utf-8''iso-8859-1", ("text/plain", "iso-8859-1", False)),
+        ("application/json; charset=", ("application/json", None, False)),
+        # Malformed mixed RFC 2231 params must be contained instead of raising TypeError.
+        ("text/plain; charset*=utf-8''utf-8; charset*0=x", ("text/plain", None, True)),
     ],
 )
-def test_content_type_parser_handles_edge_cases(raw_ct, expected_ct, expected_charset):
-    assert _content_type({"Content-Type": raw_ct}) == (expected_ct, expected_charset)
+def test_content_type_parser_handles_edge_cases(raw_ct, expected):
+    assert _content_type({"Content-Type": raw_ct}) == expected
 
 
 @pytest.mark.parametrize(
@@ -203,18 +224,48 @@ def test_read_empty_200_and_html_and_sse_and_mismatch():
         )
         assert "stream=false" in res.error and res.kind == "http 200 (content-type)"
 
-    # Explicit binary Content-Type on json route is a non-retryable config mismatch, never breaker fail.
-    wav = _read(Reply(200, {"content-type": "audio/wav"}, b"RIFF\x24\x00\x00\x00WAVE"), "json")
-    assert not isinstance(wav, Response) and (wav.retry, wav.pressure, wav.breaker_fail) == (
-        False,
-        False,
-        False,
-    )
-    assert wav.kind == "http 200 (content-type)" and "response='bytes'" in wav.error
+    # SSE Content-Type is rejected even if the body happens to parse as valid JSON;
+    # parse-first keeps valid JSON mislabelled as text/html working (real HTML fails JSON parse).
+    sse_json = _read(Reply(200, {"Content-Type": "text/event-stream"}, b"null"), "json")
+    assert not isinstance(sse_json, Response) and sse_json.kind == "http 200 (content-type)"
+    assert (sse_json.retry, sse_json.breaker_fail) == (False, False)
 
-    # Malformed Content-Type without '/' falls back to missing CT -> unreadable_body (retry + breaker).
-    bad_ct = _read(Reply(200, {"content-type": "not-a-mime-type"}, b"not json"), "json")
-    assert not isinstance(bad_ct, Response) and (bad_ct.retry, bad_ct.breaker_fail) == (True, True)
+    mislabelled_json = _read(Reply(200, {"Content-Type": "text/html"}, b"{}"), "json")
+    assert isinstance(mislabelled_json, Response) and mislabelled_json.body == {}
+
+    # Explicit non-JSON text/plain or binary CT with non-JSON body fails non-retryably.
+    for ct, payload in (("audio/wav", b"RIFF\x24\x00\x00\x00WAVE"), ("text/plain", b"upstream error")):
+        bad = _read(Reply(200, {"content-type": ct}, payload), "json")
+        assert not isinstance(bad, Response) and (bad.retry, bad.pressure, bad.breaker_fail) == (
+            False,
+            False,
+            False,
+        )
+        assert bad.kind == "http 200 (content-type)"
+
+    # Malformed Content-Type without single '/' falls back to missing CT -> unreadable_body.
+    for garbage_ct in ("not-a-mime-type", "foo/bar/baz"):
+        bad_ct = _read(Reply(200, {"content-type": garbage_ct}, b"not json"), "json")
+        assert not isinstance(bad_ct, Response) and (bad_ct.retry, bad_ct.breaker_fail) == (True, True)
+
+
+def test_read_malformed_mime_params_and_nul_charset_never_raise():
+    """Malformed RFC 2231 params and embedded NUL charsets never escape _read():
+    json/bytes/204 stay usable, and text mode returns structured http 200 (not text)."""
+    mixed_hdr = {"Content-Type": "application/json; charset*=utf-8''utf-8; charset*0=x"}
+    assert isinstance(_read(Reply(200, mixed_hdr, b'{"ok": 1}'), "json"), Response)
+    assert isinstance(_read(Reply(200, mixed_hdr, b"RIFF"), "bytes"), Response)
+    assert isinstance(_read(Reply(204, mixed_hdr, b""), "text"), Response)
+
+    bad_text = _read(
+        Reply(200, {"Content-Type": "text/plain; charset*=utf-8''utf-8; charset*0=x"}, b"hi"), "text"
+    )
+    assert not isinstance(bad_text, Response) and bad_text.kind == "http 200 (not text)"
+    assert (bad_text.retry, bad_text.breaker_fail) == (False, False)
+
+    nul_text = _read(Reply(200, {"Content-Type": "text/plain; charset*=utf-8''utf%00-8"}, b"hi"), "text")
+    assert not isinstance(nul_text, Response) and nul_text.kind == "http 200 (not text)"
+    assert (nul_text.retry, nul_text.breaker_fail) == (False, False)
 
 
 def test_read_text_strict_charset_decoding_and_transform_codec_rejection():
@@ -343,9 +394,36 @@ def test_generic_header_usage_and_finish_reason_precedence():
     assert response_usage(r3) == (0, 50, True)
     assert response_finish_reasons(r3) == ()
 
-    # Malformed header tokens and missing usage return reported=False.
-    r4 = Response(b"RIFF", {"x-prompt-tokens": "-5", "x-completion-tokens": "abc"}, 200)
-    assert response_usage(r4) == (0, 0, False)
+    # Malformed header tokens, negative body counts, and huge integer strings fall back cleanly.
+    r4 = Response(
+        {"usage": {"prompt_tokens": -1}},
+        {"X-Prompt-Tokens": "12", "X-Completion-Tokens": "abc"},
+        200,
+    )
+    assert response_usage(r4) == (12, 0, True)
+
+    r5 = Response({"usage": {"prompt_tokens": -1}}, {}, 200)
+    assert response_usage(r5) == (0, 0, False)
+
+    r6 = Response(
+        {"usage": {"prompt_tokens": 10**400}},
+        {"X-Prompt-Tokens": "9" * 5000, "X-Completion-Tokens": "9" * 400},
+        200,
+    )
+    assert response_usage(r6) == (0, 0, False)
+
+
+def test_parse_retry_after_obsolete_asctime_uses_utc(monkeypatch):
+    """RFC 9110 §5.6.7 obsolete asctime dates lack a timezone and must be parsed as UTC."""
+    from datetime import datetime, timezone
+
+    from saturate.transport import _parse_retry_after
+
+    fixed_now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr(transport.time, "time", lambda: fixed_now)
+    # 60 seconds after fixed_now in UTC, written in asctime format (no GMT suffix).
+    wait = _parse_retry_after("Sat Dec 19 12:01:00 2026")
+    assert wait == pytest.approx(60.0, abs=0.5)
 
 
 @pytest.mark.internals
@@ -387,6 +465,22 @@ def test_sticky_token_fix_clears_when_tokenless_completions_arrive():
     assert ctrl.seen[3].tok_s is None
     assert ctrl.seen[4].tok_s == 0.0
 
+    # Re-entering AdaptiveLimiter resets _reports_tokens so a second tokenless run does not
+    # inherit a false stall reading from the previous run.
+    async def check_reenter():
+        lim = AdaptiveLimiter(window=cast(Fixed, _Recorder()))
+        async with lim:
+            lim.observe(Attempt(ok=True, tokens=50, tokens_reported=True))
+            await lim._tick()
+            assert lim._reports_tokens is True
+        async with lim:
+            assert lim._reports_tokens is False
+            async with lim.slot():
+                await lim._tick()
+            assert cast(Any, lim.controller).seen[-1].tok_s is None
+
+    asyncio.run(check_reenter())
+
 
 # --- End-to-end local HTTP server: ResponseParser, TEI arrays, audio bytes, SRT text, 204 -----
 
@@ -395,6 +489,7 @@ class _MultiModalServer:
     """Tiny local HTTP/1.1 server speaking JSON arrays, null, 204, text/srt, binary audio, and errors."""
 
     def __init__(self) -> None:
+        self._release_open = threading.Event()
         server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self._server = server
         self.port = server.server_address[1]
@@ -405,7 +500,11 @@ class _MultiModalServer:
         return f"http://127.0.0.1:{self.port}"
 
     def _make_handler(self):
+        release_open = self._release_open
+
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, format: str, *args: Any) -> None:
                 pass
 
@@ -454,6 +553,7 @@ class _MultiModalServer:
                 if self.path == "/nocontent":
                     self.send_response(204)
                     self.send_header("X-Empty", "yes")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 if self.path == "/sse":
@@ -464,7 +564,32 @@ class _MultiModalServer:
                     self.end_headers()
                     self.wfile.write(out)
                     return
+                if self.path == "/open_sse":
+                    # Open chunked SSE stream that never finishes until server shutdown.
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b'data: {"delta": "hi"}\n\n'
+                    try:
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                        self.wfile.flush()
+                        release_open.wait(timeout=15.0)
+                    except OSError:
+                        pass
+                    return
+                if self.path in ("/huge_tokens_5000", "/huge_tokens_400"):
+                    digits = 5000 if self.path.endswith("5000") else 400
+                    out = b'{"ok": true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("X-Prompt-Tokens", "9" * digits)
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
                 self.send_response(404)
+                self.send_header("Content-Length", "0")
                 self.end_headers()
 
         return Handler
@@ -474,6 +599,7 @@ class _MultiModalServer:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self._release_open.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(5)
@@ -557,23 +683,44 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             "n2": {"status": 204, "was_none": True},
         }
 
-        # 5. SSE response on json mode fails cleanly with structured error_counts (no retries).
+        # 5. Open (unbounded) SSE stream fails fast from response headers without buffering to timeout.
+        import time
+
         sse_dir = tmp_path / "sse"
+        t0 = time.monotonic()
         s_sse = pump(
-            [{"id": "x1"}],
-            lambda r: make_json_request("/sse", {}),
+            [{"id": "x1", "path": "/sse"}, {"id": "x2", "path": "/open_sse"}],
+            lambda r: make_json_request(r["path"], {}),
             lambda row, body: {"ok": True},
             endpoint=srv.endpoint,
             output=sse_dir,
-            window=Fixed(1),
+            window=Fixed(2),
+            read_timeout=30.0,
             id_key="id",
             fail_fast=0,
             signal_source="none",
         )
-        assert (s_sse.rows_processed, s_sse.rows_failed) == (0, 1)
-        assert s_sse.error_counts == {"http 200 (content-type)": 1}
+        assert time.monotonic() - t0 < 5.0  # did not wait for 30s read_timeout on /open_sse
+        assert (s_sse.rows_processed, s_sse.rows_failed) == (0, 2)
+        assert s_sse.retries == 0
+        assert s_sse.error_counts == {"http 200 (content-type)": 2}
 
-        # 6. AdaptiveClient.send() vs post() compat on JSON null & 204.
+        # 6. Oversized (400-digit and 5000-digit) X-Prompt-Tokens headers never crash pump() or _done_line().
+        huge_dir = tmp_path / "huge_tokens"
+        s_huge = pump(
+            [{"id": "h1", "path": "/huge_tokens_5000"}, {"id": "h2", "path": "/huge_tokens_400"}],
+            lambda r: make_json_request(r["path"], {}),
+            lambda row, body: {"ok": body["ok"]},
+            endpoint=srv.endpoint,
+            output=huge_dir,
+            window=Fixed(2),
+            id_key="id",
+            signal_source="none",
+        )
+        assert (s_huge.rows_processed, s_huge.rows_failed) == (2, 0)
+        assert (s_huge.prompt_tokens, s_huge.completion_tokens) == (0, 0)
+
+        # 7. AdaptiveClient.send() vs post() compat on JSON null & 204.
         async def check_client():
             async with AdaptiveClient(srv.endpoint, window=Fixed(1), signal_source="none") as client:
                 r_null, f_null = await client.send(make_json_request("/null", {}))
@@ -628,6 +775,42 @@ def test_legacy_post_subclass_works_and_rejects_response_parser(tmp_path):
                 ):
                     pass
 
+            # Instance-level send override on a post-overriding subclass takes precedence.
+            async def custom_send(request, route="/chat/completions", on_admit=None):
+                if on_admit is not None:
+                    on_admit()
+                return Response({"ok": True}, {"X-Tag": "from-send"}, 201), None
+
+            client.send = custom_send
+            async with through(
+                client,
+                [("r3", {"x": 3})],
+                lambda r: r,
+                ResponseParser(lambda row, resp: {"s": resp.status_code, "tag": resp.headers["x-tag"]}),
+            ) as results:
+                items3 = [d async for d in results]
+            assert len(items3) == 1 and items3[0].out == {"s": 201, "tag": "from-send"}
+
+    asyncio.run(go())
+
+
+def test_duck_typed_post_only_client_rejects_response_parser():
+    class DuckPostOnly:
+        limiter = StubLimiter()
+
+        async def post(self, request, route="/chat/completions", on_admit=None):
+            return {"ok": True}, None
+
+    async def go():
+        with pytest.raises(TypeError, match="ResponseParser requires"):
+            async with through(
+                cast(AdaptiveClient, DuckPostOnly()),
+                [("r1", {})],
+                lambda r: r,
+                ResponseParser(lambda row, resp: {}),
+            ):
+                pass
+
     asyncio.run(go())
 
 
@@ -654,10 +837,10 @@ def test_instance_monkeypatched_post_is_honored_and_rejects_response_parser(monk
     asyncio.run(go())
 
 
-def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path):
+def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path, monkeypatch):
     """Direct through() keeps Done.row; pump() passes _keep_row=False so queued Done objects
-    drop input payload references before entering drain()."""
-    seen_rows: list[dict[str, Any]] = []
+    drop input payload references on both success and failure paths before entering drain()."""
+    import saturate as sat_mod
 
     class SendClient:
         limiter = StubLimiter()
@@ -673,29 +856,46 @@ def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path):
             items = [d async for d in res]
         assert items[0].row == {"big": b"payload"}
 
-        async with through(
-            client, [("b", {"big": b"payload"})], lambda r: r, lambda r, b: {"ok": 1}, _keep_row=False
-        ) as res:
-            async for d in res:
-                seen_rows.append(d.row)
-        assert seen_rows == [{}]
-
     asyncio.run(check_direct())
 
-    # Also verify pump() wires _keep_row=False while parse() still receives the full input row.
+    # Intercept drain() inside real pump() to verify Done.row == {} on both success and failure rows,
+    # while parse() still receives the full input row.
+    real_drain = sat_mod.drain
+    drained_done_rows: list[tuple[str, dict[str, Any], str | None]] = []
+
+    async def spy_drain(results, sink, shard=(0, 1), stats=None):
+        async def tap():
+            async for d in results:
+                drained_done_rows.append((d.id, d.row, d.error))
+                yield d
+
+        return await real_drain(tap(), sink, shard=shard, stats=stats)
+
+    monkeypatch.setattr(sat_mod, "drain", spy_drain)
     parsed_inputs: list[bytes] = []
+
+    def parse_one(row: dict[str, Any], body: Any) -> dict[str, Any]:
+        parsed_inputs.append(row["blob"])
+        if row["id"] == "p_err":
+            raise ValueError("boom")
+        return {"ok": True}
+
     with _MultiModalServer() as srv:
         stats = pump(
-            [{"id": "p1", "blob": b"hello"}],
+            [{"id": "p_ok", "blob": b"hello"}, {"id": "p_err", "blob": b"world"}],
             lambda r: make_json_request("/null", {}),
-            lambda row, body: parsed_inputs.append(row["blob"]) or {"ok": True},
+            parse_one,
             endpoint=srv.endpoint,
             output=ParquetSink(tmp_path / "pq"),
-            window=Fixed(1),
+            window=Fixed(2),
+            fail_fast=0,
             id_key="id",
             signal_source="none",
         )
-    assert stats.rows_processed == 1 and parsed_inputs == [b"hello"]
+    assert (stats.rows_processed, stats.rows_failed) == (1, 1)
+    assert sorted(parsed_inputs) == [b"hello", b"world"]
+    assert len(drained_done_rows) == 2
+    assert all(row == {} for _, row, _ in drained_done_rows), drained_done_rows
 
 
 def test_writer_uses_structured_error_kind_directly():

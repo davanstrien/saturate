@@ -196,7 +196,9 @@ def _uses_legacy_post(client: Any) -> bool:
         return True
     if isinstance(client, AdaptiveClient):
         inst = getattr(client, "__dict__", {})
-        if "post" in inst and "send" not in inst:
+        if "send" in inst:
+            return False
+        if "post" in inst:
             return True
         cls = type(client)
         if cls.post is not AdaptiveClient.post and cls.send is AdaptiveClient.send:

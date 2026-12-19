@@ -167,6 +167,12 @@ class HttpClient:
                 allow_redirects=False,
                 **body,
             ) as r:
+                ct = r.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if 200 <= r.status < 300 and r.status != 204 and ct == "text/event-stream":
+                    # Never buffer an open SSE stream until read_timeout: close the streaming
+                    # transport and let transport._read() return a non-retryable stream=false error.
+                    r.close()
+                    return Reply(r.status, r.headers, b"")
                 return Reply(r.status, r.headers, await r.read())
         except aiohttp.InvalidURL:
             raise  # a caller's mistake, not the server's

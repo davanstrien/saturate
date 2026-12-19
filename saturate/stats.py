@@ -39,7 +39,7 @@ class Stats:
     cut_reasons: dict[str, int] = dataclasses.field(default_factory=dict)
     # ticks per bottleneck verdict (CONTRACT §6)
     bound_by: dict[str, int] = dataclasses.field(default_factory=dict)
-    # counts of choices[*].finish_reason across responses that reported them (chat/completions)
+    # counts of choices[*].finish_reason (or generic x-finish-reason header) across responses
     finish_reasons: dict[str, int] = dataclasses.field(default_factory=dict)
     # failed rows grouped by error class; sums to rows_failed
     error_counts: dict[str, int] = dataclasses.field(default_factory=dict)

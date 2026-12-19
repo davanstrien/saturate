@@ -5,7 +5,7 @@ drop-in for a fixed asyncio.Semaphore in someone else's stack (datatrove's
 InferenceRunner, a DataDesigner-style admission seam). It never touches HTTP.
 
 AdaptiveClient — AdaptiveLimiter + the HTTP transport (retry ladder, breaker):
-`await client.post(request)` with everything handled.
+`await client.send(request)` with everything handled (`post()` remains a compat wrapper).
 
 through() — the pipeline itself — lives in saturate/pipeline.py (docs/pipeline.md).
 """
@@ -281,6 +281,7 @@ class AdaptiveLimiter:
         self._t0 = self._t_last = time.monotonic()
         self._closing = False  # entered again after an earlier exit: supervise the new loop
         self._signals_failing = False  # and warn again if the source still fails
+        self._reports_tokens = False  # fresh run: don't carry token-reporting state across runs
         self._task = asyncio.create_task(self._loop())
         return self
 

@@ -182,7 +182,7 @@ async def _wait_event(ev: asyncio.Event, wait_s: float) -> bool:
     ev_task.add_done_callback(lambda t: None if (t.cancelled() or done.done()) else done.set_result(True))
     handle = loop.call_later(wait_s, lambda: None if done.done() else done.set_result(False))
     try:
-        return await done
+        return (await done) or ev.is_set()
     finally:
         handle.cancel()
         if not ev_task.done():
@@ -291,12 +291,10 @@ class Breaker:
             )
 
     def _bounded_delay(self, base: float, retry_after: float | None) -> float:
-        delay = base
-        if retry_after is not None and math.isfinite(retry_after) and retry_after > delay:
-            delay = retry_after
-        if not math.isfinite(self.max_open_s) and delay > MAX_RETRY_WAIT_S:
-            return MAX_RETRY_WAIT_S
-        return delay
+        if retry_after is None or not math.isfinite(retry_after) or retry_after <= 0:
+            return base
+        capped_ra = min(retry_after, MAX_RETRY_WAIT_S) if not math.isfinite(self.max_open_s) else retry_after
+        return max(base, capped_ra)
 
     def _trip(self, now: float, retry_after: float | None = None) -> None:
         self.opens += 1
@@ -440,9 +438,13 @@ class Breaker:
                 return
             woke = await _wait_event(self._changed, wait_s)
             if not woke:
-                if left_open is not None and wait_s >= left_open:
-                    self._die()
+                if outage is not None and left_open is not None and wait_s >= left_open:
+                    # Revalidate current outage & deadline: recovery may have raced with our timer.
+                    if self._outage is outage and time.monotonic() >= outage.deadline:
+                        self._die()
                     self.check_alive()
+                    if self._outage is not outage:
+                        continue
                 return
 
 
@@ -655,8 +657,17 @@ async def call_endpoint(
                 observe(Attempt(retry=True))  # CONTRACT §6: every wire resend, in the tick it starts
 
             a0 = time.monotonic()
+
+            def _check_before_post() -> None:
+                if slot.is_trial:
+                    slot.trial_timeout_s()
+                else:
+                    breaker.check_alive()
+
             try:
-                result = _read(await _send(client, url, req, cap_s=cap_s), req.response)
+                result = _read(
+                    await _send(client, url, req, cap_s=cap_s, before_send=_check_before_post), req.response
+                )
             except (TransportError, TimeoutError, asyncio.TimeoutError) as e:
                 result = transport_failure(e)
 
@@ -734,16 +745,30 @@ def _resendable(req: Request) -> bool:
     return req.kind != "multipart" or resendable(req.files or {})
 
 
-async def _send(client: HttpClient, url: str, req: Request, cap_s: float | None = None) -> Reply:
+async def _send(
+    client: HttpClient,
+    url: str,
+    req: Request,
+    cap_s: float | None = None,
+    before_send: Callable[[], None] | None = None,
+) -> Reply:
     """One attempt on the wire. A multipart body is built anew for each attempt; when `cap_s`
     is finite (retries and half-open trials), phase timeouts and wall-clock are capped to it
-    without cancelling the host task (avoiding Python 3.10/3.11 timeout+cancel races); a closed
-    first attempt gets the client's full windows (long generations are legitimate)."""
+    without cancelling the host task (avoiding Python 3.10/3.11 timeout+cancel races) and
+    draining any cancelled child POST before returning so a cancelled trial never overlaps its
+    successor; a closed first attempt gets the client's full windows (long generations are
+    legitimate)."""
     form = multipart(req.data, req.files or {}) if req.kind == "multipart" else None
     if cap_s is not None and math.isfinite(cap_s):
         capped = client.timeouts.capped(cap_s)
         loop = asyncio.get_running_loop()
-        task = loop.create_task(client.post(url, json=req.json, form=form, timeouts=capped))
+
+        async def _post() -> Reply:
+            if before_send is not None:
+                before_send()
+            return await client.post(url, json=req.json, form=form, timeouts=capped)
+
+        task = loop.create_task(_post())
         done: asyncio.Future[bool] = loop.create_future()
         task.add_done_callback(lambda _t: None if done.done() else done.set_result(True))
         handle = loop.call_later(cap_s, lambda: None if done.done() else done.set_result(False))
@@ -760,7 +785,20 @@ async def _send(client: HttpClient, url: str, req: Request, cap_s: float | None 
             handle.cancel()
             if not task.done():
                 task.cancel()
-                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                caller_cancel: asyncio.CancelledError | None = None
+                while not task.done():
+                    try:
+                        await asyncio.wait({task})
+                    except asyncio.CancelledError as e:
+                        if caller_cancel is not None:
+                            raise
+                        caller_cancel = e
+                if not task.cancelled():
+                    task.exception()  # mark retrieved; never warn on unretrieved child exception
+                if caller_cancel is not None:
+                    raise caller_cancel
+    if before_send is not None:
+        before_send()
     return await client.post(url, json=req.json, form=form)
 
 

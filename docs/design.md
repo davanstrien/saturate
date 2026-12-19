@@ -261,8 +261,9 @@ Error rows, not lost rows · exactly-once admission per id (across runs via
 manifest-first exact resume; within runs via dedup) · reserved columns `id`, `error`
 always win over parse output · `error` is always string-typed · schema-invalid
 responses are never marked success · the breaker can pause but never strand (waiters
-always released; a server that stays down ends the run with an error) · stdout in
-agent mode is exactly one JSON line.
+always released; an outage — or a window filled entirely by persistent 5xx-poison rows —
+that outlives `max_open_s` ends the run with `FatalTransportError` and unwritten in-flight
+rows) · stdout in agent mode is exactly one JSON line.
 
 ### Known bounds (documented, not hidden)
 

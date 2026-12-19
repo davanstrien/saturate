@@ -14,8 +14,8 @@ set through plain attributes read on every request: `latency_s` (or
 returning bytes replaces the body (a non-JSON page under any status). Counters
 (`requests`, `probes`, `peak_inflight`, token totals) are what the endpoint
 observed, for asserting against the client's own accounting; `probe_log` keeps
-the (path, body) of every circuit-breaker probe (identified by the
-`x-saturate-probe` header the breaker sends).
+the (path, body) of every readiness probe (identified by the
+`x-saturate-probe` header sent by `engine.wait_for_health`).
 
     python tests/stub_server.py [latency_ms]   # serve until Ctrl-C, for manual runs
 """

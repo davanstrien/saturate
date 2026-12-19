@@ -155,10 +155,14 @@ class AdaptiveLimiter:
         window: Fixed | Auto | None = None,
         signals: SignalSource | None = None,
         on_tick: Callable[[Tick], None] | None = None,
+        _breaker: Breaker | None = None,
     ):
         self.controller = window or Auto()
         self.signals: SignalSource = signals or Null()
         self.on_tick = on_tick
+        self._breaker = _breaker
+        self._last_breaker_opens = _breaker.opens if _breaker is not None else 0
+        self._breaker_was_open = _breaker.is_open if _breaker is not None else False
         # the admission window: the controller resizes it each tick. Shrinking never evicts a
         # holder; it holds new admissions until fewer than the new limit are in flight
         self._capacity = anyio.CapacityLimiter(int(getattr(self.controller, "initial", 16)))
@@ -283,6 +287,8 @@ class AdaptiveLimiter:
         self._counts = _TickCounts()  # fresh run: discard any unticked counts from a prior exit
         self._last_tokens = self.tokens_total
         self._reports_tokens = False  # fresh run: don't carry token-reporting state across runs
+        self._last_breaker_opens = self._breaker.opens if self._breaker is not None else 0
+        self._breaker_was_open = self._breaker.is_open if self._breaker is not None else False
         self._task = asyncio.create_task(self._loop())
         return self
 
@@ -370,7 +376,22 @@ class AdaptiveLimiter:
             oldest_s=self.oldest_s,
             tick_s=dt if dt > 0 else None,
         )
-        new_limit = self.controller.decide(obs, self.limit)
+        breaker = self._breaker
+        breaker_paused = False
+        if breaker is not None:
+            is_open = breaker.is_open
+            if is_open or breaker.opens != self._last_breaker_opens or self._breaker_was_open:
+                breaker_paused = True
+            self._last_breaker_opens = breaker.opens
+            self._breaker_was_open = is_open
+        if breaker_paused:
+            if isinstance(self.controller, Auto):
+                self.controller.note_pause()
+            new_limit = self.limit
+            reason = "hold"
+        else:
+            new_limit = self.controller.decide(obs, self.limit)
+            reason = self.controller.last_reason
         rec = tick_record(
             now - self._t0,
             self.limit,
@@ -380,7 +401,7 @@ class AdaptiveLimiter:
             counts.successes,
             input_bound,
             tok_s,
-            self.controller.last_reason,
+            reason,
             latency_s,
             bound_by=bound_by,
             source_s=self._wait["source"],
@@ -505,8 +526,9 @@ class AdaptiveClient:
         limiter starts no tick loop until `async with`."""
         client = HttpClient(headers=self._headers, timeouts=self._timeouts, proxy=self._proxy)
         signals = Null() if self._signal_source == "none" else HttpScrape(client, self.base)
-        limiter = AdaptiveLimiter(self._window, signals=signals, on_tick=self._on_tick)
-        return client, limiter, Breaker()
+        breaker = Breaker()
+        limiter = AdaptiveLimiter(self._window, signals=signals, on_tick=self._on_tick, _breaker=breaker)
+        return client, limiter, breaker
 
     async def __aenter__(self) -> AdaptiveClient:
         if self._client.closed:  # entered again after an earlier `async with`: start fresh
@@ -563,8 +585,9 @@ class AdaptiveClient:
     ) -> tuple[Response | None, Failure | None]:
         """Send one request and return `(Response, None)` on 2xx or `(None, Failure)` on failure.
 
-        `on_admit` fires once the request holds a window slot (through() releases its
-        prepared-body bound there: from then on the body is in flight, not waiting)."""
+        `on_admit` fires right before the first wire send (once the request holds its window
+        slot, engine units, and breaker permission — keeping `through()`'s prepared-body bound
+        intact while paused on an open breaker)."""
         req = coerce_request(request, route)
         self.breaker.check_alive()
         budget = self._budget
@@ -576,15 +599,25 @@ class AdaptiveClient:
                 f"({budget.total}): send fewer inputs per row, or raise the engine's limit",
             )
         async with self.limiter.slot():
-            if on_admit is not None:
-                on_admit()
             if budget is None:
                 return await call_endpoint(
-                    self._client, self.base, req, self.breaker, self.limiter.observe, self.retry_budget_s
+                    self._client,
+                    self.base,
+                    req,
+                    self.breaker,
+                    self.limiter.observe,
+                    self.retry_budget_s,
+                    on_admit=on_admit,
                 )
             async with budget.hold(units):  # for the whole row, its retries and their backoff included
                 return await call_endpoint(
-                    self._client, self.base, req, self.breaker, self.limiter.observe, self.retry_budget_s
+                    self._client,
+                    self.base,
+                    req,
+                    self.breaker,
+                    self.limiter.observe,
+                    self.retry_budget_s,
+                    on_admit=on_admit,
                 )
 
     async def post(

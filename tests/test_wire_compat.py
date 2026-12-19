@@ -335,10 +335,10 @@ def test_read_text_strict_charset_decoding_and_transform_codec_rejection():
 def test_rfc_408_and_5xx_retry_after_honored_while_preserving_pressure_and_breaker(monkeypatch):
     waits: list[float] = []
 
-    async def record_sleep(seconds: float) -> None:
+    async def record_sleep(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record_sleep)
+    monkeypatch.setattr(Breaker, "sleep", record_sleep)
 
     # 408 with Retry-After retries, reports pressure + breaker_fail, and waits Retry-After.
     out_408 = classify(408, "3", "request timeout")

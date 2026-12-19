@@ -1406,9 +1406,8 @@ def test_a_slot_is_entered_once():
 
 
 class CountingClient(HttpClient):
-    """Counts the breaker's probes in flight on the client side. The stub's own count would
-    also include a cancelled probe the server is still answering, which the client has
-    already dropped."""
+    """Counts requests in flight on the client side. The stub's own count would also include a
+    cancelled request the server is still answering, which the client has already dropped."""
 
     def __init__(self, *a, **kw):
         super().__init__(*a, **kw)

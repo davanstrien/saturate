@@ -30,9 +30,9 @@ RECOVERS = {name for name, (_, later_ok) in FAULTS.items() if later_ok}
 
 
 class FaultyServer:
-    """Answers each row by its planned fault; anything that is not a row (a breaker probe) is
-    answered normally. The stub asks drop_for first, once per request, so the attempt is
-    decided there; status_for and raw_for read that decision."""
+    """Answers each row by its planned fault; any request outside the plan is answered
+    normally. The stub asks drop_for first, once per request, so the attempt is decided
+    there; status_for and raw_for read that decision."""
 
     def __init__(self, stub: StubServer, plan: dict[str, str]):
         self.plan, self.attempts = plan, collections.Counter()

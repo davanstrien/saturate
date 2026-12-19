@@ -19,8 +19,13 @@ def test_dead_breaker_gate_raises_fatal():
     b.dead = True
     with pytest.raises(FatalTransportError):
         b.check_alive()
+
+    async def enter_dead():
+        async with b.attempt():
+            pass
+
     with pytest.raises(FatalTransportError):
-        asyncio.run(b.acquire())
+        asyncio.run(enter_dead())
 
 
 @pytest.mark.internals

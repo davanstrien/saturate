@@ -9,6 +9,7 @@ authors = [{ name = "Daniel van Strien" }]
 dependencies = [
     "anyio>=4.16.0",  # CapacityLimiter: 4.14.2/4.15.0 fixed resize/release over-admission; 4.16.0 fixed immediate-acquire cancel
     "aiohttp>=3.14.4",  # the HTTP client (saturate/http.py); vLLM requires >=3.14.3
+    "multidict>=6.0",  # case-insensitive headers (saturate/engine.py; also required by aiohttp)
     "pyarrow>=21",  # struct casts match fields by name (schema.cast_columns, ParquetSink._conform)
     "fsspec>=2024.3",
 ]
@@ -27,6 +28,7 @@ dev = [
     "pytest>=8",
     "ruff>=0.6",
     "datasets>=5.0",
+    "numpy>=2.0",  # numeric coercion tests (tests/test_settings.py, tests/test_pump_settings.py)
     "pillow>=10",  # image-column tests: datasets decodes Image features with Pillow
     "hypothesis>=6.100",
     "pytest-timeout>=2.3",
@@ -70,7 +72,14 @@ strict-equality-semantics = true
 blanket-ignore-comment = "error"
 disjoint-cast = "error"
 division-by-zero = "error"
+dynamic-function-decorator-return = "error"
+invalid-legacy-positional-parameter = "error"
+mismatched-enum-name = "error"
+mismatched-namedtuple-name = "error"
+mismatched-sentinel-name = "error"
 possibly-missing-attribute = "error"
 possibly-missing-import = "error"
 possibly-unresolved-reference = "error"
 truthiness-test-of-none-union = "error"
+unsound-yield = "error"
+unsupported-dynamic-base = "error"

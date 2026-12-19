@@ -18,8 +18,10 @@ import logging
 import os
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 
@@ -221,9 +223,10 @@ class RowsLostError(RuntimeError):
 
 
 def pump(
-    rows: Iterable,
-    to_request: Callable[[dict], Request | dict],
-    parse: Callable[[dict], dict] | Callable[[dict, dict], dict],
+    rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
+    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
+    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
     endpoint: str,
     output: str | Path | Sink,
     window: Fixed | Auto | None = None,
@@ -231,16 +234,16 @@ def pump(
     flush_every: int | None = None,
     read_timeout: float | None = 1800.0,
     route: str = "/chat/completions",
-    headers: dict | None = None,
+    headers: Mapping[str, str] | None = None,
     retry_errors: bool = False,
     id_key: str | None = None,
-    id_fn: Callable[[dict], object] | None = None,
-    signal_source: str = "auto",  # "auto" (scrape, blind fallback) | "none"
+    id_fn: Callable[[dict[str, Any]], object] | None = None,
+    signal_source: Literal["auto", "none"] = "auto",  # "auto" (scrape, blind fallback) | "none"
     schema: pa.Schema | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,
-    timeouts: dict[str, float] | None = None,
+    timeouts: Mapping[str, float | Decimal | Fraction | None] | None = None,
     proxy: str | bool | None = None,
 ) -> Stats:
     """Run rows through the endpoint, write the results and return Stats for this run.
@@ -439,28 +442,29 @@ def _retry_hint(stats: Stats, sink: Sink) -> str | None:
 
 
 async def _pump(
-    rows,
-    to_request,
-    parse,
-    endpoint,
-    output,
-    window,
-    shard,
-    flush_every,
-    read_timeout,
-    route,
-    extra_headers,
-    retry_errors,
-    id_key,
-    id_fn,
-    signal_source,
-    schema=None,
-    prepare_workers=0,
-    fail_fast=32,
-    retry_budget_s=None,
-    timeouts=None,
-    proxy=None,
-    select_shard=False,
+    rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
+    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
+    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
+    endpoint: str,
+    output: str | Path | Sink,
+    window: Fixed | Auto | None,
+    shard: tuple[int, int],
+    flush_every: int | None,
+    read_timeout: float | None,
+    route: str,
+    extra_headers: Mapping[str, str] | None,
+    retry_errors: bool,
+    id_key: str | None,
+    id_fn: Callable[[dict[str, Any]], object] | None,
+    signal_source: Literal["auto", "none"],
+    schema: pa.Schema | None = None,
+    prepare_workers: int = 0,
+    fail_fast: int = 32,
+    retry_budget_s: float | None = None,
+    timeouts: Mapping[str, float | None] | None = None,
+    proxy: str | bool | None = None,
+    select_shard: bool = False,
 ) -> Stats:
     stats = Stats()
     sink = as_sink(output, flush_every, schema=schema)

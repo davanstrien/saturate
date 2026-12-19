@@ -15,10 +15,10 @@ import hashlib
 import json
 import numbers
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
-from typing import NoReturn, cast
+from typing import Any, NoReturn, cast
 
 from saturate.sink import ParquetSink, Resumable
 from saturate.stats import Stats
@@ -101,13 +101,13 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
 
 
 def normalize(
-    rows: Iterable,
+    rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     id_key: str | None = None,
     id_keys: list[str] | None = None,
-    id_fn: Callable[[dict], object] | None = None,
-) -> Iterator[tuple[str, dict]]:
-    """Yield (id, row) lazily. Pass (id, row) tuples or dicts; dicts get an id
-    from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`).
+    id_fn: Callable[[dict[str, Any]], object] | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield (id, row) lazily. Pass (id, dict) tuples or dict/Mapping rows; rows without an id
+    get one from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`).
     Ids are converted to strings; None and the empty string are refused."""
     for item in rows:
         if isinstance(item, tuple) and len(item) == 2:
@@ -117,18 +117,27 @@ def normalize(
                     "pairs that already carry an id; drop id_key/id_fn or pass dicts"
                 )
             id_, row = item
+            if not isinstance(row, Mapping):
+                raise TypeError(f"row in (id, row) tuple must be dict, got {type(row).__name__}")
             if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
                 raise ValueError(f"row id is {id_!r}: every row needs a non-empty id")
-            yield str(id_), row
-        elif isinstance(item, dict):
-            if id_fn is not None or id_key is not None:
-                id_ = id_fn(item) if id_fn is not None else item[id_key]
+            yield str(id_), (row if isinstance(row, dict) else dict(row))
+        elif isinstance(item, Mapping):
+            row = item if isinstance(item, dict) else dict(item)
+            if id_fn is not None:
+                id_ = id_fn(row)
                 if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
-                    source = "id_fn" if id_fn is not None else f"id_key={id_key!r}"
-                    raise ValueError(f"row id is {id_!r} (from {source}): every row needs a non-empty id")
-                yield str(id_), item
+                    raise ValueError(f"row id is {id_!r} (from id_fn): every row needs a non-empty id")
+                yield str(id_), row
+            elif id_key is not None:
+                id_ = row[id_key]
+                if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
+                    raise ValueError(
+                        f"row id is {id_!r} (from id_key={id_key!r}): every row needs a non-empty id"
+                    )
+                yield str(id_), row
             else:
-                yield content_id(item, id_keys), item
+                yield content_id(row, id_keys), row
         else:
             raise TypeError(f"row must be (id, dict) or dict, got {type(item).__name__}")
 
@@ -137,11 +146,11 @@ stream = normalize  # the README-facing name
 
 
 def skip_done(
-    rows: Iterable[tuple[str, dict]],
+    rows: Iterable[tuple[str, dict[str, Any]]],
     done: Collection[str] | Resumable | str,
     retry_errors: bool = False,
     stats: Stats | None = None,
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """Exact resume filter + within-run dedup (first admission wins).
 
     `done` may be: a set of ids, a sink/object with existing_ids(), or an
@@ -198,17 +207,19 @@ def rolling_map(items: Iterable, fn: Callable, executor: Executor, window: int) 
             fut.cancel()
 
 
-def _apply_to_row(fn: Callable[[dict], dict], item: tuple[str, dict]) -> tuple[str, dict]:
+def _apply_to_row(
+    fn: Callable[[dict[str, Any]], dict[str, Any]], item: tuple[str, dict[str, Any]]
+) -> tuple[str, dict[str, Any]]:
     id_, row = item
     return id_, fn(row)
 
 
 def prepare_ahead(
-    rows: Iterable[tuple[str, dict]],
-    fn: Callable[[dict], dict],
+    rows: Iterable[tuple[str, dict[str, Any]]],
+    fn: Callable[[dict[str, Any]], dict[str, Any]],
     workers: int = 4,
     executor: Executor | None = None,
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """(id, row) -> (id, fn(row)) computed ahead of the consumer on `executor`, order
     preserved, at most `workers` calls in flight. The default executor is a
     `ThreadPoolExecutor(workers)` owned by the iterator; pass your own (a
@@ -254,8 +265,8 @@ def shard_of(row_id: str, world: int) -> int:
 
 
 def shard_select(
-    rows: Iterable[tuple[str, dict]], rank: int = 0, world: int = 1
-) -> Iterator[tuple[str, dict]]:
+    rows: Iterable[tuple[str, dict[str, Any]]], rank: int = 0, world: int = 1
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """The (id, row) pairs that belong to shard `rank` of `world`: those with
     `shard_of(id, world) == rank` (CONTRACT §2). pump(shard=) applies this to its input."""
     rank, world = check_shard((rank, world))  # checked now, not at the first row

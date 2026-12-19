@@ -17,7 +17,8 @@ import inspect
 import logging
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
+from typing import Any
 
 import anyio
 from anyio.abc import TaskGroup
@@ -30,7 +31,11 @@ log = logging.getLogger(__name__)
 READ_AHEAD = 64  # rows the reader may read before the feeder has taken them
 
 
-_END = object()  # put in the queue after the last finished row
+class _Sentinel:
+    pass
+
+
+_END = _Sentinel()  # put in the queue after the last finished row
 
 
 class Results:
@@ -48,7 +53,7 @@ class Results:
 
     async def __anext__(self) -> Done:
         done = await self._run.results.get()
-        if done is _END:
+        if isinstance(done, _Sentinel):
             self._run.results.put_nowait(_END)  # every later read sees the end too
             raise StopAsyncIteration
         self._run.backlog.release()
@@ -56,13 +61,13 @@ class Results:
 
     def take_waiting(self) -> list[Done]:
         """Every finished row already waiting, without waiting for more."""
-        taken = []
+        taken: list[Done] = []
         while True:
             try:
                 done = self._run.results.get_nowait()
             except asyncio.QueueEmpty:
                 return taken
-            if done is _END:
+            if isinstance(done, _Sentinel):
                 self._run.results.put_nowait(_END)
                 return taken
             self._run.backlog.release()
@@ -81,8 +86,8 @@ class _Run:
 
     client: AdaptiveClient
     limiter: AdaptiveLimiter
-    to_request: Callable
-    parse: Callable[[dict, dict], dict]
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]]
+    parse: Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]]
     route: str
     fail_fast: int
     prepare: anyio.Semaphore  # request bodies built but not yet admitted
@@ -96,7 +101,7 @@ class _Run:
     # the feeder's and row tasks' scope; cancelled before they start, they stop as they start
     scope: anyio.CancelScope = dataclasses.field(default_factory=anyio.CancelScope)
     # finished rows; unbounded because the backlog is the bound
-    results: asyncio.Queue = dataclasses.field(default_factory=asyncio.Queue)
+    results: asyncio.Queue[Done | _Sentinel] = dataclasses.field(default_factory=asyncio.Queue)
     finished: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)  # no more rows will come
 
     def fail(self, error: BaseException) -> None:
@@ -153,9 +158,10 @@ class _Run:
 @contextlib.asynccontextmanager
 async def through(
     client: AdaptiveClient,
-    rows: Iterable[tuple[str, dict]],
-    to_request: Callable[[dict], Request | dict],
-    parse: Callable[[dict], dict] | Callable[[dict, dict], dict],
+    rows: Iterable[tuple[str, Mapping[str, Any]]],
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
+    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
+    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
     route: str = "/chat/completions",
     prepare_workers: int = 0,
     fail_fast: int = 32,
@@ -286,7 +292,7 @@ async def _take(limit: anyio.Semaphore, note_wait: Callable[[float], None]) -> N
 class _Row:
     """A row the reader handed over, and how long the input took to yield it."""
 
-    item: tuple[str, dict]
+    item: tuple[str, Mapping[str, Any]]
     waited: float
 
 
@@ -303,7 +309,7 @@ class _Reader:
     `next()` cannot be interrupted, so a stopped run leaves it behind, and it never holds up
     exit. An input left behind like that must not be reused."""
 
-    def __init__(self, rows: Iterable[tuple[str, dict]]):
+    def __init__(self, rows: Iterable[tuple[str, Mapping[str, Any]]]):
         self._source = iter(rows)
         self._room = threading.Semaphore(READ_AHEAD)
         self._stopped = threading.Event()
@@ -346,7 +352,7 @@ class _Reader:
             pass
 
 
-async def _row(run: _Run, id_: str, row: dict) -> None:
+async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
     """One row: build the request, wait for a slot, send it, parse the reply, publish."""
     holding_prepare = True
 
@@ -358,7 +364,9 @@ async def _row(run: _Run, id_: str, row: dict) -> None:
 
     usage: dict = {}
     reasons: tuple[str, ...] = ()
+    row: dict[str, Any] = {}
     try:
+        row = raw_row if isinstance(raw_row, dict) else dict(raw_row)
         request = await _build_request(run, row)
         body, error = await run.client.post(request, run.route, on_admit=admitted)
         if body is None:  # the request failed: `error` says why
@@ -368,6 +376,8 @@ async def _row(run: _Run, id_: str, row: dict) -> None:
         usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
         reasons = finish_reasons(body)
         out = run.parse(row, body)
+        if isinstance(out, Mapping) and not isinstance(out, dict):
+            out = dict(out)
         if not isinstance(out, dict):  # storage contract: rows are dicts
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
         run.publish(Done(id_, row, out, None, usage, reasons))
@@ -397,7 +407,9 @@ async def _build_request(run: _Run, row: dict):
     return request
 
 
-def adapt_parse(parse: Callable) -> Callable[[dict, dict], dict]:
+def adapt_parse(
+    parse: Callable[..., Mapping[str, Any]],
+) -> Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]]:
     """parse(row, resp) with row passthrough; a parse with one REQUIRED positional parameter
     is parse(resp). Parameters with defaults do not count: `lambda body, model=M: ...` takes
     the response, not the row."""

@@ -2224,6 +2224,8 @@ dependencies = [
     { name = "aiohttp" },
     { name = "anyio" },
     { name = "fsspec" },
+    { name = "multidict", version = "7.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "multidict", version = "7.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pyarrow", version = "25.0.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pyarrow", version = "26.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
@@ -2241,6 +2243,9 @@ dev = [
     { name = "datasets" },
     { name = "hypothesis", version = "6.168.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "hypothesis", version = "6.170.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pillow", version = "12.3.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pillow", version = "13.0.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "pytest" },
@@ -2256,6 +2261,7 @@ requires-dist = [
     { name = "datasets", marker = "extra == 'hf'", specifier = ">=5.0" },
     { name = "fsspec", specifier = ">=2024.3" },
     { name = "huggingface-hub", marker = "extra == 'hf'", specifier = ">=1.20" },
+    { name = "multidict", specifier = ">=6.0" },
     { name = "pillow", marker = "extra == 'hf'", specifier = ">=10" },
     { name = "pyarrow", specifier = ">=21" },
 ]
@@ -2265,6 +2271,7 @@ provides-extras = ["hf"]
 dev = [
     { name = "datasets", specifier = ">=5.0" },
     { name = "hypothesis", specifier = ">=6.100" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "pillow", specifier = ">=10" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-timeout", specifier = ">=2.3" },

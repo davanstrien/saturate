@@ -439,12 +439,12 @@ class Breaker:
             woke = await _wait_event(self._changed, wait_s)
             if not woke:
                 if outage is not None and left_open is not None and wait_s >= left_open:
-                    # Revalidate current outage & deadline: recovery may have raced with our timer.
+                    # Revalidate current outage & deadline: recovery may have raced with our timer,
+                    # or the timer may have fired slightly early — continue rather than truncating.
                     if self._outage is outage and time.monotonic() >= outage.deadline:
                         self._die()
                     self.check_alive()
-                    if self._outage is not outage:
-                        continue
+                    continue
                 return
 
 
@@ -649,24 +649,26 @@ async def call_endpoint(
             elif sent_once and RETRY_ACTIVE and not math.isinf(rem):
                 cap_s = rem
 
-            if not sent_once:
-                if on_admit is not None:
-                    on_admit()
-                sent_once = True
-            else:
-                observe(Attempt(retry=True))  # CONTRACT §6: every wire resend, in the tick it starts
-
             a0 = time.monotonic()
 
-            def _check_before_post() -> None:
+            def _before_post() -> None:
+                nonlocal sent_once, a0, on_admit
                 if slot.is_trial:
                     slot.trial_timeout_s()
                 else:
                     breaker.check_alive()
+                if not sent_once:
+                    if on_admit is not None:
+                        on_admit()
+                        on_admit = None
+                    sent_once = True
+                else:
+                    observe(Attempt(retry=True))  # CONTRACT §6: every wire resend, in the tick it starts
+                a0 = time.monotonic()
 
             try:
                 result = _read(
-                    await _send(client, url, req, cap_s=cap_s, before_send=_check_before_post), req.response
+                    await _send(client, url, req, cap_s=cap_s, before_send=_before_post), req.response
                 )
             except (TransportError, TimeoutError, asyncio.TimeoutError) as e:
                 result = transport_failure(e)
@@ -790,9 +792,7 @@ async def _send(
                     try:
                         await asyncio.wait({task})
                     except asyncio.CancelledError as e:
-                        if caller_cancel is not None:
-                            raise
-                        caller_cancel = e
+                        caller_cancel = caller_cancel or e
                 if not task.cancelled():
                     task.exception()  # mark retrieved; never warn on unretrieved child exception
                 if caller_cancel is not None:

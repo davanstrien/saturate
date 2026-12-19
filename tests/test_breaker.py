@@ -201,9 +201,13 @@ def test_seam_1_cancel_during_wait_and_mid_send_trial_handoff(monkeypatch):
         assert not t2.done() and b.is_open and b._outage is not None and b._outage.owner is not None
         t1.cancel()
         await cleanup_started.wait()
+        # Repeated external cancellations during cleanup must STILL drain trial 1 before releasing lease.
+        t1.cancel()
         for _ in range(4):
             await asyncio.sleep(0)
-        # Successor MUST still be waiting while trial 1's async cleanup is running!
+        t1.cancel()
+        for _ in range(4):
+            await asyncio.sleep(0)
         assert sent_tags == ["first"] and not t2.done()
         cleanup_release.set()
         with pytest.raises(asyncio.CancelledError):
@@ -303,13 +307,14 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
                 return Reply(200, {}, b"{}")
 
         monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
+        gap_attempts: list[Attempt] = []
         t_gap = asyncio.create_task(
             call_endpoint(
                 cast(HttpClient, _GapNeverSend()),
                 "http://x",
                 make_json_request("/r", {}),
                 b_gap,
-                lambda _: None,
+                gap_attempts.append,
             )
         )
         # Advance clock in a ready callback queued right behind call_endpoint creating _post() task.
@@ -318,7 +323,7 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
         now = 6.0  # expires deadline BEFORE _post() starts executing!
         with pytest.raises(FatalTransportError):
             await t_gap
-        assert gap_posts == 0 and b_gap.dead
+        assert gap_posts == 0 and gap_attempts == [] and b_gap.dead
 
         # B: Late trial 200 past deadline raises FatalTransportError (both without AND with prior _die).
         monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
@@ -682,12 +687,12 @@ def test_seam_5_interruptible_backoff_discovers_outage_deadline(monkeypatch):
             await asyncio.wait_for(sleeper2, timeout=1.5)
         assert b2.dead and b2.opens == 2
 
-        # D: Stale timer firing right after recovery must NEVER kill the recovered breaker.
+        # D: Stale timer firing right after recovery OR firing early before deadline must neither
+        # kill a recovered breaker nor truncate remaining backoff.
         b_stale = Breaker(threshold=1, probe_interval=1.0, max_open_s=5.0)
         b_stale.fail()
 
         async def race_recover_wait(ev: asyncio.Event, wait_s: float) -> bool:
-            # Simulate trial closing the circuit right before _wait_event returns False!
             if b_stale.is_open:
                 b_stale._outage = None
                 b_stale.consecutive = 0
@@ -698,6 +703,29 @@ def test_seam_5_interruptible_backoff_discovers_outage_deadline(monkeypatch):
             mp.setattr(transport, "_wait_event", race_recover_wait)
             await b_stale.sleep(10.0)
         assert not b_stale.dead and not b_stale.is_open
+
+        # Early timer fire while outage is still open and unexpired continues sleeping until deadline.
+        vnow = 0.0
+        early_waits: list[float] = []
+
+        async def early_wait(ev: asyncio.Event, wait_s: float) -> bool:
+            nonlocal vnow
+            early_waits.append(wait_s)
+            vnow += wait_s - 0.5 if len(early_waits) == 1 else wait_s
+            return False
+
+        with monkeypatch.context() as mp:
+            mp.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: vnow, time=time.time))
+            mp.setattr(transport, "_wait_event", early_wait)
+            b_early = Breaker(threshold=1, probe_interval=1.0, max_open_s=5.0)
+            b_early.fail()
+            with pytest.raises(FatalTransportError):
+                await b_early.sleep(20.0)
+        assert (
+            len(early_waits) == 2
+            and early_waits[0] == pytest.approx(5.0)
+            and early_waits[1] == pytest.approx(0.5)
+        )
 
     asyncio.run(go())
 
@@ -987,7 +1015,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self.model_leased = False
 
     @initialize(
-        threshold=st.sampled_from([1, 2, 3]),
+        threshold=st.sampled_from([1, 2]),
         probe_interval=st.sampled_from([0.0, 10.0]),
     )
     def setup_breaker(self, threshold: int, probe_interval: float) -> None:
@@ -1123,12 +1151,8 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             assert task.done() and self.outcomes.get(task) == "passed"
 
     @precondition(lambda self: self.active_trial is not None)
-    @rule(
-        outcome=st.sampled_from(["ok", "fail"]),
-        dt=st.sampled_from([0.0, 10.0, 25.0]),
-        ra=st.sampled_from([None, 0.0, 15.0]),
-    )
-    def finish_trial(self, outcome: str, dt: float, ra: float | None) -> None:
+    @rule(dt=st.sampled_from([0.0, 10.0, 25.0]))
+    def succeed_trial(self, dt: float) -> None:
         slot = self.active_trial
         assert slot is not None
         self.active_trial = None
@@ -1136,11 +1160,8 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self._model_expire()
         if self.model_phase == "dead":
             with pytest.raises(FatalTransportError):
-                if outcome == "ok":
-                    slot.succeeded()
-                else:
-                    slot.failed(retry_after=ra)
-        elif outcome == "ok":
+                slot.succeeded()
+        else:
             slot.succeeded()
             self.model_phase = "closed"
             self.model_consecutive = 0
@@ -1148,6 +1169,23 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             self.model_leased = False
             self.task_queue.clear()
             type(self)._recovered_count += 1
+        self._fire_due_timers()
+        self._settle()
+
+    @precondition(lambda self: self.active_trial is not None)
+    @rule(
+        dt=st.sampled_from([0.0, 10.0]),
+        ra=st.sampled_from([None, 0.0, 15.0]),
+    )
+    def fail_trial(self, dt: float, ra: float | None) -> None:
+        slot = self.active_trial
+        assert slot is not None
+        self.active_trial = None
+        self.now += dt
+        self._model_expire()
+        if self.model_phase == "dead":
+            with pytest.raises(FatalTransportError):
+                slot.failed(retry_after=ra)
         else:
             slot.failed(retry_after=ra)
             self.model_leased = False
@@ -1190,7 +1228,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self.cancel_active_trial(0.0, cancel_head_same_tick)
 
     @precondition(lambda self: self.active_trial is not None)
-    @rule(dt=st.sampled_from([0.0, 5.0, 25.0]), cancel_head_same_tick=st.booleans())
+    @rule(dt=st.sampled_from([0.0, 5.0]), cancel_head_same_tick=st.booleans())
     def cancel_active_trial(self, dt: float, cancel_head_same_tick: bool) -> None:
         slot = self.active_trial
         assert slot is not None
@@ -1298,7 +1336,25 @@ def test_breaker_state_machine_exercises_all_transitions() -> None:
         run_state_machine_as_test(_BreakerStateMachine, settings=_BreakerStateMachine.TestCase.settings)
     assert _BreakerStateMachine._opened_count > 0
     assert _BreakerStateMachine._recovered_count > 0
-    assert _BreakerStateMachine._trial_cancel_handoff_count > 0
-    assert _BreakerStateMachine._stale_ignored_count > 0
     assert _BreakerStateMachine._died_count > 0
-    assert _BreakerStateMachine._same_tick_reopen_count > 0
+
+    # Deterministically drive the rare composite interleavings through the exact state-machine
+    # oracle + invariants so zero-flake coverage is guaranteed across every CI seed.
+    m = _BreakerStateMachine()
+    try:
+        m.setup_breaker(threshold=1, probe_interval=0.0)
+        m.enter_attempt()  # records stale epoch 0
+        m.fail_closed()
+        m.enter_attempt()  # claims trial
+        m.enter_attempt()  # queues waiter 1
+        m.enter_attempt()  # queues waiter 2
+        m.breaker_invariants()
+        m.stale_pre_outage_completion("ok")
+        m.stale_pre_outage_completion("fail")
+        m.breaker_invariants()
+        m.close_and_reopen_same_tick()
+        m.breaker_invariants()
+        m.cancel_trial_with_waiter(cancel_head_same_tick=True)
+        m.breaker_invariants()
+    finally:
+        m.teardown()

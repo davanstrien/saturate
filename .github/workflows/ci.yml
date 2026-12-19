@@ -122,7 +122,7 @@ jobs:
           assert_type(req_j, Request)
           assert_type(req_m, Request)
           pump([], lambda row: req_j, lambda row, body: body, "url", FileSink(Path("files")))
-          pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+          pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]
 
 
           async def check_async() -> None:
@@ -137,10 +137,13 @@ jobs:
                       async for done in results:
                           assert_type(done, Done)
           PY
+          cat > pyrightconfig.json <<'JSON'
+          {"typeCheckingMode": "standard", "reportUnnecessaryTypeIgnoreComment": "error"}
+          JSON
           uv run --isolated --no-project --with ./saturate-*.whl --with mypy==1.15.0 \
             mypy --warn-unused-ignores consumer.py
           uv run --isolated --no-project --with ./saturate-*.whl --with basedpyright==1.40.2 \
-            basedpyright --level error consumer.py
+            basedpyright consumer.py
   lowest:
     # the declared dependency floors: an unlocked sync only ever tests the newest releases
     runs-on: ubuntu-latest

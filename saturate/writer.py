@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import logging
 import time
 from collections.abc import AsyncIterable, Callable
@@ -20,44 +19,28 @@ from concurrent.futures import ThreadPoolExecutor
 import anyio
 
 from saturate.core import Done
-from saturate.sink import UNSTORABLE, Shard, Sink, error_row
+from saturate.sink import (
+    Shard,
+    Sink,
+    error_row,
+)
+from saturate.sink import (
+    SinkHooks as SinkHooks,
+)
+from saturate.sink import (
+    sink_hooks as sink_hooks,
+)
 from saturate.stats import Stats
 from saturate.transport import usage_tokens
 
 log = logging.getLogger(__name__)
 
+# Storage-neutral row rejection errors a sink's probe() may raise (sinks translate backend
+# exceptions like ArrowInvalid into ValueError/TypeError inside probe()).
+_PROBE_REJECTED = (TypeError, ValueError, OverflowError)
+
 WRITER_QUEUE = 256  # finished rows waiting for the writer; a full queue makes drain wait
 _END = object()  # put in the writer's queue after the last row
-
-
-@dataclasses.dataclass(frozen=True)
-class SinkHooks:
-    """The optional parts of the sink contract, read in one place. A hook the sink does not
-    have is None."""
-
-    probe: Callable[[dict], None] | None  # check a record fits before it is buffered
-    flush_interval_s: float | None  # flush buffered rows once the oldest has waited this long
-    begin_run: Callable[[Shard], None] | None  # a run on this shard starts
-    write_telemetry: Callable[[Shard, list[str]], None] | None  # the run's tick lines so far, all of them
-    write_stats: Callable[[Shard, str], None] | None  # the run's Stats as JSON
-    write_marker: Callable[[Shard], None] | None  # the shard is complete
-    telemetry_every_ticks: int
-    buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
-
-
-def sink_hooks(sink: Sink) -> SinkHooks:
-    """Collect the optional lifecycle and telemetry hooks exposed by a `Sink`."""
-    interval = getattr(sink, "flush_interval_s", None)
-    return SinkHooks(
-        probe=getattr(sink, "probe", None),
-        flush_interval_s=interval if interval and interval > 0 else None,  # 0: no timer
-        begin_run=getattr(sink, "begin_run", None),
-        write_telemetry=getattr(sink, "write_telemetry", None),
-        write_stats=getattr(sink, "write_stats", None),
-        write_marker=getattr(sink, "write_marker", None),
-        telemetry_every_ticks=max(1, getattr(sink, "telemetry_every_ticks", 30)),
-        buffered_since=getattr(sink, "buffered_since", None),
-    )
 
 
 async def drain(
@@ -165,7 +148,7 @@ class _Writer:
         self._ended = False  # drain said there are no more rows
         self._run_failed = False
         self._oldest_unflushed: float | None = None  # monotonic time of the oldest row not yet flushed
-        self._demoted_before = getattr(sink, "rows_demoted", 0)
+        self._demoted_before = self.hooks.rows_demoted()
 
     def start(self) -> None:
         self._task = asyncio.ensure_future(self._run())
@@ -273,7 +256,7 @@ class _Writer:
                 raise
             log.warning(f"flush after a failed run also failed (the first error is raised): {e!r}")
         finally:
-            _count_demoted(self.sink, self._demoted_before, self.stats)
+            _count_demoted(self.hooks, self._demoted_before, self.stats)
 
 
 def error_class(error: str) -> str:
@@ -325,7 +308,7 @@ def _record(done: Done, probe, stats: Stats) -> dict:
     if probe is not None:
         try:  # validate against the sink's ACTUAL schema before buffering —
             probe(rec)  # a bad value must become an error row, not a flush crash
-        except UNSTORABLE as e:
+        except _PROBE_REJECTED as e:
             rec = error_row(done.id, e)
     if rec["error"] is None:
         stats.rows_processed += 1
@@ -336,10 +319,10 @@ def _record(done: Done, probe, stats: Stats) -> dict:
     return rec
 
 
-def _count_demoted(sink: Sink, demoted_before: int, stats: Stats) -> None:
+def _count_demoted(hooks: SinkHooks, demoted_before: int, stats: Stats) -> None:
     """Rows a flush demoted landed as error rows, not successes. Capped at what this drain
     counted: rows buffered before it started were never in these stats."""
-    demoted = min(getattr(sink, "rows_demoted", 0) - demoted_before, stats.rows_processed)
+    demoted = min(hooks.rows_demoted() - demoted_before, stats.rows_processed)
     if demoted > 0:
         stats.rows_processed -= demoted
         stats.rows_failed += demoted

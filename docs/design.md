@@ -76,10 +76,11 @@ errored id is called healing; readers let the success win.
 | `transport.py` | typed `Request` (json ⊕ multipart), retry ladder, circuit breaker |
 | `core.py` | `AdaptiveLimiter` (slot/observe; the admission window is an anyio `CapacityLimiter` the controller resizes each tick) → `AdaptiveClient` (+HTTP) |
 | `pipeline.py` | `through()`: rows in, a stream of `Done` results out (`id`, `row`, `out`, `error`, `usage`, `finish_reasons`); [pipeline.md](pipeline.md) |
-| `writer.py` | `drain()`: finished rows to the sink on one writer thread; `sink_hooks()` |
+| `writer.py` | `drain()`: finished rows to the sink on one writer thread; re-exports `SinkHooks`/`sink_hooks()` |
 | `source.py` | `stream` (lazy normalize, content-hash ids), `skip_done` (anti-join + dedup), `shard_of` / `shard_select` (fan-out by a hash of the id), `prepare_ahead` |
 | `sources.py` | HF-native inputs (`[hf]` extra, lazy): `dataset_rows` (streaming Hub datasets), `bucket_rows` (raw objects by fsspec glob, bounded prefetch) |
-| `sink.py` | `Sink` / `Resumable` protocols, `ParquetSink` (full contract), `FileSink`, `read_output` |
+| `sink.py` | `Sink` / `Resumable` protocols, `sink_hooks()`, `ParquetSink` (full contract), `read_output`; re-exports `FileSink` |
+| `file_sink.py` | `FileSink`: strict `str` (UTF-8) or `bytes`/`bytearray`/`memoryview` one-file-per-row local sink |
 | `schema.py` | type rules for `ParquetSink`'s pinned schema |
 | `engine.py` | optional server lifecycle: boot templates, readiness gate, process-group kill |
 | `telemetry.py` | per-tick records (CONTRACT §6) + run-end advisor |
@@ -238,8 +239,9 @@ images live in host RAM.
   texts, not requests. On TEI the controller runs on throughput and rejections alone.
 - **Sink** — one invariant: *an id returned by `existing_ids()` implies its record is
   durable; an id absent implies re-processing is safe.* `ParquetSink` carries the full
-  CONTRACT; `FileSink` (one file per row, filesystem as manifest) is the second
-  implementation; bring your own.
+  CONTRACT; `FileSink` (`saturate/file_sink.py`, one file per row, strict `str` UTF-8 or raw
+  `bytes`/`bytearray`/`memoryview`, filesystem as manifest) is the second implementation; bring
+  your own. All optional hooks are read in one place (`sink_hooks()`).
 - **AdaptiveLimiter** — `slot()/observe(outcome)`: a drop-in replacement for a fixed
   semaphore in hosts that keep their own transport and IO (datatrove-shaped stacks).
 

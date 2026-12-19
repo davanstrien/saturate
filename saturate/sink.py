@@ -9,23 +9,33 @@ re-processing it is safe. Any object satisfying `existing_ids/append/flush`
 rewrite, never an append, and keep it independent of the append/flush state.
 
 ParquetSink — the full storage CONTRACT (parts + manifest sidecar + error rows
-+ healing). FileSink — one file per row, named by id: the filesystem is the
-manifest, overwrites are idempotent; failed rows leave no record (they retry).
++ healing). FileSink lives in saturate.file_sink and is re-exported here for
+compatibility.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .file_sink import (
+    FIRST_ROWS as FIRST_ROWS,
+)
+from .file_sink import (
+    LOGGED_REJECTIONS as LOGGED_REJECTIONS,
+)
+from .file_sink import (
+    FileSink as FileSink,
+)
 from .schema import (
     cast_columns,
     check_storable,
@@ -69,12 +79,50 @@ class Resumable(Protocol):
 class Sink(Resumable, Protocol):
     """What a run needs from an output: the ids it holds, and somewhere to put a record. Anything
     with these three methods is a sink. The optional extras (probe, buffered_since, begin_run,
-    write_telemetry, write_stats, write_marker and two settings) are read in one place,
-    saturate.writer.sink_hooks()."""
+    write_telemetry, write_stats, write_marker, rows_demoted, error_only_ids and two settings)
+    are read in one place, saturate.sink.sink_hooks()."""
 
     def append(self, record: dict[str, Any], /) -> None: ...
 
     def flush(self) -> None: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class SinkHooks:
+    """The optional parts of the sink contract, read in one place. A hook the sink does not
+    have is None (or a zero/empty reader for counters). A custom probe() should raise
+    ValueError, TypeError, or OverflowError to reject a single row (translating backend
+    exceptions inside probe()); any other exception aborts the run."""
+
+    probe: Callable[[dict], None] | None  # check a record fits before it is buffered
+    flush_interval_s: float | None  # flush buffered rows once the oldest has waited this long
+    begin_run: Callable[[Shard], None] | None  # a run on this shard starts
+    write_telemetry: Callable[[Shard, list[str]], None] | None  # the run's tick lines so far, all of them
+    write_stats: Callable[[Shard, str], None] | None  # the run's Stats as JSON
+    write_marker: Callable[[Shard], None] | None  # the shard is complete
+    telemetry_every_ticks: int
+    buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
+    rows_demoted: Callable[[], int] = lambda: 0  # cumulative rows flush demoted to errors
+    error_only_ids: Callable[[], set[str]] = lambda: set()  # error-only ids from last existing_ids()
+
+
+def sink_hooks(sink: Resumable) -> SinkHooks:
+    """Collect the optional lifecycle, accounting, and telemetry hooks exposed by a `Sink`."""
+    interval = getattr(sink, "flush_interval_s", None)
+    raw_ticks = getattr(sink, "telemetry_every_ticks", 30)
+    ticks = raw_ticks if isinstance(raw_ticks, int) and not isinstance(raw_ticks, bool) else 30
+    return SinkHooks(
+        probe=getattr(sink, "probe", None),
+        flush_interval_s=interval if interval and interval > 0 else None,  # 0: no timer
+        begin_run=getattr(sink, "begin_run", None),
+        write_telemetry=getattr(sink, "write_telemetry", None),
+        write_stats=getattr(sink, "write_stats", None),
+        write_marker=getattr(sink, "write_marker", None),
+        telemetry_every_ticks=max(1, ticks),
+        buffered_since=getattr(sink, "buffered_since", None),
+        rows_demoted=lambda: getattr(sink, "rows_demoted", 0),
+        error_only_ids=lambda: getattr(sink, "error_only_ids", set()),
+    )
 
 
 def _parquet_bytes(table: pa.Table) -> bytes:
@@ -400,22 +448,25 @@ class ParquetSink:
         row's tokens still counted. probe is the early check that keeps stats exact. Without
         a declared schema, flush() is the guarantee: a row it cannot store becomes an error row
         there too. With one, flush() raises for a row that was appended without this check."""
-        if self._declared is None:
-            if not self._seeded:
-                self._seed_schema()
-            stored = self._stored_types(pa.array([record]))  # one serialisation
-            # and against the rows already buffered: two types for one not-yet-pinned column
-            # (or nested field) inside one batch cannot both be stored — the newcomer is the row
-            # that does not fit
-            self._widen_buffer(stored)
-            self._probe_cache = (record, stored)  # append() reuses the types without re-serialising
-            return
-        outside = outside_declared(record, self._declared)
-        if outside:
-            raise ValueError(
-                f"fields outside the declared schema: {outside}; declare them or omit them from parse()"
-            )
-        pa.Table.from_pylist([{n: record.get(n) for n in self._declared.names}], schema=self._declared)
+        try:
+            if self._declared is None:
+                if not self._seeded:
+                    self._seed_schema()
+                stored = self._stored_types(pa.array([record]))  # one serialisation
+                # and against the rows already buffered: two types for one not-yet-pinned column
+                # (or nested field) inside one batch cannot both be stored — the newcomer is the row
+                # that does not fit
+                self._widen_buffer(stored)
+                self._probe_cache = (record, stored)  # append() reuses the types without re-serialising
+                return
+            outside = outside_declared(record, self._declared)
+            if outside:
+                raise ValueError(
+                    f"fields outside the declared schema: {outside}; declare them or omit them from parse()"
+                )
+            pa.Table.from_pylist([{n: record.get(n) for n in self._declared.names}], schema=self._declared)
+        except pa.ArrowException as e:
+            raise ValueError(str(e)) from e
 
     def _stored_types(self, row: pa.StructArray) -> pa.Schema:
         """The types one row (`row`, a struct array of length 1) is stored as, as flush would
@@ -774,82 +825,6 @@ class ParquetSink:
             self.fs.makedirs(f"{self.root}/{TELEMETRY_DIR}", exist_ok=True)
         with self.fs.open(f"{self.root}/{TELEMETRY_DIR}/{name}", "wb") as f:
             f.write("\n".join(lines).encode())
-
-
-FIRST_ROWS = 32  # FileSink: this many rejected records before any accepted one stop the run
-LOGGED_REJECTIONS = 10
-
-
-class FileSink:
-    """One file per successful row: {outdir}/{id}{ext} <- record[key].
-    Exact resume (filenames are the manifest, writes are idempotent); failed
-    rows leave no record and simply retry on the next run."""
-
-    def __init__(self, outdir: str | Path, ext: str = ".txt", key: str = "text"):
-        if not ext.startswith(".") or "/" in ext or ".." in ext:  # ext lands in filenames + globs
-            raise ValueError(f"FileSink: unsafe ext {ext!r}")
-        if "://" in str(outdir):  # Path() would quietly make a local "hf:/..." directory
-            raise ValueError(
-                f"FileSink writes to a local directory, not {outdir!r}: pass the URI "
-                "as pump(output=...) for a ParquetSink, or write locally and upload"
-            )
-        self.dir = Path(outdir)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.ext, self.key = ext, key
-        self.rows_written = 0
-        self._accepted = False  # a record has passed probe: rejections are now the data's
-        self._rejected = 0
-
-    def begin_run(self, shard: Shard) -> None:
-        """A new pump() run: the first-rows check starts again (a sink can serve several runs)."""
-        self._accepted = False
-        self._rejected = 0
-
-    def existing_ids(self, retry_errors: bool = False) -> set[str]:
-        return {p.name.removesuffix(self.ext) for p in self.dir.glob(f"*{self.ext}")}
-
-    def probe(self, record: dict) -> None:
-        """Raise ValueError if this record cannot become a file: its id is not a safe filename,
-        or its `key` field is missing or None. drain turns that into an error row: no file is
-        written, so the row runs again on the next run. The first rejections are logged. When
-        the first FIRST_ROWS records are all rejected, the sink is misconfigured (a wrong
-        `key=`, ids that are paths): probe raises RuntimeError, which stops the run."""
-        reason = self._rejection(record)
-        if reason is None:
-            self._accepted = True
-            return
-        self._rejected += 1
-        if self._rejected <= LOGGED_REJECTIONS:
-            log.warning(f"FileSink: row {record['id']!r} not written: {reason}; it runs again next run")
-        if not self._accepted and self._rejected >= FIRST_ROWS:
-            raise RuntimeError(
-                f"FileSink: the first {FIRST_ROWS} rows could not be written "
-                f"(the last: {reason}); check FileSink(key=...) and the row ids"
-            )
-        raise ValueError(f"FileSink: {reason}")
-
-    def _rejection(self, record: dict) -> str | None:
-        id_ = str(record["id"])
-        if not id_ or id_ != Path(id_).name or "\\" in id_ or id_.startswith("."):
-            return f"id {id_!r} is not a safe filename"
-        if record.get(self.key) is None:
-            return f"parse returned no {self.key!r} value (FileSink(key={self.key!r}))"
-        return None
-
-    def append(self, record: dict) -> None:
-        if record.get("error") is not None:
-            return
-        self.probe(record)  # a sink called directly, without drain, checks here
-        id_ = str(record["id"])
-        # dot-prefix + .tmp never match existing_ids; uuid keeps concurrent duplicate-id writers
-        # from colliding on the temp name (last replace wins, both files complete)
-        tmp = self.dir / f".{id_}.{uuid.uuid4().hex[:6]}{self.ext}.tmp"
-        tmp.write_text(str(record[self.key]))
-        os.replace(tmp, self.dir / f"{id_}{self.ext}")  # atomic: no truncated files on crash
-        self.rows_written += 1
-
-    def flush(self) -> None:
-        pass  # write-through
 
 
 def as_sink(

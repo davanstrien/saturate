@@ -120,8 +120,9 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
   `fail_fast=32` (`pump()` and `through()`) holds early failures until the first success and
   raises `FatalTransportError` without writing them if the first 32 completed rows all fail
   (`fail_fast=0` or `retry_errors=True` disables it), and error rows still held by `fail_fast`
-  on a breaker `FatalTransportError` stay unwritten so a re-run retries them. (`FileSink` writes
-  no file on failure and retries next run.)
+  on a breaker `FatalTransportError` stay unwritten so a re-run retries them. (`FileSink`
+  accepts only `str` as UTF-8 or `bytes`/`bytearray`/`memoryview` as raw bytes — no implicit
+  `str()` conversion — writes no file on failure, and retries next run.)
 - **Reader rule (healing):** when `retry_errors=True` re-admits an error-only ID and succeeds,
   both records remain on disk and readers let `error IS NULL` win.
 - **No invalid successes:** raise in `parse` for an HTTP 200 whose body fails your workload's

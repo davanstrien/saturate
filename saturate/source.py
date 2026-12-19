@@ -20,7 +20,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
 from typing import Any, NoReturn, cast
 
-from saturate.sink import ParquetSink, Resumable
+from saturate.sink import ParquetSink, Resumable, sink_hooks
 from saturate.stats import Stats
 
 BYTE_FORMATS = ("B", "b", "c")  # memoryview formats whose items are single bytes
@@ -163,7 +163,7 @@ def skip_done(
     if hasattr(done, "existing_ids"):  # a sink, or anything else that can say what it holds
         sink = cast(Resumable, done)
         done = sink.existing_ids(retry_errors=retry_errors)
-        error_only = getattr(sink, "error_only_ids", set()) if not retry_errors else set()
+        error_only = sink_hooks(sink).error_only_ids() if not retry_errors else set()
     seen: set[str] = set()
     for id_, row in rows:
         if stats is not None:

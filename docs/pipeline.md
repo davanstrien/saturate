@@ -138,11 +138,13 @@ thread: a blocking `next()` cannot be interrupted, so a stopped run leaves it be
 holds up exit; an input left behind like that must not be reused (a resume uses a fresh input and
 the stored ids).
 
-**Output protocol.** A `typing.Protocol` with `existing_ids`, `append` and `flush`; the optional
-features (`probe`, `flush_interval_s`, `buffered_since`, `begin_run`, `write_telemetry`,
-`write_stats`, `write_marker`, `telemetry_every_ticks`) are read in one function, `sink_hooks()`. Two attributes the
-sink keeps, `rows_demoted` (rows a flush turned into error rows) and `error_only_ids` (set by
-`existing_ids()`), are read where they are used. No base class.
+**Output protocol.** A `typing.Protocol` with `existing_ids`, `append` and `flush`; all
+optional features (`probe`, `flush_interval_s`, `buffered_since`, `begin_run`,
+`write_telemetry`, `write_stats`, `write_marker`, `telemetry_every_ticks`, `rows_demoted`, and
+`error_only_ids`) are read in one function, `sink_hooks()`. A custom `probe()` rejects a single
+row by raising `ValueError`, `TypeError`, or `OverflowError` (translating backend-specific
+errors such as PyArrow exceptions inside `probe()`); any other exception aborts the run. No
+base class.
 
 **Known costs.** The reader and writer threads cost about 0.15 ms of CPU per row (thread
 wake-ups in both directions; about 4% of a core at 250 rows/s; throughput is unaffected). And on

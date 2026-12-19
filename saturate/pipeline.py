@@ -394,18 +394,18 @@ class _CycleDetected(Exception):
     pass
 
 
-def _snapshot_value(val: Any, memo: dict[int, Any], active: set[int]) -> Any:
+def _snapshot_value(val: Any, memo: dict[int, tuple[Any, Any]], active: set[int]) -> Any:
     if isinstance(val, (bytearray, memoryview)):
         oid = id(val)
         if oid in memo:
-            return memo[oid]
+            return memo[oid][1]
         snap = bytes(val) if isinstance(val, bytearray) else val.tobytes()
-        memo[oid] = snap
+        memo[oid] = (val, snap)  # retain original so Python cannot reuse id(val) mid-traversal
         return snap
     if isinstance(val, (dict, Mapping, list, tuple)):
         oid = id(val)
         if oid in memo:
-            return memo[oid]
+            return memo[oid][1]
         if oid in active:
             raise _CycleDetected
         active.add(oid)
@@ -435,38 +435,38 @@ def _snapshot_value(val: Any, memo: dict[int, Any], active: set[int]) -> Any:
                 res = tuple(items) if any(nv is not ov for nv, ov in zip(items, val, strict=True)) else val
         finally:
             active.discard(oid)
-        memo[oid] = res
+        memo[oid] = (val, res)
         return res
     return val
 
 
-def _snapshot_cyclic(val: Any, memo: dict[int, Any]) -> Any:
+def _snapshot_cyclic(val: Any, memo: dict[int, tuple[Any, Any]]) -> Any:
     """Fallback for cyclic containers: eagerly copies dicts/lists/tuples into detached snapshots."""
     if isinstance(val, (bytearray, memoryview)):
         oid = id(val)
         if oid in memo:
-            return memo[oid]
+            return memo[oid][1]
         snap = bytes(val) if isinstance(val, bytearray) else val.tobytes()
-        memo[oid] = snap
+        memo[oid] = (val, snap)
         return snap
     oid = id(val)
     if oid in memo:
-        return memo[oid]
+        return memo[oid][1]
     if isinstance(val, (dict, Mapping)):
         out_d: dict[Any, Any] = {}
-        memo[oid] = out_d
+        memo[oid] = (val, out_d)
         for k, v in val.items():
             out_d[k] = _snapshot_cyclic(v, memo)
         return out_d
     if isinstance(val, list):
         out_l: list[Any] = []
-        memo[oid] = out_l
+        memo[oid] = (val, out_l)
         for v in val:
             out_l.append(_snapshot_cyclic(v, memo))
         return out_l
     if isinstance(val, tuple):
         out_t = tuple(_snapshot_cyclic(v, memo) for v in val)
-        memo[oid] = out_t
+        memo[oid] = (val, out_t)
         return out_t
     return val
 

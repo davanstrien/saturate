@@ -480,3 +480,19 @@ def test_snapshot_buffers_handles_nested_lists_tuples_dags_and_cycles():
         cur_t = cur_t[0]
     assert cur_t[0] == b"t"
     assert cur_t[0] is cd_snap["again"]
+
+    # Lazy Mapping yielding ephemeral bytearrays must not suffer Python id() reuse mid-snapshot.
+    from collections.abc import Iterator, Mapping
+
+    class LazyBufs(Mapping[str, Any]):
+        def __getitem__(self, key: str) -> Any:
+            return bytearray(f"val-{key}".encode())
+
+        def __iter__(self) -> Iterator[str]:
+            return iter([f"k{i}" for i in range(64)])
+
+        def __len__(self) -> int:
+            return 64
+
+    lazy_snap = _snapshot_buffers({"lazy": LazyBufs()})
+    assert lazy_snap["lazy"] == {f"k{i}": f"val-k{i}".encode() for i in range(64)}

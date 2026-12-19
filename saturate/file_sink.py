@@ -79,45 +79,49 @@ class FileSink:
             if p.is_file() and not p.name.startswith(".") and p.name.endswith(self.ext) and p.name != self.ext
         }
 
-    def _validate(self, record: dict[str, Any]) -> tuple[str, str | None]:
-        """Validate record without copying binary buffers (used by probe() and append())."""
+    def _validate(self, record: dict[str, Any]) -> tuple[str, bytes | None, str | None]:
+        """Validate record without copying binary buffers; returns encoded UTF-8 bytes for `str`
+        so append() does not encode strings twice within the same call."""
         id_ = str(record["id"])
         if not id_ or id_ != Path(id_).name or "\\" in id_ or id_.startswith(".") or _has_control_chars(id_):
-            return id_, f"id {id_!r} is not a safe filename"
+            return id_, None, f"id {id_!r} is not a safe filename"
         try:
             # Check both UTF-8 validity (rejects lone surrogates) and POSIX filename byte budget
             # for the atomic temp file `.{id_}.{6-hex}{ext}.tmp`.
             tmp_len = len(f".{id_}.000000{self.ext}.tmp".encode())
         except UnicodeEncodeError:
-            return id_, f"id {id_!r} is not a safe filename (invalid UTF-8)"
+            return id_, None, f"id {id_!r} is not a safe filename (invalid UTF-8)"
         if tmp_len > _MAX_FILENAME_BYTES:
-            return id_, f"id {id_!r} is too long for a filename ({tmp_len} > {_MAX_FILENAME_BYTES} bytes)"
+            return (
+                id_,
+                None,
+                f"id {id_!r} is too long for a filename ({tmp_len} > {_MAX_FILENAME_BYTES} bytes)",
+            )
         if self.key not in record or record[self.key] is None:
-            return id_, f"parse returned no {self.key!r} value (FileSink(key={self.key!r}))"
+            return id_, None, f"parse returned no {self.key!r} value (FileSink(key={self.key!r}))"
         val = record[self.key]
         if isinstance(val, str):
             try:
-                val.encode("utf-8")
+                encoded = val.encode("utf-8")
             except UnicodeEncodeError as e:
-                return id_, f"{self.key!r} is not valid UTF-8: {e}"
-            return id_, None
+                return id_, None, f"{self.key!r} is not valid UTF-8: {e}"
+            return id_, encoded, None
         if isinstance(val, (bytes, bytearray)):
-            return id_, None
+            return id_, None, None
         if isinstance(val, memoryview):
             try:
                 _ = val.nbytes  # raises ValueError on a released view without copying bytes
             except (ValueError, BufferError, TypeError) as e:
-                return id_, f"{self.key!r} is not a readable memoryview: {e}"
-            return id_, None
+                return id_, None, f"{self.key!r} is not a readable memoryview: {e}"
+            return id_, None, None
         return (
             id_,
+            None,
             f"expected str or bytes for {self.key!r}, got {type(val).__name__} "
             "(convert to str or bytes in parse())",
         )
 
     def _to_bytes(self, val: Any) -> bytes:
-        if isinstance(val, str):
-            return val.encode("utf-8")
         if isinstance(val, bytes):
             return val
         if isinstance(val, bytearray):
@@ -132,7 +136,7 @@ class FileSink:
         runs again on the next run. The first rejections are logged. When the first FIRST_ROWS
         records are all rejected, the sink is misconfigured (a wrong `key=`, ids that are paths,
         wrong output type): probe raises RuntimeError, which stops the run."""
-        _, reason = self._validate(record)
+        _, _, reason = self._validate(record)
         if reason is None:
             self._accepted = True
             return
@@ -149,11 +153,11 @@ class FileSink:
     def append(self, record: dict[str, Any]) -> None:
         if record.get("error") is not None:
             return
-        id_, reason = self._validate(record)
+        id_, encoded, reason = self._validate(record)
         if reason is not None:
             self.probe(record)  # logs, enforces FIRST_ROWS, and raises ValueError/RuntimeError
             return
-        data = self._to_bytes(record[self.key])
+        data = encoded if encoded is not None else self._to_bytes(record[self.key])
         self._accepted = True
         # dot-prefix + .tmp never match existing_ids; uuid keeps concurrent duplicate-id writers
         # from colliding on the temp name (last replace wins, both files complete)

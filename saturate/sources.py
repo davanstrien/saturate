@@ -22,7 +22,8 @@ Needs `datasets` (the [hf] extra); the import is lazy so the core never pays.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from typing import Any, Literal
 
 from saturate.source import check_shard, content_id, rolling_map, shard_of
 
@@ -39,15 +40,21 @@ def _index_id_prefix(repo: str | None, revision: str | None, config: str | None,
     return ":".join(parts)
 
 
-def _row_id(ids: str | Callable, example: dict, row: dict | None, i: int, prefix: str) -> str:
+def _row_id(
+    ids: str | Callable[[dict[str, Any]], object],
+    example: Mapping[str, Any],
+    row: dict[str, Any] | None,
+    i: int,
+    prefix: str,
+) -> str:
     """The id of example `i` under the `ids` strategy. `row` (the yielded row) is needed only
     for ids="content"."""
     if callable(ids):
-        rid = ids(example)
+        rid = ids(example if isinstance(example, dict) else dict(example))
     elif ids == "index":
         rid = f"{prefix}:{i:09d}"
     elif ids == "content":
-        rid = content_id(row if row is not None else example)
+        rid = content_id(row if row is not None else dict(example))
     else:
         rid = example[ids]
     if rid is None or str(rid) == "":
@@ -59,7 +66,7 @@ def _row_id(ids: str | Callable, example: dict, row: dict | None, i: int, prefix
 
 
 def dataset_rows(
-    dataset,
+    dataset: str | Iterable[Mapping[str, Any]],
     config: str | None = None,
     split: str = "train",
     *,
@@ -67,10 +74,10 @@ def dataset_rows(
     limit: int | None = None,
     streaming: bool = True,
     revision: str | None = None,
-    ids: str | Callable = "index",
+    ids: str | Callable[[dict[str, Any]], object] = "index",
     token: str | None = None,
     shard: tuple[int, int] | None = None,
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """Rows from a Hub dataset (repo id) or an already-loaded
     Dataset/IterableDataset object (pass your own for custom loading; tests do).
     `revision` and `token` apply only to repo-id loading — passing them with an
@@ -148,9 +155,10 @@ def dataset_rows(
         # example, so no pushdown there. An object passed in without
         # select_columns is iterated whole.
         keep = set(columns) | ({ids} if ids not in ("index", "content") else set())
-        if keep and hasattr(dataset, "select_columns"):
+        select_columns = getattr(dataset, "select_columns", None)
+        if keep and callable(select_columns):
             try:
-                dataset = dataset.select_columns(sorted(keep))
+                dataset = select_columns(sorted(keep))
             except Exception:
                 pass  # unknown names surface naturally at first iteration
     # Decoding only this shard's examples needs the id before the decode (an index or a
@@ -161,7 +169,7 @@ def dataset_rows(
         and repo is not None
         and not callable(ids)
         and ids != "content"
-        and dataset.features is not None
+        and getattr(dataset, "features", None) is not None
     ):
         from datasets import Dataset
 
@@ -174,13 +182,13 @@ def dataset_rows(
 
 
 def _iter_dataset(
-    dataset: Iterable[dict],
-    ids: str | Callable,
+    dataset: Iterable[Mapping[str, Any]],
+    ids: str | Callable[[dict[str, Any]], object],
     columns: list[str] | None,
     limit: int | None,
     prefix: str,
     shard: tuple[int, int] | None,
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """(id, row) for each example as `dataset` yields it, keeping only shard `shard`'s rows."""
     for i, ex in enumerate(dataset):
         if limit is not None and i >= limit:
@@ -220,14 +228,14 @@ def _iter_decoding_late(
 def bucket_rows(
     pattern: str,
     *,
-    ids: str | Callable = "path",
+    ids: Literal["path"] | Callable[[str], object] = "path",
     root: str | None = None,
-    skip: set[str] | None = None,
+    skip: Collection[str] | None = None,
     limit: int | None = None,
     read: bool = True,
     prefetch: int = 8,
     shard: tuple[int, int] | None = None,
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """Objects matching an fsspec glob -> (id, {"path", "bytes"}) — the raw-object
     input shape (an input dir of images, scans, PDFs...). Works on any fsspec
     URI: hf://buckets/org/name/scans/**/*.png, s3://..., or a local directory

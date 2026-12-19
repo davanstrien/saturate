@@ -19,7 +19,8 @@ import logging
 import statistics
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping
+from typing import Any, Literal
 
 import anyio
 
@@ -48,10 +49,10 @@ class Done:
     """One completed row: out is the parse result on success, None on error."""
 
     id: str
-    row: dict
-    out: dict | None
+    row: dict[str, Any]
+    out: dict[str, Any] | None
     error: str | None
-    usage: dict = dataclasses.field(default_factory=dict)
+    usage: dict[str, Any] = dataclasses.field(default_factory=dict)
     finish_reasons: tuple[str, ...] = ()
 
 
@@ -74,7 +75,7 @@ class _Slot:
     async def __aenter__(self) -> None:
         await self.acquire()
 
-    async def __aexit__(self, *exc):
+    async def __aexit__(self, *exc: object) -> None:
         self.release()
 
     async def acquire(self) -> None:
@@ -267,7 +268,7 @@ class AdaptiveLimiter:
         self._task = asyncio.create_task(self._loop())
         return self
 
-    async def __aexit__(self, *exc):
+    async def __aexit__(self, *exc: object) -> None:
         if self._task is None:
             return
         self._closing = True
@@ -441,12 +442,12 @@ class AdaptiveClient:
         self,
         endpoint: str,
         window: Fixed | Auto | None = None,
-        headers: dict | None = None,
+        headers: Mapping[str, str] | None = None,
         read_timeout: float | None = 1800.0,
-        signal_source: str = "auto",
+        signal_source: Literal["auto", "none"] = "auto",
         on_tick: Callable[[Tick], None] | None = None,
         retry_budget_s: float | None = None,
-        timeouts: dict[str, float | None] | None = None,
+        timeouts: Mapping[str, float | None] | None = None,
         proxy: str | bool | None = None,
     ):
         self.base = endpoint.rstrip("/")
@@ -516,7 +517,7 @@ class AdaptiveClient:
                 f"starting at {controller.initial}"
             )
 
-    async def __aexit__(self, *exc):
+    async def __aexit__(self, *exc: object) -> None:
         try:
             await self.limiter.__aexit__(*exc)  # may re-raise a crashed tick loop
         finally:
@@ -528,10 +529,10 @@ class AdaptiveClient:
 
     async def post(
         self,
-        request: Request | dict,
+        request: Request | dict[str, Any],
         route: str = "/chat/completions",
         on_admit: Callable[[], None] | None = None,
-    ) -> tuple[dict | None, str | None]:
+    ) -> tuple[dict[str, Any] | None, str | None]:
         """`on_admit` fires once the request holds a window slot (through() releases its
         prepared-body bound there: from then on the body is in flight, not waiting)."""
         req = coerce_request(request, route)

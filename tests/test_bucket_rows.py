@@ -86,7 +86,7 @@ def test_limit_zero_and_negative_select_nothing(tmp_path):
 def test_unsupported_ids_string_raises(tmp_path):
     root = make_tree(tmp_path)
     with pytest.raises(ValueError, match="path.*or a callable"):
-        list(bucket_rows(f"{root}/**/*.png", ids="content"))
+        list(bucket_rows(f"{root}/**/*.png", ids="content"))  # ty: ignore[invalid-argument-type]
 
 
 def test_bracket_glob_gets_root_relative_ids(tmp_path):

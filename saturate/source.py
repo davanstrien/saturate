@@ -18,7 +18,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
-from typing import NoReturn, cast
+from typing import Any, NoReturn, cast
 
 from saturate.sink import ParquetSink, Resumable
 from saturate.stats import Stats
@@ -101,11 +101,11 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
 
 
 def normalize(
-    rows: Iterable,
+    rows: Iterable[dict[str, Any] | tuple[object, dict[str, Any]]],
     id_key: str | None = None,
     id_keys: list[str] | None = None,
-    id_fn: Callable[[dict], object] | None = None,
-) -> Iterator[tuple[str, dict]]:
+    id_fn: Callable[[dict[str, Any]], object] | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yield (id, row) lazily. Pass (id, row) tuples or dicts; dicts get an id
     from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`).
     Ids are converted to strings; None and the empty string are refused."""
@@ -117,15 +117,23 @@ def normalize(
                     "pairs that already carry an id; drop id_key/id_fn or pass dicts"
                 )
             id_, row = item
+            if not isinstance(row, dict):
+                raise TypeError(f"row in (id, row) tuple must be dict, got {type(row).__name__}")
             if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
                 raise ValueError(f"row id is {id_!r}: every row needs a non-empty id")
             yield str(id_), row
         elif isinstance(item, dict):
-            if id_fn is not None or id_key is not None:
-                id_ = id_fn(item) if id_fn is not None else item[id_key]
+            if id_fn is not None:
+                id_ = id_fn(item)
                 if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
-                    source = "id_fn" if id_fn is not None else f"id_key={id_key!r}"
-                    raise ValueError(f"row id is {id_!r} (from {source}): every row needs a non-empty id")
+                    raise ValueError(f"row id is {id_!r} (from id_fn): every row needs a non-empty id")
+                yield str(id_), item
+            elif id_key is not None:
+                id_ = item[id_key]
+                if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
+                    raise ValueError(
+                        f"row id is {id_!r} (from id_key={id_key!r}): every row needs a non-empty id"
+                    )
                 yield str(id_), item
             else:
                 yield content_id(item, id_keys), item
@@ -137,11 +145,11 @@ stream = normalize  # the README-facing name
 
 
 def skip_done(
-    rows: Iterable[tuple[str, dict]],
+    rows: Iterable[tuple[str, dict[str, Any]]],
     done: Collection[str] | Resumable | str,
     retry_errors: bool = False,
     stats: Stats | None = None,
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """Exact resume filter + within-run dedup (first admission wins).
 
     `done` may be: a set of ids, a sink/object with existing_ids(), or an
@@ -198,17 +206,19 @@ def rolling_map(items: Iterable, fn: Callable, executor: Executor, window: int) 
             fut.cancel()
 
 
-def _apply_to_row(fn: Callable[[dict], dict], item: tuple[str, dict]) -> tuple[str, dict]:
+def _apply_to_row(
+    fn: Callable[[dict[str, Any]], dict[str, Any]], item: tuple[str, dict[str, Any]]
+) -> tuple[str, dict[str, Any]]:
     id_, row = item
     return id_, fn(row)
 
 
 def prepare_ahead(
-    rows: Iterable[tuple[str, dict]],
-    fn: Callable[[dict], dict],
+    rows: Iterable[tuple[str, dict[str, Any]]],
+    fn: Callable[[dict[str, Any]], dict[str, Any]],
     workers: int = 4,
     executor: Executor | None = None,
-) -> Iterator[tuple[str, dict]]:
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """(id, row) -> (id, fn(row)) computed ahead of the consumer on `executor`, order
     preserved, at most `workers` calls in flight. The default executor is a
     `ThreadPoolExecutor(workers)` owned by the iterator; pass your own (a

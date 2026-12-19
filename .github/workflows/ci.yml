@@ -113,6 +113,7 @@ jobs:
           cd "$dist"  # the checkout must not shadow the installed package
           cat > consumer.py <<'PY'
           from pathlib import Path
+          from types import MappingProxyType
           from typing import Any, assert_type
           from saturate import (
               AdaptiveClient,
@@ -122,36 +123,65 @@ jobs:
               ParquetSink,
               Request,
               Stats,
+              bucket_rows,
+              dataset_rows,
               existing_ids,
               make_json_request,
               make_multipart_request,
               pump,
               read_output,
+              stream,
               through,
           )
+          from saturate.sink import drain as sink_drain
+          from saturate.sink import not_a_real_export  # type: ignore[attr-defined]
 
+          _ = sink_drain
+          _ = not_a_real_export
           out = Path("out")
-          stats = pump([], lambda row: row, lambda body: body, "url", out)
+          stats = pump(
+              [],
+              lambda row: row,
+              lambda body: body,
+              "url",
+              out,
+              headers=MappingProxyType({"Authorization": "Bearer test"}),
+              signal_source="none",
+              timeouts=MappingProxyType({"connect": 5.0, "write": None}),
+          )
           assert_type(stats, Stats)
           assert_type(stats.rows_processed, int)
           assert_type(existing_ids(out), set[str])
           read_output(out)
-          ParquetSink(out)
+          sink = ParquetSink(out, create=False)
+          assert_type(sink.error_only_ids, set[str])
           req_j = make_json_request("/chat/completions", {"model": "m"})
           req_m = make_multipart_request("/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", b"")})
           assert_type(req_j, Request)
           assert_type(req_m, Request)
+          dataset_rows("org/ds", ids=lambda ex: ex["id"])
+          bucket_rows("*.png", ids=lambda path: path, skip=frozenset({"a.png"}))
           pump([], lambda row: req_j, lambda row, body: body, "url", FileSink(Path("files")))
           pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]
+          pump([1], lambda row: row, lambda body: body, "url", out)  # type: ignore[list-item]
+          stream([(1, 1)])  # type: ignore[list-item]
+          Request("oops", "/chat/completions")  # type: ignore[arg-type]
+          bucket_rows("*.png", ids="index")  # type: ignore[arg-type]
+          dataset_rows(123)  # type: ignore[arg-type]
 
 
           async def check_async() -> None:
               async with AdaptiveLimiter() as limiter:
                   assert_type(limiter, AdaptiveLimiter)
-              async with AdaptiveClient("http://localhost:8000") as client:
+              async with AdaptiveClient(
+                  "http://localhost:8000",
+                  headers=MappingProxyType({"X-Test": "1"}),
+                  signal_source="none",
+                  timeouts=MappingProxyType({"write": None}),
+              ) as client:
                   assert_type(client, AdaptiveClient)
                   body, err = await client.post(req_j)
-                  assert_type(body, dict[Any, Any] | None)
+                  assert_type(body, dict[str, Any] | None)
                   assert_type(err, str | None)
                   async with through(client, [], lambda row: row, lambda row, b: b) as results:
                       async for done in results:
@@ -160,7 +190,7 @@ jobs:
           cat > pyrightconfig.json <<'JSON'
           {"typeCheckingMode": "standard", "reportUnnecessaryTypeIgnoreComment": "error"}
           JSON
-          uv run --isolated --no-project --with ./saturate-*.whl --with mypy==1.15.0 \
+          uv run --isolated --no-project --with ./saturate-*.whl --with mypy==2.5.0 \
             mypy --warn-unused-ignores consumer.py
           uv run --isolated --no-project --with ./saturate-*.whl --with basedpyright==1.40.2 \
             basedpyright consumer.py
@@ -193,5 +223,5 @@ jobs:
       - run: uv python install 3.10
       - run: >-
           uv run --isolated --no-project --python 3.10 --with pyarrow==21.0.0 --with "numpy<2.3"
-          --with fsspec==2024.3.0 --with aiohttp==3.14.4 --with anyio==4.16.0 --with pytest --with "hypothesis>=6.100" --with-editable .
+          --with fsspec==2024.3.0 --with aiohttp==3.14.4 --with multidict==6.0.0 --with anyio==4.16.0 --with pytest --with "hypothesis>=6.100" --with-editable .
           pytest tests -q --ignore=tests/test_sources.py --ignore=tests/test_bucket_rows.py -k "not test_hf_"

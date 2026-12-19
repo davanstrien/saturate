@@ -21,6 +21,7 @@ import random
 import re
 import time
 from collections.abc import Callable
+from typing import Any, Literal
 
 from saturate.http import HttpClient, Reply, TransportError, multipart, resendable
 
@@ -56,24 +57,24 @@ class FatalTransportError(RuntimeError):
 class Request:
     """Typed request union: json XOR multipart, discriminated by `kind`."""
 
-    kind: str  # "json" | "multipart"
+    kind: Literal["json", "multipart"]
     route: str
-    json: dict | None = None
-    data: dict | None = None
-    files: dict | None = None
+    json: dict[str, Any] | None = None
+    data: dict[str, Any] | None = None
+    files: dict[str, Any] | None = None
 
 
-def make_json_request(route: str, json: dict) -> Request:
+def make_json_request(route: str, json: dict[str, Any]) -> Request:
     """Build a JSON POST request to `route`."""
     return Request(kind="json", route=route, json=json)
 
 
-def make_multipart_request(route: str, data: dict, files: dict) -> Request:
+def make_multipart_request(route: str, data: dict[str, Any], files: dict[str, Any]) -> Request:
     """Build a multipart POST request to `route`."""
     return Request(kind="multipart", route=route, data=data, files=files)
 
 
-def coerce_request(payload: Request | dict, route: str) -> Request:
+def coerce_request(payload: Request | dict[str, Any], route: str) -> Request:
     """Accept a plain dict from to_request (POC recipes) as a json request."""
     if isinstance(payload, Request):
         return payload

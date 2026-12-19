@@ -1448,6 +1448,9 @@ def test_drain_closes_the_results_stream_when_the_sink_fails(tmp_path):
             closed.append(True)
 
     class Broken:
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
         def append(self, rec):
             raise OSError("disk full")
 
@@ -2161,3 +2164,12 @@ def test_empty_string_error_is_treated_as_failed_not_done(tmp_path):
     assert fresh.existing_ids() == {"e1"}
     assert fresh.existing_ids(retry_errors=True) == set()
     assert fresh.error_only_ids == {"e1"}
+
+
+def test_parquet_sink_error_only_ids_initialized_before_existing_ids(tmp_path):
+    """error_only_ids is always initialized at construction, even with create=False."""
+    from saturate import ParquetSink
+
+    sink = ParquetSink(tmp_path / "missing", create=False)
+    assert sink.error_only_ids == set()
+    assert not (tmp_path / "missing").exists()

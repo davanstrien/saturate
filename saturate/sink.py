@@ -21,7 +21,10 @@ import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from saturate.writer import drain as drain
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -69,7 +72,7 @@ class Sink(Resumable, Protocol):
     write_telemetry, write_stats, write_marker and two settings) are read in one place,
     saturate.writer.sink_hooks()."""
 
-    def append(self, record: dict, /) -> None: ...
+    def append(self, record: dict[str, Any], /) -> None: ...
 
     def flush(self) -> None: ...
 
@@ -160,7 +163,8 @@ class ParquetSink:
             else (LOCAL_FLUSH_INTERVAL_S if local else REMOTE_FLUSH_INTERVAL_S)
         )
         self.read_workers = read_workers  # resume read concurrency; 1 = sequential
-        self._buf: list[dict] = []
+        self.error_only_ids: set[str] = set()
+        self._buf: list[dict[str, Any]] = []
         self._buf_since: float | None = None  # monotonic time of the oldest buffered row
         # declared mode: an immutable schema every part is cast to — the only fully
         # schema-stable option for arbitrary parse output. Must carry contract-typed id + error.
@@ -860,16 +864,18 @@ def as_sink(
     return output
 
 
-def __getattr__(name: str):
-    """drain() lives in saturate.writer, next to the writer thread; it is importable from here too."""
-    if name == "drain":
-        from saturate.writer import drain
+if not TYPE_CHECKING:
 
-        return drain
-    raise AttributeError(f"module 'saturate.sink' has no attribute {name!r}")
+    def __getattr__(name: str):
+        """drain() lives in saturate.writer, next to the writer thread; it is importable from here too."""
+        if name == "drain":
+            from saturate.writer import drain
+
+            return drain
+        raise AttributeError(f"module 'saturate.sink' has no attribute {name!r}")
 
 
-def read_output(out_uri: str | Path) -> Iterator[tuple[str, dict]]:
+def read_output(out_uri: str | Path) -> Iterator[tuple[str, dict[str, Any]]]:
     """Read a saturate output dir back as an (id, row) source, applying the
     CONTRACT §4 reader rule: the error-IS-NULL record wins; error-only ids
     are skipped. Holds every successful id -> record in memory before it yields

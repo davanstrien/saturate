@@ -31,8 +31,8 @@ out/
   back to two separate fsspec writes; any uncovered part is scanned on resume.
 - **Loaders:** `datasets` and PyArrow skip `__*` directories automatically, reading the parts
   raw (including error rows and duplicate rows from retries; for an `hf://datasets` subdir use
-  `load_dataset("org/repo", data_dir="data")`). `read_output()` applies the reader rule (§4)
-  across every column; it loads all successful rows into RAM before yielding (~1M-row comfort)
+  `load_dataset("org/repo", data_dir="data")`). `read_output()` reads every column and applies
+  the reader rule (§4); it loads all successful rows into RAM before yielding (~1M-row comfort)
   and logs/skips unreadable parts.
 
 ### Columns and schema
@@ -55,9 +55,11 @@ out/
   seen only as `null` or empty lists are omitted from early parts until typed). Once a column or
   struct field is pinned, every later part carries the full pinned schema (absent values as
   typed nulls) and never changes its type; new struct keys extend the struct from that part on.
-  Readers doing strict schema unions must therefore expect nullable user columns. Because
-  `pq.read_table` takes the first part's schema (and `load_dataset` fails if later parts add
-  columns), read multi-part dynamic outputs with `read_output()`,
+  Readers doing strict schema unions must therefore expect nullable user columns. Every part is
+  type-compatible with every other (`pq.read_table` and `pyarrow.dataset` never fail on a type
+  mismatch), though `pq.read_table` takes the first part's schema and silently drops columns
+  introduced in later parts (and `load_dataset` fails if later parts add columns). Read
+  multi-part dynamic outputs with `read_output()`,
   `ds.dataset(dir, schema=pa.unify_schemas([pq.read_schema(p) for p in parts]))`, or DuckDB
   `union_by_name`.
 
@@ -75,8 +77,8 @@ index is equally conformant):
 - **`dataset_rows` index IDs:** `{repo}[@{revision}]:{config}:{split}:{i:09d}` (`revision` is
   included only when pinned — an unpinned run follows the branch and trusts rows were not
   reordered, while a new pin re-runs every row; `config` is what the dataset reports, so
-  omitting it equals naming the default; preloaded datasets use `{config}:{split}` or
-  `{split}`).
+  omitting it equals naming the default; preloaded datasets use `{config}:{split}:{i:09d}` or
+  `{split}:{i:09d}`).
 - **`bucket_rows` path IDs:** fsspec path without scheme (absolute path for local files, or
   relative to `root=`); the glob does not enter the ID, so widening a glob keeps existing IDs.
 - **Sharding (`shard=(r, K)`):**
@@ -85,8 +87,9 @@ index is equally conformant):
 shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") % K
 ```
 
-  Depends only on `id` (disjoint, order-independent, safe when `K` changes between runs because
-  resume keys on `id` across the whole output). `pump()` applies the rule to whatever input it
+  A shard of rank `r` keeps only rows with `shard_of(id, K) == r` (disjoint, covering,
+  order-independent, and safe when `K` changes between runs because resume keys on `id` across
+  the whole output). `pump()` applies the rule to whatever input it
   is given: input already split by `shard_of` passes through whole, whereas input split by any
   other rule (e.g. position) silently drops rows and belongs in its own output without `shard`.
   Passing `shard=` to `bucket_rows` skips fetching other shards; passing it to `dataset_rows`
@@ -99,7 +102,7 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
 ## 3. Resume semantics
 
 - **Exact anti-join on `id`:** rows with an existing durable record are skipped; within-run
-  duplicate IDs are admitted once (`rows_deduped`).
+  duplicate IDs are admitted once, and repeats are skipped and counted in `rows_deduped`.
 - **Manifest-first scan:** reads manifest sidecars concurrently for existing parts (order-independent;
   orphan sidecars whose part is absent are ignored with a warning), scans any part missing its
   sidecar, and skips unreadable files (≤ one flush — `flush_every` rows — of rework, never a
@@ -156,7 +159,7 @@ controller tick (~2 s), rewritten periodically (interval =
 | `input_bound` | `true` when `bound_by` is `source`, `prep`, or `sink` with `inflight < 0.5 * limit` |
 | `tok_s` | delivered tokens/sec this tick |
 | `kv` / `hits` / `preempts` | KV-cache utilization · prefix-cache hit rate · scheduler preemptions (when exposed) |
-| `reason` | controller decision (`hold`, `trial:up`, `trial:down`, `revert`, `cut:*`, `hold:*`; `hold` for `Fixed`; custom controller's `last_reason`; the value set is not frozen — treat unknown values as hold) |
+| `reason` | controller decision (`hold`, `trial:up`, `trial:down`, `revert`, `cut:*` e.g. `cut:bp`/`cut:kv`/`cut:stall`/`cut:queue`, `hold:*`; `hold` for `Fixed`; custom controller's `last_reason`; the value set is not frozen — treat unknown values as hold) |
 | `latency_s` | p50 duration of recent successful attempts alone (`null` before first success) |
 | `bound_by` | bottleneck verdict (`dt` = actual tick duration in seconds), first matching wins: (1) largest of `source_s`, `prep_s / max(1, prep_workers)`, `sink_s` (tie order: `source`, `prep`, `sink`) when `>= 0.25 * dt` and `inflight < 0.5 * limit`; (2) `prep` when `prep_workers == 0` and `prep_s >= 0.5 * dt`; (3) `loop` when `loop_lag_s >= 0.5 * dt`; (4) `engine` when window full or admission wait `> source_s + prep_s`; else `null` |
 | `source_s` / `prep_s` | seconds in source iterator / `to_request` (`prep_s` summed across prepare workers) |
@@ -166,7 +169,7 @@ controller tick (~2 s), rewritten periodically (interval =
 
 ## 7. Agent stdout / stderr
 
-When any variable in `saturate.AGENT_ENV_VARS` is non-empty after stripping (e.g. `AI_AGENT=1`,
+When any variable in `saturate.AGENT_ENV_VARS` is non-empty after stripping (e.g. `AI_AGENT`,
 `AGENT`, `CLAUDECODE`, `CODEX_SANDBOX`, `CODEX_CI`, `CURSOR_AGENT`; any non-empty value enables
 it — there is no off-switch once set), **stdout emits exactly one line**: the run's `Stats` JSON
 (unless the caller attaches a logging handler to stdout). All human logs and hints go to stderr
@@ -185,17 +188,20 @@ classes summing to `rows_failed`).
 
 - **No output ordering** and **no deduplication beyond `id`**.
 - **One request per row** (rollouts/trajectories are a different primitive).
-- **No dollar figures:** only measured tokens and latencies are recorded.
+- **No dollar figures:** cost-like values are measured tokens and latencies only, never guessed
+  prices.
 - **No automatic schema migration:** without a declared schema, a pinned column type never moves
   and is reloaded from the newest readable part on resume. Same-kind values that fit are cast
   (`int` → `double` or `int32`, `[1]` → `list<double>`, struct missing a pinned field; new
   struct fields extend the struct); incompatible values or overflows (`float` → `int`, `int` →
-  `string`, `int` overflow) become error rows at flush and never reshape the pin. Concurrent
-  shards with a dynamic schema each pin from their own first rows and can disagree — pass
-  `schema=` for multi-shard runs.
+  `string`, `int` overflow) become error rows at flush and never reshape the pin (only rows
+  written as successes shape the pin — a demoted error row introduces no new column or field
+  type). Concurrent shards with a dynamic schema each pin from their own first rows and can
+  disagree — pass `schema=` for multi-shard runs.
 
 *Pre-0.3 compatibility:* 0.3 changed `dataset_rows`/`bucket_rows` ID formats and moved sidecars
 under `__saturate/`. 0.3 does not resume 0.2 `dataset_rows`/`bucket_rows` outputs (their rows
-run again), and pre-fix dirs with null-typed fields on disk can still fail whole-folder reads.
+run again), and outputs written before null-typed fields were omitted from parts can still fail
+whole-folder reads.
 Resume still reads legacy `_manifest/` sidecars, but move pre-0.3 `_manifest/`, `completions/`,
 and root telemetry under `__saturate/` before loading with `datasets` or PyArrow.

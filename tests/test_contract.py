@@ -948,11 +948,11 @@ def test_any_2xx_is_a_success(stub, tmp_path, no_retries):
     "status, page",
     [
         (200, b"<html>down for maintenance</html>"),
-        (200, b"[1, 2]"),  # JSON, but not an object
-        (204, b""),
+        (200, b"not-json"),
+        (200, b""),
     ],
 )
-def test_a_2xx_without_a_json_object_is_a_server_error_not_a_success(stub, no_retries, status, page):
+def test_a_2xx_without_valid_json_is_a_server_error_not_a_success(stub, no_retries, status, page):
     stub.status_for = lambda request: status
     stub.raw_for = lambda request: page
     ticks: list[Tick] = []
@@ -961,12 +961,12 @@ def test_a_2xx_without_a_json_object_is_a_server_error_not_a_success(stub, no_re
         async with AdaptiveClient(
             stub.endpoint, window=Fixed(1), signal_source="none", on_tick=ticks.append
         ) as client:
-            got = await client.post(default_to_request({"text": "hi"}))
+            got = await client.send(default_to_request({"text": "hi"}))
             await until(lambda: len(ticks) >= 3, "three ticks")
             return got
 
-    body, err = run_checked(go)
-    assert body is None and err is not None and not err.startswith("client:"), err
+    resp, failure = run_checked(go)
+    assert resp is None and failure is not None and not failure.message.startswith("client:"), failure
     assert sum(t["ok"] for t in ticks) == 0  # the controller never heard a success
 
 

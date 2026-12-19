@@ -21,6 +21,7 @@ class _Resp:
         self.status_code = status_code
         self.headers = headers or {}
         self.text = "nope"
+        self.body = b"nope"
 
 
 class _Observed(list):
@@ -76,7 +77,7 @@ def test_retry_after_capped_by_budget(monkeypatch):
     monkeypatch.setattr(transport, "RETRY_BUDGET_S", 0.2)
     client = _Client(_Resp(429, {"retry-after": "3600"}))
     t0 = time.monotonic()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -85,7 +86,7 @@ def test_retry_after_capped_by_budget(monkeypatch):
             _Observed(),
         )
     )
-    assert body is None and err is not None and "429" in err
+    assert resp is None and fail is not None and "429" in fail.message
     assert time.monotonic() - t0 < 2.0  # not the header's 3600s
     assert client.posts == 1  # fails fast instead of sleeping out the budget
 
@@ -106,7 +107,7 @@ def test_finite_budget_fails_fast_when_retry_after_exceeds_budget(monkeypatch, h
 
     monkeypatch.setattr(transport.asyncio, "sleep", record)
     client = _Client(_Resp(429, {"retry-after": header}))
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -116,9 +117,9 @@ def test_finite_budget_fails_fast_when_retry_after_exceeds_budget(monkeypatch, h
             budget_s=3600.0,
         )
     )
-    assert body is None and err is not None
-    assert "exceeds remaining budget" in err and "after retries" not in err
-    assert error_class(err) == "http 429"
+    assert resp is None and fail is not None
+    assert "exceeds remaining budget" in fail.message and "after retries" not in fail.message
+    assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 1
     assert waits == []
 
@@ -129,7 +130,7 @@ def test_finite_budget_fails_fast_real_sleep():
     immediately instead of sleeping for 10 seconds."""
     client = _Client(_Resp(429, {"retry-after": "86401"}))
     t0 = time.monotonic()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -139,9 +140,9 @@ def test_finite_budget_fails_fast_real_sleep():
             budget_s=10.0,
         )
     )
-    assert body is None and err is not None
-    assert "Retry-After 86401s exceeds remaining budget" in err
-    assert error_class(err) == "http 429"
+    assert resp is None and fail is not None
+    assert "Retry-After 86401s exceeds remaining budget" in fail.message
+    assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 1
     assert time.monotonic() - t0 < 5.0  # did not sleep out the 10 s budget
 
@@ -168,7 +169,7 @@ def test_inf_budget_fails_fast_on_excessive_retry_after(monkeypatch, header):
     client = _Client(_Resp(429, {"retry-after": header}))
     breaker = Breaker()
     observed = _Observed()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -178,9 +179,9 @@ def test_inf_budget_fails_fast_on_excessive_retry_after(monkeypatch, header):
             budget_s=math.inf,
         )
     )
-    assert body is None and err is not None
-    assert "86400s limit" in err and "after retries" not in err
-    assert error_class(err) == "http 429"
+    assert resp is None and fail is not None
+    assert "86400s limit" in fail.message and "after retries" not in fail.message
+    assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 1
     assert waits == []
     assert observed.pressure == 0
@@ -200,7 +201,7 @@ def test_inf_budget_retry_after_boundary_keeps_jitter(monkeypatch):
     monkeypatch.setattr(transport.asyncio, "sleep", record)
 
     hourly = _SeqClient([_Resp(429, {"retry-after": "3600"}), _Ok(200)])
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, hourly),
             "http://x",
@@ -210,13 +211,13 @@ def test_inf_budget_retry_after_boundary_keeps_jitter(monkeypatch):
             budget_s=math.inf,
         )
     )
-    assert err is None and body == {"ok": True}
+    assert fail is None and resp is not None and resp.body == {"ok": True}
     assert hourly.posts == 2 and len(waits) == 1 and 3600.0 <= waits[0] <= 4320.0
 
     waits.clear()
     cap = transport.MAX_RETRY_WAIT_S
     at_cap = _Client(_Resp(429, {"retry-after": str(cap)}))
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, at_cap),
             "http://x",
@@ -226,14 +227,14 @@ def test_inf_budget_retry_after_boundary_keeps_jitter(monkeypatch):
             budget_s=math.inf,
         )
     )
-    assert body is None and err is not None and "429" in err
+    assert resp is None and fail is not None and "429" in fail.message
     assert at_cap.posts == 5 and len(waits) == 4
     assert all(cap <= w <= cap * 1.2 for w in waits)
     assert len(set(waits)) > 1  # upward jitter is preserved at the boundary
 
     waits.clear()
     over_cap = _Client(_Resp(429, {"retry-after": str(cap + 0.1)}))
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, over_cap),
             "http://x",
@@ -243,8 +244,8 @@ def test_inf_budget_retry_after_boundary_keeps_jitter(monkeypatch):
             budget_s=math.inf,
         )
     )
-    assert body is None and err is not None and "86400s limit" in err
-    assert error_class(err) == "http 429"
+    assert resp is None and fail is not None and "86400s limit" in fail.message
+    assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert over_cap.posts == 1 and waits == []
 
 
@@ -262,7 +263,7 @@ def test_inf_budget_excessive_retry_after_on_later_attempt_preserves_first_error
     client = _SeqClient([_Resp(500), _Resp(429, {"retry-after": "172800"})])
     breaker = Breaker()
     observed = _Observed()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -272,9 +273,9 @@ def test_inf_budget_excessive_retry_after_on_later_attempt_preserves_first_error
             budget_s=math.inf,
         )
     )
-    assert body is None and err is not None
-    assert "86400s limit" in err and "(first attempt: http 500" in err
-    assert error_class(err) == "http 429"
+    assert resp is None and fail is not None
+    assert "86400s limit" in fail.message and "(first attempt: http 500" in fail.message
+    assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 2 and len(waits) == 1
     assert sum(a.retry for a in observed) == 1
     assert observed.pressure == 1
@@ -293,7 +294,7 @@ def test_finite_large_budget_is_not_capped_by_max_retry_wait(monkeypatch):
     monkeypatch.setattr(transport.asyncio, "sleep", record)
 
     client = _SeqClient([_Resp(429, {"retry-after": "100000"}), _Ok(200)])
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -303,7 +304,7 @@ def test_finite_large_budget_is_not_capped_by_max_retry_wait(monkeypatch):
             budget_s=200000.0,
         )
     )
-    assert err is None and body == {"ok": True}
+    assert fail is None and resp is not None and resp.body == {"ok": True}
     assert client.posts == 2
     assert len(waits) == 1 and 100000.0 <= waits[0] <= 120000.0
 
@@ -327,9 +328,9 @@ def test_inf_budget_overflowing_retry_after_does_not_hang_real_sleep():
             timeout=1.0,
         )
 
-    body, err = asyncio.run(go())
-    assert body is None and err is not None and "Retry-After inf exceeds 86400s limit" in err
-    assert error_class(err) == "http 429"
+    resp, fail = asyncio.run(go())
+    assert resp is None and fail is not None and "Retry-After inf exceeds 86400s limit" in fail.message
+    assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 1
 
 
@@ -343,7 +344,7 @@ def test_inf_budget_still_retries_reasonable_retry_after_and_backoff(monkeypatch
 
     monkeypatch.setattr(transport.asyncio, "sleep", record)
     client = _SeqClient([_Resp(429, {"retry-after": "10"}), _Resp(500), _Ok(200)])
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -353,7 +354,7 @@ def test_inf_budget_still_retries_reasonable_retry_after_and_backoff(monkeypatch
             budget_s=math.inf,
         )
     )
-    assert err is None and body == {"ok": True}
+    assert fail is None and resp is not None and resp.body == {"ok": True}
     assert client.posts == 3
     assert len(waits) == 2
     assert 10.0 <= waits[0] <= 12.0
@@ -371,7 +372,7 @@ def test_retry_attempts_get_budget_capped_timeouts(monkeypatch):
     # 1 s budget and leave no retry to inspect (a slow runner can take that long)
     monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.01)
     client = _Client(_Resp(500))
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -380,7 +381,7 @@ def test_retry_attempts_get_budget_capped_timeouts(monkeypatch):
             _Observed(),
         )
     )
-    assert body is None and err is not None and "500" in err
+    assert resp is None and fail is not None and "500" in fail.message
     assert client.sent[0] == "absent"  # first attempt: client default window
     assert all(max(t.connect, t.read, t.write, t.pool) <= 1.0 for t in client.sent[1:])
     assert len(client.sent) >= 2  # it did retry, with capped windows
@@ -473,7 +474,7 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
     client = _PacedClient()
     monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=ticking_monotonic, time=time.time))
     monkeypatch.setattr(transport.asyncio, "sleep", fake_sleep)
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -483,9 +484,9 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
             budget_s=1.0,
         )
     )
-    assert body is None and err is not None
+    assert resp is None and fail is not None
     assert breaker.gates == 2  # proves attempt 1 crossed pre-gate line 261 and reached post-gate guard
-    assert error_class(err) == "http 429"  # not corrupted into transport: TimeoutError
+    assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 1
     assert breaker.consecutive == 0  # no phantom breaker failure
     assert observed.pressure == 0  # paced 429 did not turn into backpressure
@@ -559,7 +560,7 @@ def test_retry_send_always_receives_positive_timeout_under_clock_jitter():
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(transport, "time", types.SimpleNamespace(monotonic=monotonic, time=time.time))
             mp.setattr(transport.asyncio, "sleep", fake_sleep)
-            body, err = asyncio.run(
+            resp, fail = asyncio.run(
                 call_endpoint(
                     cast(HttpClient, client),
                     "http://x",
@@ -569,8 +570,8 @@ def test_retry_send_always_receives_positive_timeout_under_clock_jitter():
                     budget_s=budget,
                 )
             )
-        assert body is None and err is not None
-        assert error_class(err) == "http 429"
+        assert resp is None and fail is not None
+        assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
         assert breaker.consecutive == 0
         assert observed.pressure == 0
         assert sum(a.retry for a in observed) == client.posts - 1
@@ -612,7 +613,7 @@ def test_breaker_open_time_credited_back_to_budget(monkeypatch):
         async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
             return self.resps.pop(0)
 
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, _SeqClient()),
             "http://x",
@@ -621,7 +622,9 @@ def test_breaker_open_time_credited_back_to_budget(monkeypatch):
             _Observed(),
         )
     )
-    assert err is None and body == {"ok": True}  # the retry survived two 0.1s breaker waits
+    assert (
+        fail is None and resp is not None and resp.body == {"ok": True}
+    )  # the retry survived two 0.1s breaker waits
 
 
 @pytest.mark.internals
@@ -631,7 +634,7 @@ def test_a_multipart_request_with_an_open_file_is_sent_once(monkeypatch, tmp_pat
     stream = (tmp_path / "a.wav").open("rb")
     monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.001)
     client = _Client(_Resp(500))
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -641,7 +644,7 @@ def test_a_multipart_request_with_an_open_file_is_sent_once(monkeypatch, tmp_pat
         )
     )
     stream.close()
-    assert body is None and err == "http 500 after retries: nope"  # the server message is kept
+    assert resp is None and fail is not None and fail.message == "http 500 after retries: nope"
     assert client.posts == 1
 
 
@@ -660,7 +663,7 @@ def test_a_multipart_request_with_bytes_is_retried(monkeypatch, files):
     monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.001)
     client = _Client(_Resp(500))
     observed = _Observed()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -669,7 +672,7 @@ def test_a_multipart_request_with_bytes_is_retried(monkeypatch, files):
             observed,
         )
     )
-    assert body is None and err == "http 500 after retries: nope"
+    assert resp is None and fail is not None and fail.message == "http 500 after retries: nope"
     assert client.posts == 5 and sum(a.retry for a in observed) == 4
     assert client.sent[0] == "absent"  # the first attempt: the client's own timeouts
     budget = transport.RETRY_BUDGET_S
@@ -700,7 +703,7 @@ def test_latency_is_the_successful_attempt_alone():
 
     observed = _Observed()
     t = time.monotonic()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, _SlowThenFast()),
             "http://x",
@@ -709,7 +712,7 @@ def test_latency_is_the_successful_attempt_alone():
             observed,
         )
     )
-    assert body == {"ok": True} and err is None
+    assert resp is not None and resp.body == {"ok": True} and fail is None
     assert time.monotonic() - t >= 0.1  # the row took the slow attempt plus the backoff...
     assert len(observed.latencies) == 1 and observed.latencies[0] < 0.05  # ...the sample did not
 
@@ -735,7 +738,7 @@ def test_redirect_is_poison_not_pressure():
     client = _Client(_Resp(302, {"location": "https://x/v1/chat/completions"}))
     observed = _Observed()
     breaker = Breaker()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -744,7 +747,7 @@ def test_redirect_is_poison_not_pressure():
             observed,
         )
     )
-    assert body is None and err is not None and "302" in err and "redirect" in err
+    assert resp is None and fail is not None and "302" in fail.message and "redirect" in fail.message
     assert client.posts == 1
     assert observed.pressure == 0
     assert breaker.consecutive == 0
@@ -766,7 +769,7 @@ def test_a_row_that_always_fails_counts_as_backpressure_once(monkeypatch):
     monkeypatch.setattr(breaker, "fail", lambda: fails.append(1))
     observed = _Observed()
     client = _Client(_Resp(500))
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -775,7 +778,7 @@ def test_a_row_that_always_fails_counts_as_backpressure_once(monkeypatch):
             observed,
         )
     )
-    assert body is None and err is not None and "500" in err
+    assert resp is None and fail is not None and "500" in fail.message
     assert client.posts == 5  # it retried...
     assert observed.pressure == 1  # ...but pressured the controller once
     assert len(fails) == 5  # a dead server still trips the breaker attempt by attempt
@@ -811,7 +814,7 @@ def test_a_5xx_error_row_keeps_the_server_message(monkeypatch):
     client = _Client(_Resp(500))
     client.resp.text = "CUDA out of memory"
     monkeypatch.setattr(transport, "RETRY_ACTIVE", False)
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
             "http://x",
@@ -820,7 +823,7 @@ def test_a_5xx_error_row_keeps_the_server_message(monkeypatch):
             _Observed(),
         )
     )
-    assert body is None and err == "http 500 after retries: CUDA out of memory"
+    assert resp is None and fail is not None and fail.message == "http 500 after retries: CUDA out of memory"
 
 
 # --- the pure units: what a failed attempt means, and how long to wait --------------------
@@ -831,10 +834,11 @@ from saturate.transport import Outcome, classify, next_wait, transport_failure, 
 
 
 @pytest.mark.internals
-def test_a_2xx_without_a_json_object_retries_and_tells_the_breaker_but_is_not_pressure():
+def test_a_2xx_without_valid_json_retries_and_tells_the_breaker_but_is_not_pressure():
     outcome = unreadable_body(200, "<html>maintenance</html>")
     assert (outcome.retry, outcome.pressure, outcome.breaker_fail) == (True, False, True)
-    assert outcome.error.startswith("http 200: response is not a JSON object: <html>")
+    assert outcome.error.startswith("http 200: response is not valid JSON: <html>")
+    assert outcome.kind == "http 200 (not json)"
     assert isinstance(outcome, Outcome)
 
 
@@ -844,6 +848,7 @@ def test_a_2xx_without_a_json_object_retries_and_tells_the_breaker_but_is_not_pr
         (301, None, False, False, False),  # redirect: a config error
         (400, None, False, False, False),  # poison row
         (404, None, False, False, False),  # e.g. unknown model: poison, fail_fast catches a run of them
+        (408, None, True, True, True),  # RFC 9110 Request Timeout: transient pressure + breaker fail
         (429, None, True, True, False),  # saturation-shaped
         (429, "5", True, False, False),  # a paced quota: wait, don't cut
         (500, None, True, True, True),
@@ -854,6 +859,7 @@ def test_classify(status, retry_after, retry, pressure, breaker_fail):
     out = classify(status, retry_after, "the server said why")
     assert (out.retry, out.pressure, out.breaker_fail) == (retry, pressure, breaker_fail)
     assert str(status) in out.error
+    assert out.kind == f"http {status}"
 
 
 def test_classify_keeps_the_server_message_and_parses_retry_after():
@@ -1012,10 +1018,10 @@ def test_call_endpoint_never_sleeps_without_buying_a_retry(budget, steps):
 )
 def test_classify_rules_hold_for_every_status(status, retry_after, text):
     out = classify(status, retry_after, text)
-    poison = status < 500 and status != 429
-    assert out.retry is not poison  # 3xx/4xx never retry; 429 and 5xx always do
-    assert out.breaker_fail is (status >= 500)  # only a server-side failure counts against the server
-    if status >= 500:
+    poison = status < 500 and status not in (408, 429)
+    assert out.retry is not poison  # 3xx/4xx (except 408/429) never retry; 408/429/5xx always do
+    assert out.breaker_fail is (status >= 500 or status == 408)
+    if status >= 500 or status == 408:
         assert out.pressure
     assert str(status) in out.error and len(out.error) <= 400  # the server's text is capped
 
@@ -1073,7 +1079,7 @@ def test_a_success_with_malformed_usage_still_counts_and_resets_the_breaker():
     for _ in range(3):
         breaker.fail()
     observed = _Observed()
-    body, err = asyncio.run(
+    resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, _Client(MalformedUsage(200))),
             "http://x",
@@ -1082,7 +1088,7 @@ def test_a_success_with_malformed_usage_still_counts_and_resets_the_breaker():
             observed,
         )
     )
-    assert err is None and body is not None and body["usage"]["prompt_tokens"] is None
+    assert fail is None and resp is not None and resp.body["usage"]["prompt_tokens"] is None
     assert breaker.consecutive == 0
     assert [(a.ok, a.tokens) for a in observed] == [(True, 1)]
 

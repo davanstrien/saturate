@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
+from multidict import CIMultiDict, CIMultiDictProxy
 
 # The pool's size. The window limits requests in flight; a window above this queues the rest on
 # the pool, where each waits at most the `pool` limit (a timeout there counts as a failure).
@@ -83,6 +84,10 @@ class Reply:
     status_code: int
     headers: Mapping[str, str]
     body: bytes
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.headers, CIMultiDictProxy):
+            object.__setattr__(self, "headers", CIMultiDictProxy(CIMultiDict(self.headers)))
 
     @property
     def text(self) -> str:

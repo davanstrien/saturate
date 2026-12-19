@@ -260,13 +260,27 @@ class _Writer:
 
 
 def error_class(error: str) -> str:
-    """Group a row's diagnostic error string into a short failure class for Stats.error_counts."""
+    """Fallback classifier for legacy Done records without a structured `error_kind`."""
     if error.startswith("http "):
         parts = error.removeprefix("http ").split(":", 1)[0].split()
         code = parts[0] if parts else ""
         if code.isdigit():
-            if error.startswith(f"http {code}: response is not a JSON object:"):
+            if error.startswith(
+                (f"http {code}: response is not a JSON object:", f"http {code}: response is not valid JSON:")
+            ):
                 return f"http {code} (not json)"
+            if error.startswith(
+                (
+                    f"http {code}: response is not text:",
+                    f"http {code}: unsupported text charset ",
+                    f"http {code}: response body is not valid ",
+                )
+            ):
+                return f"http {code} (not text)"
+            if error.startswith(f"http {code}: response is not bytes:"):
+                return f"http {code} (not bytes)"
+            if error.startswith(f"http {code}: server returned Content-Type "):
+                return f"http {code} (content-type)"
             return f"http {code}"
         return "http"
     if error.startswith(("transport: ", "client: ")):
@@ -298,7 +312,7 @@ def _record(done: Done, probe, stats: Stats) -> dict:
     _record_usage(done, stats)
     if done.error is not None:
         stats.rows_failed += 1
-        kind = error_class(done.error)
+        kind = done.error_kind if done.error_kind is not None else error_class(done.error)
         stats.error_counts[kind] = stats.error_counts.get(kind, 0) + 1
         return {"id": done.id, "error": done.error}
     assert done.out is not None  # a row without an error has an output
@@ -310,12 +324,10 @@ def _record(done: Done, probe, stats: Stats) -> dict:
             probe(rec)  # a bad value must become an error row, not a flush crash
         except _PROBE_REJECTED as e:
             rec = error_row(done.id, e)
-    if rec["error"] is None:
-        stats.rows_processed += 1
-    else:
-        stats.rows_failed += 1
-        kind = error_class(str(rec["error"]))
-        stats.error_counts[kind] = stats.error_counts.get(kind, 0) + 1
+            stats.rows_failed += 1
+            stats.error_counts["schema"] = stats.error_counts.get("schema", 0) + 1
+            return rec
+    stats.rows_processed += 1
     return rec
 
 

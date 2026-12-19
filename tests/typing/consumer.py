@@ -11,9 +11,12 @@ from saturate import (
     AdaptiveLimiter,
     ArrowSchemaLike,
     Done,
+    Failure,
     FileSink,
     ParquetSink,
     Request,
+    Response,
+    ResponseParser,
     Stats,
     bucket_rows,
     dataset_rows,
@@ -76,9 +79,17 @@ ParquetSink(out, create=False, flush_bytes="128m")  # type: ignore[arg-type]
 bad_carrier: ArrowSchemaLike = object()  # type: ignore[assignment]
 
 req_j = make_json_request("/chat/completions", {"model": "m"})
-req_m = make_multipart_request("/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", b"")})
+req_b = make_json_request("/audio/speech", {"model": "tts", "input": "hi"}, response="bytes")
+req_m = make_multipart_request(
+    "/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", b"")}, response="text"
+)
 assert_type(req_j, Request)
+assert_type(req_b, Request)
 assert_type(req_m, Request)
+resp_parser = ResponseParser(
+    lambda row, resp: {"audio": resp.body, "status": resp.status_code, "ct": resp.headers.get("content-type")}
+)
+pump([], lambda row: req_b, resp_parser, "url", FileSink(Path("audio"), ext=".wav", key="audio"))
 dataset_rows("org/ds", ids=lambda ex: ex["id"])
 dataset_rows(typed_rows, ids=lambda ex: ex["text"])
 bucket_rows("*.png", ids=lambda path: path, skip=frozenset({"a.png"}))
@@ -87,6 +98,8 @@ pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type
 pump([1], lambda row: row, lambda body: body, "url", out)  # type: ignore[list-item]
 stream([(1, 1)])  # type: ignore[list-item]
 Request("oops", "/chat/completions")  # type: ignore[arg-type]
+Request("json", "/chat/completions", response="xml")  # type: ignore[arg-type]
+ResponseParser(123)  # type: ignore[arg-type]
 bucket_rows("*.png", ids="index")  # type: ignore[arg-type]
 bucket_rows("*.png", skip="a.png")  # type: ignore[arg-type]
 dataset_rows(123)  # type: ignore[call-overload]
@@ -103,10 +116,16 @@ async def check_async() -> None:
         timeouts=MappingProxyType({"write": None}),
     ) as client:
         assert_type(client, AdaptiveClient)
+        resp, failure = await client.send(req_j)
+        assert_type(resp, Response | None)
+        assert_type(failure, Failure | None)
         body, err = await client.post(req_j)
-        assert_type(body, dict[str, Any] | None)
+        assert_type(body, Any)
         assert_type(err, str | None)
         typed_pairs: list[tuple[str, InputRow]] = [("1", {"text": "hello"})]
         async with through(client, typed_pairs, lambda row: row, parse_typed) as results:
+            async for done in results:
+                assert_type(done, Done)
+        async with through(client, typed_pairs, lambda row: req_b, resp_parser) as results:
             async for done in results:
                 assert_type(done, Done)

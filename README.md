@@ -506,8 +506,9 @@ or [bench/](https://github.com/davanstrien/saturate/blob/main/bench/README.md):
 | real-engine checks | complete, 2048 in flight, kill+resume, engine restart: all pass on vLLM and SGLang ([bench/live_checks.py](https://github.com/davanstrien/saturate/blob/main/bench/live_checks.py)) |
 
 Not yet tested / known bounds: hosted-API **rate-limit pacing** (deliberately deferred —
-discovering a published quota by backoff is the wrong tool), **binary response routes** (TTS
-worked via the documented bring-your-own-transport seam, not the built-in one), the controller's
+discovering a published quota by backoff is the wrong tool), live GPU **binary response**
+benchmarks on the built-in `Request(response="bytes")` transport (prior TTS receipt used the
+`AdaptiveLimiter` seam), the controller's
 **queue thresholds** (see [docs/design.md](https://github.com/davanstrien/saturate/blob/main/docs/design.md);
 they need more workload traces), and resume id-sets beyond ~10M rows in memory. On Python 3.12
 with pyarrow 26, exiting soon after an early-stopped Hub stream (`dataset_rows(limit=)`) can hit

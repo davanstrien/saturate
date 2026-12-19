@@ -18,17 +18,48 @@ import logging
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, cast
 
 import anyio
 from anyio.abc import TaskGroup
 
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
-from saturate.transport import FatalTransportError, Request, finish_reasons
+from saturate.transport import (
+    FatalTransportError,
+    Request,
+    Response,
+    finish_reasons,
+    response_finish_reasons,
+    response_usage,
+)
 
 log = logging.getLogger(__name__)
 
 READ_AHEAD = 64  # rows the reader may read before the feeder has taken them
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ResponseParser:
+    """Opt into receiving the full `Response` (body, headers, status_code) in `parse`.
+
+    Non-callable wrapper so `through()` and `pump()` never guess by function arity:
+
+        pump(rows, to_request, ResponseParser(lambda row, resp: {
+            "audio": resp.body,
+            "sample_rate": int(resp.headers["x-sample-rate"]),
+        }), endpoint, FileSink(out, ext=".wav", key="audio"))
+    """
+
+    fn: Callable[[dict[str, Any], Response], Mapping[str, Any]]
+
+    def __post_init__(self) -> None:
+        if not callable(self.fn):
+            raise TypeError(f"ResponseParser requires a callable, got {type(self.fn).__name__}")
+
+
+ParseFn = (
+    ResponseParser | Callable[[Any], Mapping[str, Any]] | Callable[[dict[str, Any], Any], Mapping[str, Any]]
+)
 
 
 class _Sentinel:
@@ -87,13 +118,15 @@ class _Run:
     client: AdaptiveClient
     limiter: AdaptiveLimiter
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]]
-    parse: Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]]
+    parse_response: Callable[[dict[str, Any], Response], Mapping[str, Any]] | None
+    parse_legacy: Callable[[dict[str, Any], Any], Mapping[str, Any]] | None
     route: str
     fail_fast: int
     prepare: anyio.Semaphore  # request bodies built but not yet admitted
     backlog: anyio.Semaphore  # rows started but not yet taken from `results`
     prepare_threads: anyio.CapacityLimiter | None  # None: to_request runs on the event loop
     reader: _Reader  # built with the run, started by the feeder: a stop before the start still stops it
+    keep_row: bool = True  # False on pump() -> drain() so queued Done objects release input payloads
     failure: BaseException | None = None  # the first failure: the error the run raises
     held: list[Done] = dataclasses.field(default_factory=list)  # fail_fast: errors before a success
     succeeded: bool = False
@@ -155,17 +188,34 @@ class _Run:
         )
 
 
+def _uses_legacy_post(client: Any) -> bool:
+    """True when `client` implements only legacy `post()` or is an `AdaptiveClient` subclass /
+    instance that overrode `post()` without overriding `send()`."""
+    send = getattr(client, "send", None)
+    if not callable(send):
+        return True
+    if isinstance(client, AdaptiveClient):
+        inst = getattr(client, "__dict__", {})
+        if "post" in inst and "send" not in inst:
+            return True
+        cls = type(client)
+        if cls.post is not AdaptiveClient.post and cls.send is AdaptiveClient.send:
+            return True
+    return False
+
+
 @contextlib.asynccontextmanager
 async def through(
     client: AdaptiveClient,
     rows: Iterable[tuple[str, Mapping[str, Any]]],
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
-    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
-    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
+    parse: ParseFn,
     route: str = "/chat/completions",
     prepare_workers: int = 0,
     fail_fast: int = 32,
     backlog: int | None = None,
+    *,
+    _keep_row: bool = True,
 ) -> AsyncGenerator[Results, None]:
     """Run every (id, row) through the endpoint; yields the finished rows as they finish.
 
@@ -173,11 +223,14 @@ async def through(
             async for done in results:
                 ...
 
-    `prepare_workers` > 0 runs `to_request` in that many threads (it must bound its own I/O: a
-    running call cannot be interrupted). `fail_fast`: if the first N finished rows all failed,
-    the run stops without storing them and raises. `backlog` caps rows started but not yet read
-    from `results` (at least `fail_fast`: the held failures keep their places); by default room
-    for the largest window, the fail_fast hold-back and 2048 rows for the sink to buffer.
+    `parse` accepts `parse(body)` (one required positional parameter), `parse(row, body)`, or
+    `ResponseParser(lambda row, resp: ...)` to receive the full `Response` (body, headers,
+    status_code). `prepare_workers` > 0 runs `to_request` in that many threads (it must bound
+    its own I/O: a running call cannot be interrupted). `fail_fast`: if the first N finished
+    rows all failed, the run stops without storing them and raises. `backlog` caps rows started
+    but not yet read from `results` (at least `fail_fast`: the held failures keep their
+    places); by default room for the largest window, the fail_fast hold-back and 2048 rows for
+    the sink to buffer.
 
     Leaving the `async with` early stops the run. When the run fails (the input raised, the
     endpoint is gone, fail_fast), every row that already finished can still be read, and the
@@ -185,6 +238,12 @@ async def through(
     limiter = client.limiter
     if not getattr(limiter, "running", True):  # a stand-in limiter without one is trusted
         raise RuntimeError("through() needs the client entered: `async with AdaptiveClient(...) as client:`")
+    use_legacy_post = _uses_legacy_post(client)
+    if isinstance(parse, ResponseParser) and use_legacy_post:
+        raise TypeError(
+            "ResponseParser requires a client implementing send() -> (Response | None, Failure | None); "
+            "a legacy post()-only client cannot supply status_code or headers"
+        )
     fail_fast = max(0, fail_fast)
     room = backlog if backlog is not None else _default_backlog(limiter, fail_fast)
     if room < 1:
@@ -195,17 +254,21 @@ async def through(
             "back would take every place and the run could never go on"
         )
     limiter.prep_workers = prepare_workers
+    parse_response = None if use_legacy_post else adapt_parse(parse)
+    parse_legacy = _adapt_legacy_parse(parse) if use_legacy_post else None
     run = _Run(
         client=client,
         limiter=limiter,
         to_request=to_request,
-        parse=adapt_parse(parse),
+        parse_response=parse_response,
+        parse_legacy=parse_legacy,
         route=route,
         fail_fast=fail_fast,
         prepare=anyio.Semaphore(max(2 * prepare_workers, 4)),
         backlog=anyio.Semaphore(room),
         prepare_threads=anyio.CapacityLimiter(prepare_workers) if prepare_workers else None,
         reader=_Reader(rows),
+        keep_row=_keep_row,
     )
     caller_error: BaseException | None = None
     async with anyio.create_task_group() as group:
@@ -352,6 +415,17 @@ class _Reader:
             pass
 
 
+def _extract_response_accounting(resp: Response) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Capture normalized usage dict and finish reasons once before `parse` can mutate `body`."""
+    prompt_tok, comp_tok, has_usage = response_usage(resp)
+    raw_usage = resp.body.get("usage") if isinstance(resp.body, dict) else None
+    usage: dict[str, Any] = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+    if has_usage:
+        usage["prompt_tokens"] = prompt_tok
+        usage["completion_tokens"] = comp_tok
+    return usage, response_finish_reasons(resp)
+
+
 async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
     """One row: build the request, wait for a slot, send it, parse the reply, publish."""
     holding_prepare = True
@@ -362,30 +436,45 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
             run.prepare.release()
             holding_prepare = False
 
-    usage: dict = {}
+    usage: dict[str, Any] = {}
     reasons: tuple[str, ...] = ()
     row: dict[str, Any] = {}
     try:
         row = raw_row if isinstance(raw_row, dict) else dict(raw_row)
+        out_row = row if run.keep_row else {}
         request = await _build_request(run, row)
-        body, error = await run.client.post(request, run.route, on_admit=admitted)
-        if body is None:  # the request failed: `error` says why
-            run.publish(Done(id_, row, None, error))
-            return
-        raw_usage = body.get("usage")
-        usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
-        reasons = finish_reasons(body)
-        out = run.parse(row, body)
+        if run.parse_response is not None:
+            resp, failure = await run.client.send(request, run.route, on_admit=admitted)
+            if resp is None:
+                msg = failure.message if failure is not None else "transport error"
+                kind = failure.kind if failure is not None else "other"
+                run.publish(Done(id_, out_row, None, msg, error_kind=kind))
+                return
+            usage, reasons = _extract_response_accounting(resp)
+            out = run.parse_response(row, resp)
+        else:
+            assert run.parse_legacy is not None
+            body, error = await run.client.post(request, run.route, on_admit=admitted)
+            if error is not None:  # legacy post() contract: check error, not body is None
+                run.publish(Done(id_, out_row, None, error))
+                return
+            if isinstance(body, dict):
+                raw_usage = body.get("usage")
+                usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+                reasons = finish_reasons(body)
+            out = run.parse_legacy(row, body)
         if isinstance(out, Mapping) and not isinstance(out, dict):
             out = dict(out)
         if not isinstance(out, dict):  # storage contract: rows are dicts
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
-        run.publish(Done(id_, row, _snapshot_buffers(out), None, usage, reasons))
+        run.publish(Done(id_, out_row, _snapshot_buffers(out), None, usage, reasons))
     except FatalTransportError as e:  # the run cannot go on: stop it, never a row error
         run.backlog.release()
         run.fail(e)
     except Exception as e:  # to_request/parse bugs are the row's error, not a lost row
-        run.publish(Done(id_, row, None, f"client: {type(e).__name__}: {e}", usage, reasons))
+        err_row = row if run.keep_row else {}
+        kind = f"client: {type(e).__name__}"
+        run.publish(Done(id_, err_row, None, f"{kind}: {e}", usage, reasons, error_kind=kind))
     finally:
         admitted()  # never strand the prepare limit: a failed or cancelled row frees it too
 
@@ -499,19 +588,33 @@ async def _build_request(run: _Run, row: dict):
     return request
 
 
-def adapt_parse(
-    parse: Callable[..., Mapping[str, Any]],
-) -> Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]]:
-    """parse(row, resp) with row passthrough; a parse with one REQUIRED positional parameter
-    is parse(resp). Parameters with defaults do not count: `lambda body, model=M: ...` takes
-    the response, not the row."""
+def _adapt_legacy_parse(
+    parse: ParseFn,
+) -> Callable[[dict[str, Any], Any], Mapping[str, Any]]:
+    """Normalize a 1-arg `parse(body)` or 2-arg `parse(row, body)` callable to `(row, body)`."""
+    if isinstance(parse, ResponseParser):
+        raise TypeError("ResponseParser cannot be adapted as a body-only parser")
+    fn = cast(Callable[..., Mapping[str, Any]], parse)
     try:
-        sig = inspect.signature(parse)
+        sig = inspect.signature(fn)
     except (TypeError, ValueError):  # a callable with no introspectable signature: the documented form
-        return parse
+        return fn
     params = [
         p
         for p in sig.parameters.values()
         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty
     ]
-    return parse if len(params) >= 2 else (lambda row, resp: parse(resp))
+    return fn if len(params) >= 2 else (lambda row, body: fn(body))
+
+
+def adapt_parse(
+    parse: ParseFn,
+) -> Callable[[dict[str, Any], Response], Mapping[str, Any]]:
+    """Normalize `parse` to `(row, Response) -> Mapping`:
+    - `ResponseParser(fn)` receives `(row, Response)` directly (body, headers, status_code).
+    - Legacy callables with >= 2 required positional parameters receive `(row, response.body)`.
+    - Legacy callables with <= 1 required positional parameter receive `(response.body,)`."""
+    if isinstance(parse, ResponseParser):
+        return parse.fn
+    legacy = _adapt_legacy_parse(parse)
+    return lambda row, resp: legacy(row, resp.body)

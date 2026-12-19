@@ -73,9 +73,9 @@ errored id is called healing; readers let the success win.
 | `controller.py` | pure `decide(obs, limit) -> new_limit`: `Fixed(n)` or `Auto` (below) |
 | `signals.py` | engine metrics scrape (`HttpScrape`: the `METRICS` table covers vLLM, SGLang, llama.cpp and TensorRT-LLM; TEI's one metric only names the engine) or none (`Null`); the startup `probe` (engine, capacity, metrics on?) |
 | `http.py` | `HttpClient`: one pooled aiohttp session per client |
-| `transport.py` | typed `Request` (json ⊕ multipart), retry ladder, circuit breaker |
-| `core.py` | `AdaptiveLimiter` (slot/observe; the admission window is an anyio `CapacityLimiter` the controller resizes each tick) → `AdaptiveClient` (+HTTP) |
-| `pipeline.py` | `through()`: rows in, a stream of `Done` results out (`id`, `row`, `out`, `error`, `usage`, `finish_reasons`); [pipeline.md](pipeline.md) |
+| `transport.py` | typed `Request` (json ⊕ multipart, `response="json"\|"text"\|"bytes"`), `Response`, `Failure`, RFC 9110 retry ladder, circuit breaker |
+| `core.py` | `AdaptiveLimiter` (slot/observe; the admission window is an anyio `CapacityLimiter` the controller resizes each tick) → `AdaptiveClient.send()` (+ `post()` compat) |
+| `pipeline.py` | `through()` and `ResponseParser`: rows in, a stream of `Done` results out (`id`, `row`, `out`, `error`, `usage`, `finish_reasons`, `error_kind`); [pipeline.md](pipeline.md) |
 | `writer.py` | `drain()`: finished rows to the sink on one writer thread; re-exports `SinkHooks`/`sink_hooks()` |
 | `source.py` | `stream` (lazy normalize, content-hash ids), `skip_done` (anti-join + dedup), `shard_of` / `shard_select` (fan-out by a hash of the id), `prepare_ahead` |
 | `sources.py` | HF-native inputs (`[hf]` extra, lazy): `dataset_rows` (streaming Hub datasets), `bucket_rows` (raw objects by fsspec glob, bounded prefetch) |
@@ -224,10 +224,20 @@ images live in host RAM.
 ### Seams
 
 - **Transport** — HTTP (`transport.py` over `http.py`) is the only built-in transport, and
-  there is no transport protocol class. An in-process vLLM/SGLang transport is planned
-  (high-rate, short-output regime). To bring your own transport, drive `AdaptiveLimiter`:
-  a binary-audio TTS transport was written that way without modifying the package
-  (RESULTS.md, TTS probe).
+  there is no transport protocol class. `Request(response="json"|"text"|"bytes")` decodes
+  arbitrary JSON values (including JSON arrays such as TEI `/embed` and `/rerank`), strict
+  charset-decoded text, or raw binary bytes into `Response(body, headers, status_code)`,
+  returning `(Response | None, Failure | None)` from `AdaptiveClient.send()`. Callers opt into
+  full `(row, Response)` access via `ResponseParser(fn)` without changing `pump()`'s signature.
+  An in-process vLLM/SGLang transport is planned (high-rate, short-output regime); custom
+  transports can drive `AdaptiveLimiter` directly.
+- **Provider- and modality-agnostic boundary** — `transport.py` stays free of MIME-prefix
+  registries, vendor-branded headers, `200`-body error-envelope heuristics, and provider error
+  text matching. Retry and backoff follow RFC 9110 (`408`, `Retry-After` on `429`/`408`/`5xx`),
+  decoding uses strict stdlib MIME/charset checks, and optional fallback headers are restricted
+  to generic names (`x-prompt-tokens`, `x-completion-tokens`, `x-finish-reason`). Engine
+  metrics and capacity knowledge stays isolated in `signals.py` tables and degrades to blind
+  mode on any ambiguity.
 - **SignalSource** — a scrape of the engine's metrics path (`HttpScrape`: `/metrics`, or the
   engine's own, `signals.METRICS_PATH`) or none (`Null`); the controller only ever sees an
   `Obs`. A source that raises leaves that tick without gauges (blind mode); it never ends the
@@ -257,8 +267,8 @@ agent mode is exactly one JSON line.
 ### Known bounds (documented, not hidden)
 
 Resume/dedup id-sets are in-memory (~10M rows comfortable; shard-scoped done-sets are
-the planned fix beyond). Binary response routes (TTS audio) are not supported by the
-built-in transport — use `AdaptiveLimiter` with your own transport. vLLM
+the planned fix beyond). Multi-step async job routes (submit → poll → download) are out of core
+scope and belong in recipes over `AdaptiveLimiter`. vLLM
 pooling-model serving (embeddings) processes one batch per request, so embeddings
 scale by fan-out, not by window. Frequent flushes to `hf://datasets/…` sinks mean
 frequent commits — prefer buckets while a fan-out run is hot, publish to a dataset

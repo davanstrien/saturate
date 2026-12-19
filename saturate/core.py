@@ -29,7 +29,17 @@ from saturate.controller import TICK_S, Auto, Fixed, Obs
 from saturate.http import HttpClient, Timeouts
 from saturate.signals import REQUEST_UNITS, Capacity, Gauges, HttpScrape, Null, SignalSource, probe
 from saturate.telemetry import Tick, tick_record
-from saturate.transport import Attempt, Breaker, FatalTransportError, Request, call_endpoint, coerce_request
+from saturate.transport import (
+    Attempt,
+    Breaker,
+    Failure,
+    FatalTransportError,
+    Request,
+    Response,
+    call_endpoint,
+    coerce_request,
+    request_model,
+)
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +49,7 @@ class _TickCounts:
     """What the attempts reported since the last tick."""
 
     successes: int = 0
+    token_successes: int = 0  # successes that reported a token count (even 0)
     backpressure: int = 0  # rows, not attempts: each row reports its pressure once
     retries: int = 0
     latencies: list[float] = dataclasses.field(default_factory=list)
@@ -54,6 +65,7 @@ class Done:
     error: str | None
     usage: dict[str, Any] = dataclasses.field(default_factory=dict)
     finish_reasons: tuple[str, ...] = ()
+    error_kind: str | None = None
 
 
 class _Slot:
@@ -165,6 +177,7 @@ class AdaptiveLimiter:
         self._signals_failing = False  # the signal source's last read raised
         self._t0 = self._t_last = time.monotonic()
         self._last_tokens = 0
+        self._reports_tokens = False  # updated per tick with completions (never sticks across tokenless runs)
 
     def slot(self) -> _Slot:
         return _Slot(self)
@@ -198,6 +211,9 @@ class AdaptiveLimiter:
         if attempt.ok:
             counts.successes += 1
             self.tokens_total += attempt.tokens
+            reported = attempt.tokens_reported if attempt.tokens_reported is not None else attempt.tokens > 0
+            if reported:
+                counts.token_successes += 1
             if attempt.latency_s is not None:
                 counts.latencies.append(attempt.latency_s)
         if attempt.pressure:
@@ -324,9 +340,18 @@ class AdaptiveLimiter:
         loop_lag_s = max(0.0, dt - TICK_S - (now - t_scrape))
         bound_by, input_bound = self._bound_by(dt, loop_lag_s)
         g: Gauges = gauges or {}
-        # zero tokens with requests in flight is a reading (a stalled or slow engine);
-        # None means unobservable: nothing in flight, or an endpoint that never reports usage
-        observable = self.inflight > 0 and self.tokens_total > 0
+        # A tick whose completions reported tokens sets _reports_tokens=True and feeds tok_s
+        # (including explicit 0-token reports); a tick whose completions were all tokenless
+        # clears _reports_tokens so mixed workloads fall back cleanly to rows/s instead of
+        # freezing at tok_s=0.0. Zero completions while requests sit in flight on a
+        # token-reporting endpoint reads 0.0 (stall signal).
+        if counts.successes > 0:
+            self._reports_tokens = counts.token_successes > 0
+            obs_tok_s: float | None = tok_s if self._reports_tokens else None
+        elif self.inflight > 0 and self._reports_tokens:
+            obs_tok_s = 0.0
+        else:
+            obs_tok_s = None
         latency_s = self.latency_s
         obs = Obs(
             waiting=g.get("waiting"),
@@ -337,7 +362,7 @@ class AdaptiveLimiter:
             input_bound=input_bound,
             kv=g.get("kv"),
             hits=g.get("hits"),
-            tok_s=tok_s if tok_s or observable else None,
+            tok_s=obs_tok_s,
             preempts=g.get("preempts"),
             latency_s=latency_s,
             oldest_s=self.oldest_s,
@@ -434,9 +459,10 @@ class _EngineBudget:
 
 
 class AdaptiveClient:
-    """AdaptiveLimiter + HTTP transport. `await client.post(request)` acquires a
+    """AdaptiveLimiter + HTTP transport. `await client.send(request)` acquires a
     slot, runs the retry ladder + breaker, feeds the controller, and returns
-    (body, error). Use as an async context manager."""
+    `(Response | None, Failure | None)`. `post()` remains a body-only compatibility
+    wrapper. Use as an async context manager."""
 
     def __init__(
         self,
@@ -527,22 +553,25 @@ class AdaptiveClient:
     def dialect(self) -> str | None:
         return getattr(self.limiter.signals, "dialect", None)
 
-    async def post(
+    async def send(
         self,
         request: Request | Mapping[str, Any],
         route: str = "/chat/completions",
         on_admit: Callable[[], None] | None = None,
-    ) -> tuple[dict[str, Any] | None, str | None]:
-        """`on_admit` fires once the request holds a window slot (through() releases its
+    ) -> tuple[Response | None, Failure | None]:
+        """Send one request and return `(Response, None)` on 2xx or `(None, Failure)` on failure.
+
+        `on_admit` fires once the request holds a window slot (through() releases its
         prepared-body bound there: from then on the body is in flight, not waiting)."""
         req = coerce_request(request, route)
-        await self.breaker.gate(self._client, f"{self.base}{req.route}", (req.json or {}).get("model"))
+        await self.breaker.gate(self._client, f"{self.base}{req.route}", request_model(req))
         budget = self._budget
         units = budget.units(req) if budget is not None else 0
         if budget is not None and units > budget.total:  # the engine can never admit it: not sent
-            return None, (
+            return None, Failure(
+                "engine limit",
                 f"request has {units} inputs, more than {budget.engine} admits at once "
-                f"({budget.total}): send fewer inputs per row, or raise the engine's limit"
+                f"({budget.total}): send fewer inputs per row, or raise the engine's limit",
             )
         async with self.limiter.slot():
             if on_admit is not None:
@@ -555,3 +584,19 @@ class AdaptiveClient:
                 return await call_endpoint(
                     self._client, self.base, req, self.breaker, self.limiter.observe, self.retry_budget_s
                 )
+
+    async def post(
+        self,
+        request: Request | Mapping[str, Any],
+        route: str = "/chat/completions",
+        on_admit: Callable[[], None] | None = None,
+    ) -> tuple[Any, str | None]:
+        """Body-only compatibility wrapper over `send()`: returns `(body, error_message)`.
+
+        Prefer `send()` when you need status codes, headers, structured `Failure.kind`, or to
+        distinguish JSON `null` / `204 No Content` from failures (check `error is not None`)."""
+        resp, failure = await self.send(request, route=route, on_admit=on_admit)
+        if failure is not None:
+            return None, failure.message
+        assert resp is not None
+        return resp.body, None

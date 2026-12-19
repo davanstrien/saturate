@@ -238,8 +238,8 @@ class _Writer:
         for done in batch:
             self.sink.append(_record(done, self.hooks.probe, self.stats))
         if self.hooks.buffered_since is not None:
-            # ParquetSink can flush internally on flush_every during append(): mirror its real
-            # buffer clock so the quiet-buffer timer does not fire early on a freshly emptied buffer.
+            # ParquetSink can flush internally on flush_every or flush_bytes during append():
+            # mirror its real buffer clock so the quiet-buffer timer does not fire early.
             self._oldest_unflushed = self.hooks.buffered_since()
 
     def _flush(self) -> None:

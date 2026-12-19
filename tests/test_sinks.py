@@ -1,11 +1,27 @@
 """Smoke tests for surfaces outside the oracle: FileSink resume, read_output's
 healing rule, skip_done with an external done-set."""
 
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any, ClassVar
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from hypothesis import settings as hypothesis_settings
+from hypothesis import strategies as st
+from hypothesis.stateful import (
+    RuleBasedStateMachine,
+    initialize,
+    invariant,
+    precondition,
+    rule,
+    run_state_machine_as_test,
+)
 
-from saturate import FileSink, Stats, read_output, skip_done
+from saturate import FileSink, ParquetSink, Stats, read_output, skip_done
 
 
 def test_filesink_resume_roundtrip(tmp_path):
@@ -2186,3 +2202,626 @@ def test_parquet_sink_error_only_ids_initialized_before_existing_ids(tmp_path):
     sink = ParquetSink(tmp_path / "missing", create=False)
     assert sink.error_only_ids == set()
     assert not (tmp_path / "missing").exists()
+
+
+def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
+    """ParquetSink accepts any `.arrow_schema` carrier (ArrowSchemaLike) without importing
+    datasets, resolves it once at construction, preserves Arrow metadata on data parts,
+    and strips metadata from manifest sidecars."""
+    import ast
+    import inspect
+    from pathlib import Path
+
+    import saturate.sink as sink_mod
+    from saturate import ArrowSchemaLike, ParquetSink, pump
+    from saturate.sink import as_sink
+
+    # Core sink module must never import datasets (duck-typed only).
+    tree = ast.parse(Path(sink_mod.__file__).read_text(encoding="utf-8"))
+    imported = {
+        node.module.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module is not None
+    } | {
+        alias.name.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    assert "datasets" not in imported
+    assert "flush_bytes" not in inspect.signature(pump).parameters
+    assert not hasattr(sink_mod, "_UNSET")
+
+    meta = {b"huggingface": b'{"info": {"features": {"img": {"_type": "Image"}}}}'}
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("error", pa.string()),
+            ("img", pa.struct([("bytes", pa.binary()), ("path", pa.string())])),
+        ],
+        metadata=meta,
+    )
+
+    class FeaturesCarrier:
+        def __init__(self, arrow: pa.Schema) -> None:
+            self._arrow = arrow
+            self.calls = 0
+
+        @property
+        def arrow_schema(self) -> pa.Schema:
+            self.calls += 1
+            return self._arrow
+
+    carrier: ArrowSchemaLike = FeaturesCarrier(schema)
+    sink = as_sink(tmp_path / "out", flush_every=1, schema=carrier)
+    assert isinstance(sink, ParquetSink)
+    assert carrier.calls == 1
+    # Mutating the carrier after construction cannot change the sink's resolved schema.
+    carrier._arrow = pa.schema([("id", pa.string()), ("error", pa.string())])
+    sink.append({"id": "r1", "img": {"bytes": b"\x89PNG", "path": "a.png"}, "error": None})
+    sink.append({"id": "r2", "error": "http 400"})
+    assert carrier.calls == 1
+
+    parts = sorted((tmp_path / "out").glob("part-*.parquet"))
+    assert len(parts) == 2
+    for part in parts:
+        part_schema = pq.read_schema(part)
+        assert part_schema.metadata is not None
+        assert part_schema.metadata.get(b"huggingface") == meta[b"huggingface"]
+
+    manifests = sorted((tmp_path / "out" / "__saturate" / "manifest").glob("ids-*.parquet"))
+    assert len(manifests) == 2
+    for man in manifests:
+        man_schema = pq.read_schema(man)
+        assert not (man_schema.metadata and b"huggingface" in man_schema.metadata)
+
+    # Invalid schema carriers raise TypeError before creating the output directory.
+    class BadCarrier:
+        arrow_schema = "not-a-schema"
+
+    for bad in (123, BadCarrier(), FeaturesCarrier):
+        bad_dir = tmp_path / f"bad-{id(bad)}"
+        with pytest.raises(TypeError, match=r"\.arrow_schema"):
+            ParquetSink(bad_dir, schema=bad)
+        assert not bad_dir.exists()
+
+
+def test_parquet_sink_datasets_features_roundtrip(tmp_path):
+    """Real datasets.Features round-trips through ParquetSink with b'huggingface' metadata
+    intact so load_dataset decodes Image() and preserves ClassLabel names."""
+    import asyncio
+    import io
+
+    datasets = pytest.importorskip("datasets")
+    pil_image = pytest.importorskip("PIL.Image")
+
+    from saturate import ParquetSink
+    from saturate.core import Done
+    from saturate.sink import drain
+
+    features = datasets.Features(
+        {
+            "id": datasets.Value("string"),
+            "error": datasets.Value("string"),
+            "img": datasets.Image(),
+            "label": datasets.ClassLabel(names=["cat", "dog"]),
+        }
+    )
+    buf = io.BytesIO()
+    pil_image.new("RGB", (6, 4), color=(10, 20, 30)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    out = tmp_path / "ds_out"
+    sink = ParquetSink(out, flush_every=1, schema=features)
+    rows = [
+        Done("ok-1", {}, {"img": {"bytes": png_bytes, "path": "a.png"}, "label": 1}, None, {}),
+        Done("bad-extra", {}, {"img": {"bytes": png_bytes, "oops": 1}, "label": 0}, None, {}),
+        Done("err-1", {}, None, "http 500", {}),
+    ]
+    stats = asyncio.run(drain(iter_async(rows), sink))
+    assert (stats.rows_processed, stats.rows_failed) == (1, 2)
+
+    loaded = datasets.load_dataset(str(out), split="train")
+    assert loaded.features["label"].names == ["cat", "dog"]
+    by_id = {row["id"]: row for row in loaded}
+    assert set(by_id) == {"ok-1", "bad-extra", "err-1"}
+    assert isinstance(by_id["ok-1"]["img"], pil_image.Image)
+    assert by_id["ok-1"]["img"].size == (6, 4)
+    assert by_id["ok-1"]["label"] == 1
+    assert by_id["err-1"]["img"] is None and by_id["err-1"]["label"] is None
+    assert by_id["bad-extra"]["error"] is not None and by_id["bad-extra"]["img"] is None
+
+
+def test_parquet_sink_flush_bytes_validation_and_defaults(tmp_path):
+    """flush_bytes defaults to 128 MiB, accepts None or positive ints (including numpy ints),
+    and rejects invalid values before creating any output directory."""
+    import numpy as np
+
+    from saturate import ParquetSink
+    from saturate.sink import DEFAULT_FLUSH_BYTES
+
+    assert DEFAULT_FLUSH_BYTES == 128 * 1024 * 1024
+    assert ParquetSink(tmp_path / "default").flush_bytes == DEFAULT_FLUSH_BYTES
+    assert ParquetSink(tmp_path / "disabled", flush_bytes=None).flush_bytes is None
+    np_sink = ParquetSink(tmp_path / "np", flush_bytes=np.int64(2048))  # ty: ignore[invalid-argument-type]
+    assert np_sink.flush_bytes == 2048 and type(np_sink.flush_bytes) is int
+
+    for bad in (0, -1, -100, True, False, 1.5, "128", float("inf"), float("nan")):
+        bad_dir = tmp_path / f"bad-{id(bad)}"
+        with pytest.raises(ValueError, match="flush_bytes"):
+            ParquetSink(bad_dir, flush_bytes=bad)  # ty: ignore[invalid-argument-type]
+        assert not bad_dir.exists()
+
+
+def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, monkeypatch):
+    """flush_bytes triggers at exact `>=` boundary, resets `_buf_bytes` to 0 after flush so
+    later small rows do not spuriously flush (2-phase reset), preserves `_buf_bytes` on failed
+    flushes, and skips estimation entirely when disabled (`flush_bytes=None`)."""
+    import saturate.sink as sink_mod
+    from saturate import ParquetSink
+    from saturate.sink import _estimate_bytes
+
+    rec = {"id": "r0", "blob": b"x" * 1024, "error": None}
+    weight = _estimate_bytes(rec)
+    assert weight > 1024
+
+    # 1. Exact >= boundary (kills `>=` -> `>` mutant).
+    exact_dir = tmp_path / "exact"
+    exact = ParquetSink(exact_dir, flush_every=100, flush_bytes=weight)
+    exact.append(rec)
+    assert len(list(exact_dir.glob("part-*.parquet"))) == 1
+    assert exact._buf_bytes == 0 and exact.buffered_since() is None
+
+    above_dir = tmp_path / "above"
+    above = ParquetSink(above_dir, flush_every=100, flush_bytes=weight + 1)
+    above.append(rec)
+    assert len(list(above_dir.glob("part-*.parquet"))) == 0
+    assert above._buf_bytes == weight and above.buffered_since() is not None
+
+    # 2. Two-phase flush reset (kills dropped `self._buf_bytes = 0` mutant).
+    two_dir = tmp_path / "two_phase"
+    sink = ParquetSink(two_dir, flush_every=100, flush_bytes=2000)
+    sink.append({"id": "p1-a", "blob": b"a" * 1200, "error": None})
+    assert len(list(two_dir.glob("part-*.parquet"))) == 0
+    sink.append({"id": "p1-b", "blob": b"b" * 1200, "error": None})
+    assert len(list(two_dir.glob("part-*.parquet"))) == 1
+    assert sink._buf_bytes == 0 and sink.buffered_since() is None
+
+    # Phase 2: a small row well below flush_bytes must remain buffered, not immediately flush.
+    sink.append({"id": "p2-small", "blob": b"c" * 100, "error": None})
+    assert len(list(two_dir.glob("part-*.parquet"))) == 1
+    assert 0 < sink._buf_bytes < 2000 and sink.buffered_since() is not None
+    sink.append({"id": "p2-big", "blob": b"d" * 2000, "error": None})
+    assert len(list(two_dir.glob("part-*.parquet"))) == 2
+    assert sink._buf_bytes == 0 and sink.existing_ids() == {"p1-a", "p1-b", "p2-small", "p2-big"}
+
+    # 3. Failed flush preserves buffer and byte counter; subsequent flush lands and resets.
+    fail_dir = tmp_path / "fail_write"
+    flaky = ParquetSink(fail_dir, flush_every=100, flush_bytes=500)
+    real_write = flaky._write
+    monkeypatch.setattr(flaky, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        flaky.append({"id": "f1", "blob": b"z" * 600, "error": None})
+    assert len(flaky._buf) == 1 and flaky._buf_bytes >= 600 and flaky.buffered_since() is not None
+    monkeypatch.setattr(flaky, "_write", real_write)
+    flaky.flush()
+    assert len(flaky._buf) == 0 and flaky._buf_bytes == 0 and flaky.buffered_since() is None
+    assert flaky.existing_ids() == {"f1"}
+
+    # 4. flush_bytes=None disables byte flushing and avoids calling _estimate_bytes.
+    off_dir = tmp_path / "disabled"
+    off = ParquetSink(off_dir, flush_every=10, flush_bytes=None)
+    monkeypatch.setattr(
+        sink_mod,
+        "_estimate_bytes",
+        lambda *a, **k: pytest.fail("_estimate_bytes must not run when flush_bytes is None"),
+    )
+    off.append({"id": "n1", "blob": b"x" * 50_000, "error": None})
+    assert len(list(off_dir.glob("part-*.parquet"))) == 0 and off._buf_bytes == 0
+    off.flush()
+    assert off.existing_ids() == {"n1"}
+
+
+def test_estimate_bytes_shallow_first_arrow_cycles_and_cap():
+    """_estimate_bytes handles cycles without spinning, counts memoryview/nbytes/Arrow buffers,
+    scores top-level and nested mapping blobs before descending wide lists, and extrapolates
+    conservatively on cap without falsely triggering huge estimates on embeddings."""
+    import numpy as np
+
+    from saturate.sink import _estimate_bytes
+
+    # Cycles must terminate immediately via cycle guard (not spin to max_nodes).
+    cyc_dict: dict[str, object] = {"id": "r1"}
+    cyc_dict["self"] = cyc_dict
+    assert _estimate_bytes(cyc_dict) < 512
+
+    cyc_list: list[object] = []
+    cyc_list.append(cyc_list)
+    assert _estimate_bytes({"id": "r1", "loop": cyc_list}) < 512
+
+    # memoryview weight uses nbytes (not constant fallback); released memoryview stays safe.
+    mv = memoryview(bytearray(4096))
+    assert _estimate_bytes(mv) == 4096
+    mv.release()
+    assert _estimate_bytes(mv) == 64
+
+    # nbytes rejects negative, bool, and non-int values; accepts valid ints and numpy arrays.
+    class BadNeg:
+        nbytes = -500
+
+    class BadBool:
+        nbytes = True
+
+    class BadStr:
+        nbytes = "4096"
+
+    class GoodObj:
+        nbytes = 4096
+
+    assert _estimate_bytes(BadNeg()) == 64
+    assert _estimate_bytes(BadBool()) == 64
+    assert _estimate_bytes(BadStr()) == 64
+    assert _estimate_bytes(GoodObj()) == 4096
+    assert _estimate_bytes(np.zeros(256, dtype=np.float32)) == 1024
+
+    # Arrow objects: BinaryScalar/StringScalar via as_buffer(), Buffer, ListScalar, StructScalar, null.
+    assert _estimate_bytes(pa.scalar(b"x" * 5000)) == 5000
+    assert _estimate_bytes(pa.scalar("a" * 3000)) == 3000
+    assert _estimate_bytes(pa.scalar(None, type=pa.binary())) == 8
+    assert _estimate_bytes(pa.py_buffer(b"z" * 4000)) == 4000
+    assert _estimate_bytes(pa.scalar([1.0] * 1000)) == 8000
+    assert _estimate_bytes(pa.scalar({"img": b"q" * 6000})) >= 6000
+    assert _estimate_bytes(pa.scalar(None, type=pa.struct([("a", pa.int64())]))) == 8
+
+    class BrokenAsBuffer:
+        def as_buffer(self):
+            raise RuntimeError("boom")
+
+    assert _estimate_bytes(BrokenAsBuffer()) == 64
+
+    # Shallow-first: direct blob AND nested mapping Arrow scalar score BEFORE wide list.
+    mixed = {
+        "vec": [0.1] * 10_000,
+        "img": b"x" * 200_000,
+        "nested": {"audio": pa.scalar(b"y" * 150_000)},
+    }
+    assert _estimate_bytes(mixed, max_nodes=32) >= 200_000 + 150_000 + 80_000
+
+    # Round-robin fairness across sibling sequences: a wide list does not starve a sibling blob list.
+    siblings = {"vec": [0.1] * 10_000, "blobs": [0, b"z" * 100_000]}
+    assert _estimate_bytes(siblings) >= 100_000 + 80_000
+
+    # Standard 4096-dim embedding stays accurately sized (never falsely inflated to flush_bytes).
+    emb_row = {"id": "e1", "error": None, "embedding": [0.1] * 4096}
+    emb_est = _estimate_bytes(emb_row)
+    assert 32_000 <= emb_est <= 64_000
+
+    # Conservative cap extrapolation: wide lists/dicts past max_nodes are not silently dropped.
+    assert _estimate_bytes({"items": ["a" * 1024] * 5000}) >= 5_000_000
+    assert _estimate_bytes({"items": [{"b": b"x" * 4096} for _ in range(5000)]}) >= 15_000_000
+    assert _estimate_bytes({f"k{i}": b"x" * 100 for i in range(5000)}) >= 500_000
+    # Wide leaf list strided sampling catches a large blob at the tail and avoids root-blob skew.
+    tail_est = _estimate_bytes({"id": "t", "items": [0] * 300 + [b"x" * 1_000_000]})
+    assert 1_000_000 <= tail_est <= 2_000_000
+    unskewed = _estimate_bytes({"img": b"x" * 10_000_000, "items": [{"a": 1} for _ in range(5000)]})
+    assert 10_000_000 <= unskewed <= 12_000_000
+
+
+class _ParquetCrashResumeMachine(RuleBasedStateMachine):
+    """Fresh-instance Hypothesis crash/resume/healing state machine for ParquetSink."""
+
+    _runs: ClassVar[int] = 0
+    _crashes: ClassVar[int] = 0
+    _heals: ClassVar[int] = 0
+    _failed_flushes: ClassVar[int] = 0
+    _byte_flushes: ClassVar[int] = 0
+    _demotions: ClassVar[int] = 0
+
+    def __init__(self) -> None:
+        super().__init__()
+        type(self)._runs += 1
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.out = Path(self._tmpdir.name) / "out"
+        self.mode = "dynamic"
+        self.declared_schema: pa.Schema | None = None
+        self.schema_arg: Any = None
+        self.flush_every = 2
+        self.flush_bytes: int | None = 512
+        self.sink: ParquetSink | None = None
+        self.durable_ok: dict[str, dict[str, Any]] = {}
+        self.durable_err: set[str] = set()
+        self.buffered: list[tuple[str, dict[str, Any] | None]] = []
+        self.planted_corrupt_parts: set[str] = set()
+        self.step_seq = 0
+        self._demoted_seen = 0
+
+    def _make_sink(self, flush_every: int, flush_bytes: int | None) -> ParquetSink:
+        from saturate import ParquetSink
+
+        return ParquetSink(
+            self.out,
+            flush_every=flush_every,
+            schema=self.schema_arg,
+            flush_bytes=flush_bytes,
+            read_workers=1,
+        )
+
+    @initialize(
+        mode=st.sampled_from(["dynamic", "declared_schema", "declared_carrier"]),
+        flush_every=st.sampled_from([3, 5, 1]),
+        flush_bytes=st.sampled_from([600, 1200, None]),
+    )
+    def init_sink(self, mode: str, flush_every: int, flush_bytes: int | None) -> None:
+        self.mode = mode
+        self.flush_every = flush_every
+        self.flush_bytes = flush_bytes
+        if mode == "declared_schema":
+            self.declared_schema = pa.schema(
+                [
+                    ("id", pa.string()),
+                    ("error", pa.string()),
+                    ("score", pa.float64()),
+                    ("blob", pa.binary()),
+                ]
+            )
+            self.schema_arg = self.declared_schema
+        elif mode == "declared_carrier":
+            meta = {b"huggingface": b'{"info": {"features": {"score": {"dtype": "float64"}}}}'}
+            schema = pa.schema(
+                [
+                    ("id", pa.string()),
+                    ("error", pa.string()),
+                    ("score", pa.float64()),
+                    ("blob", pa.binary()),
+                ],
+                metadata=meta,
+            )
+
+            class _Carrier:
+                @property
+                def arrow_schema(self) -> pa.Schema:
+                    return schema
+
+            self.declared_schema = schema
+            self.schema_arg = _Carrier()
+        else:
+            self.declared_schema = None
+            self.schema_arg = None
+        self.sink = self._make_sink(flush_every, flush_bytes)
+
+    def _record_demotions(self) -> None:
+        assert self.sink is not None
+        if self.sink.rows_demoted > self._demoted_seen:
+            type(self)._demotions += self.sink.rows_demoted - self._demoted_seen
+            self._demoted_seen = self.sink.rows_demoted
+
+    def _commit_buffered(self) -> None:
+        self._record_demotions()
+        for rid, payload in self.buffered:
+            if payload is None:
+                self.durable_err.add(rid)
+            else:
+                self.durable_ok[rid] = payload
+        self.buffered.clear()
+
+    def _append_via_probe(self, rid: str, fields: dict[str, Any]) -> None:
+        from saturate.sink import error_row
+
+        assert self.sink is not None
+        rec: dict[str, Any] = {**fields, "id": rid, "error": None}
+        payload: dict[str, Any] | None = {k: v for k, v in fields.items()}
+        try:
+            self.sink.probe(rec)
+        except (TypeError, ValueError, OverflowError) as exc:
+            rec = error_row(rid, exc)
+            payload = None
+
+        written_before = self.sink.rows_written
+        buf_len_before = len(self.buffered)
+        self.buffered.append((rid, payload))
+        self.sink.append(rec)
+        if self.sink.rows_written > written_before:
+            if self.sink.flush_bytes is not None and buf_len_before + 1 < self.sink.flush_every:
+                type(self)._byte_flushes += 1
+            self._commit_buffered()
+
+    @rule(
+        rid=st.sampled_from(["r0", "r1", "r2", "r3", "r4", "r5"]),
+        score_kind=st.sampled_from(["int", "float", "none", "str_conflict"]),
+        blob_len=st.sampled_from([0, 64, 400]),
+        with_extra=st.booleans(),
+    )
+    def append_ok(self, rid: str, score_kind: str, blob_len: int, with_extra: bool) -> None:
+        self.step_seq += 1
+        score: Any
+        if score_kind == "int":
+            score = self.step_seq
+        elif score_kind == "float":
+            score = self.step_seq + 0.5
+        elif score_kind == "none":
+            score = None
+        else:
+            score = "bad-type"
+        fields: dict[str, Any] = {
+            "score": score,
+            "blob": b"x" * blob_len if blob_len else None,
+        }
+        if with_extra:
+            fields["extra"] = f"v{self.step_seq}"
+        self._append_via_probe(rid, fields)
+
+    @rule(rid=st.sampled_from(["r0", "r1", "r2", "r3", "r4", "r5"]))
+    def append_large_blob(self, rid: str) -> None:
+        """Valid schema-compatible row exceeding small flush_bytes thresholds."""
+        self._append_via_probe(rid, {"score": None, "blob": b"B" * 1300})
+
+    @rule(
+        rid=st.sampled_from(["r0", "r1", "r2", "r3", "r4", "r5"]),
+        msg=st.sampled_from(["http 500", "transport: timeout", ""]),
+    )
+    def append_error(self, rid: str, msg: str) -> None:
+        assert self.sink is not None
+        written_before = self.sink.rows_written
+        self.buffered.append((rid, None))
+        self.sink.append({"id": rid, "error": msg})
+        if self.sink.rows_written > written_before:
+            self._commit_buffered()
+
+    @precondition(lambda self: self.mode == "dynamic")
+    @rule(rid=st.sampled_from(["r0", "r1", "r2", "r3", "r4", "r5"]))
+    def append_direct_unconvertible(self, rid: str) -> None:
+        """Direct append without probe(): flush salvage must demote only this row."""
+        assert self.sink is not None
+        written_before = self.sink.rows_written
+        self.buffered.append((rid, None))
+        self.sink.append({"id": rid, "unconvertible": object(), "error": None})
+        if self.sink.rows_written > written_before:
+            self._commit_buffered()
+
+    @precondition(lambda self: bool(self.buffered))
+    @rule()
+    def explicit_flush(self) -> None:
+        assert self.sink is not None
+        self.sink.flush()
+        self._commit_buffered()
+
+    @precondition(lambda self: bool(self.buffered))
+    @rule()
+    def failed_flush(self) -> None:
+        assert self.sink is not None
+        type(self)._failed_flushes += 1
+        real_write = self.sink._write
+        rows_before = self.sink.rows_written
+        self.sink._write = lambda *a, **k: (_ for _ in ()).throw(OSError("simulated I/O error"))
+        try:
+            with pytest.raises(OSError, match="simulated I/O error"):
+                self.sink.flush()
+        finally:
+            self.sink._write = real_write
+            self._record_demotions()
+        assert self.sink.rows_written == rows_before
+        assert self.sink.buffered_since() is not None
+
+    @precondition(lambda self: bool(self.durable_err - set(self.durable_ok)))
+    @rule()
+    def heal_error_row(self) -> None:
+        assert self.sink is not None
+        rid = sorted(self.durable_err - set(self.durable_ok))[0]
+        type(self)._heals += 1
+        # Use a schema-compatible payload (float fits declared; None fits any dynamic pin).
+        fields: dict[str, Any] = {"score": None, "blob": b"healed"}
+        self._append_via_probe(rid, fields)
+        if self.buffered:
+            self.sink.flush()
+            self._commit_buffered()
+
+    @rule(
+        drop_manifest=st.booleans(),
+        corrupt_manifest=st.booleans(),
+        plant_orphan=st.booleans(),
+        plant_truncated_part=st.booleans(),
+        new_flush_every=st.sampled_from([3, 5, 1]),
+        new_flush_bytes=st.sampled_from([600, 1200, None]),
+    )
+    def crash_and_restart(
+        self,
+        drop_manifest: bool,
+        corrupt_manifest: bool,
+        plant_orphan: bool,
+        plant_truncated_part: bool,
+        new_flush_every: int,
+        new_flush_bytes: int | None,
+    ) -> None:
+        # Unflushed buffered rows are lost on crash.
+        type(self)._crashes += 1
+        self.buffered.clear()
+        self.sink = None
+
+        mdir = self.out / "__saturate" / "manifest"
+        if mdir.exists():
+            manifests = sorted(mdir.glob("ids-part-*.parquet"))
+            if drop_manifest and manifests:
+                manifests[0].unlink()
+                manifests = manifests[1:]
+            if corrupt_manifest and manifests:
+                manifests[-1].write_bytes(b"PAR1 truncated")
+        if plant_orphan:
+            mdir.mkdir(parents=True, exist_ok=True)
+            orphan = mdir / "ids-part-9999999999999-999999-deadbeef.parquet"
+            pq.write_table(pa.Table.from_pylist([{"id": "orphan-id", "error": None}]), orphan)
+        if plant_truncated_part and self.out.exists():
+            bad_name = "part-9999999999999-999999-badc0ffe.parquet"
+            (self.out / bad_name).write_bytes(b"not parquet")
+            self.planted_corrupt_parts.add(bad_name)
+
+        self.flush_every = new_flush_every
+        self.flush_bytes = new_flush_bytes
+        self._demoted_seen = 0
+        self.sink = self._make_sink(new_flush_every, new_flush_bytes)
+        all_ids = self.sink.existing_ids(retry_errors=False)
+        ok_ids = self.sink.existing_ids(retry_errors=True)
+        assert all_ids == set(self.durable_ok) | self.durable_err
+        assert ok_ids == set(self.durable_ok)
+        assert self.sink.error_only_ids == self.durable_err - set(self.durable_ok)
+
+    @invariant()
+    def sink_invariants(self) -> None:
+        from saturate import ParquetSink
+
+        assert self.sink is not None
+        if not self.buffered:
+            assert self.sink.buffered_since() is None
+            assert self.sink._buf_bytes == 0
+        else:
+            assert self.sink.buffered_since() is not None
+            if self.sink.flush_bytes is not None:
+                assert self.sink._buf_bytes > 0
+
+        # Fresh read-only observer verifies on-disk durability & healing invariants.
+        ro = ParquetSink(self.out, create=False, read_workers=1)
+        assert ro.existing_ids(retry_errors=False) == set(self.durable_ok) | self.durable_err
+        assert ro.existing_ids(retry_errors=True) == set(self.durable_ok)
+        assert ro.error_only_ids == self.durable_err - set(self.durable_ok)
+
+        got = dict(read_output(self.out))
+        assert set(got) == set(self.durable_ok)
+        for rid, expected in self.durable_ok.items():
+            for key, val in expected.items():
+                if val is not None:
+                    assert got[rid].get(key) == val
+                else:
+                    assert got[rid].get(key) is None
+
+        if self.out.exists():
+            valid_parts = sorted(
+                p for p in self.out.glob("part-*.parquet") if p.name not in self.planted_corrupt_parts
+            )
+            schemas = [pq.read_schema(p) for p in valid_parts]
+            for schema in schemas:
+                assert [p for f in schema for p in _null_typed_paths(f.type, f.name)] == []
+                if self.declared_schema is not None:
+                    assert schema == self.declared_schema
+                    assert schema.metadata == self.declared_schema.metadata
+            if schemas:
+                pa.unify_schemas(schemas)
+
+    def teardown(self) -> None:
+        self._tmpdir.cleanup()
+
+
+_ParquetCrashResumeMachine.TestCase.settings = hypothesis_settings(stateful_step_count=15)
+TestParquetCrashResumeMachine = _ParquetCrashResumeMachine.TestCase
+
+
+def test_parquet_crash_resume_state_machine_exercises_crashes_and_healing() -> None:
+    """Guard against vacuous green: the stateful run must exercise crashes, healing,
+    failed flushes, and byte-triggered flushes."""
+    if _ParquetCrashResumeMachine._runs == 0:
+        run_state_machine_as_test(
+            _ParquetCrashResumeMachine, settings=_ParquetCrashResumeMachine.TestCase.settings
+        )
+    assert _ParquetCrashResumeMachine._crashes > 0
+    assert _ParquetCrashResumeMachine._heals > 0
+    assert _ParquetCrashResumeMachine._failed_flushes > 0
+    assert _ParquetCrashResumeMachine._byte_flushes > 0
+    assert _ParquetCrashResumeMachine._demotions > 0

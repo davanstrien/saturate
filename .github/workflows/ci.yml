@@ -120,6 +120,7 @@ jobs:
           from saturate import (
               AdaptiveClient,
               AdaptiveLimiter,
+              ArrowSchemaLike,
               Done,
               FileSink,
               ParquetSink,
@@ -169,8 +170,20 @@ jobs:
           assert_type(stats.rows_processed, int)
           assert_type(existing_ids(out), set[str])
           read_output(out)
-          sink = ParquetSink(out, create=False)
+          class FeaturesLike:
+              @property
+              def arrow_schema(self) -> Any:
+                  return None
+
+
+          carrier: ArrowSchemaLike = FeaturesLike()
+          sink = ParquetSink(out, create=False, flush_bytes=64 * 1024 * 1024, schema=carrier)
           assert_type(sink.error_only_ids, set[str])
+          assert_type(sink.flush_bytes, int | None)
+          ParquetSink(out, create=False, flush_bytes=None)
+          pump([], lambda row: row, lambda body: body, "url", out, schema=carrier)
+          ParquetSink(out, create=False, flush_bytes="128m")  # type: ignore[arg-type]
+          bad_carrier: ArrowSchemaLike = object()  # type: ignore[assignment]
           req_j = make_json_request("/chat/completions", {"model": "m"})
           req_m = make_multipart_request("/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", b"")})
           assert_type(req_j, Request)

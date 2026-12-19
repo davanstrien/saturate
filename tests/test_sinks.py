@@ -2358,24 +2358,64 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
 
 
 def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tmp_path):
-    """Fixed-size lists, list views, and maps in declared schemas must reject undeclared
-    nested struct keys rather than letting Arrow drop them silently."""
+    """Fixed-size lists, list views, pair-list/tuple structs, and map dicts/pairs in declared
+    schemas must reject undeclared nested struct keys rather than letting Arrow drop them."""
     schema = pa.schema(
         [
             ("id", pa.string()),
             ("error", pa.string()),
             ("fixed", pa.list_(pa.struct([("k", pa.string())]), 1)),
+            ("nested_tup", pa.struct([("inner", pa.struct([("a", pa.int64())]))])),
             ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
         ]
     )
     sink = ParquetSink(tmp_path / "out", flush_every=1, schema=schema)
-    sink.probe({"id": "ok", "fixed": [{"k": "a"}], "mapped": {"x": {"k": "b"}}, "error": None})
-    with pytest.raises(ValueError, match=r"fixed\[\]\.extra"):
-        sink.probe({"id": "bad1", "fixed": [{"k": "a", "extra": 1}], "error": None})
-    with pytest.raises(ValueError, match=r"mapped\[\]\.extra"):
-        sink.probe({"id": "bad2", "mapped": {"x": {"k": "b", "extra": 1}}, "error": None})
-    with pytest.raises(ValueError, match=r"mapped\[\]\.extra"):
-        sink.probe({"id": "bad3", "mapped": [("x", {"k": "b", "extra": 1})], "error": None})
+    sink.probe(
+        {
+            "id": "ok",
+            "fixed": [{"k": "a"}],
+            "nested_tup": ({"a": 1},),
+            "mapped": {"x": {"k": "b"}},
+            "error": None,
+        }
+    )
+    bad_cases = [
+        (r"fixed\[\]\.extra", {"id": "b1", "fixed": [{"k": "a", "extra": 1}], "error": None}),
+        (r"fixed\[\]\.extra", {"id": "b2", "fixed": [[("k", "a"), ("extra", 42)]], "error": None}),
+        (r"nested_tup\.inner\.extra", {"id": "b3", "nested_tup": ({"a": 1, "extra": 2},), "error": None}),
+        (r"mapped\[\]\.value\.extra", {"id": "b4", "mapped": {"x": {"k": "b", "extra": 1}}, "error": None}),
+        (
+            r"mapped\[\]\.value\.extra",
+            {"id": "b5", "mapped": [("x", {"k": "b", "extra": 1})], "error": None},
+        ),
+        (
+            r"mapped\[\]\.value\.extra",
+            {"id": "b6", "mapped": [{"key": "x", "value": {"k": "b", "extra": 1}}], "error": None},
+        ),
+        (
+            r"mapped\[\]\.extra",
+            {"id": "b7", "mapped": [{"key": "x", "value": {"k": "b"}, "extra": 99}], "error": None},
+        ),
+        (
+            r"mapped\[\]\.value\.extra",
+            {"id": "b8", "mapped": [[("key", "x"), ("value", {"k": "b", "extra": 1})]], "error": None},
+        ),
+        (
+            r"mapped\[\]\.extra",
+            {
+                "id": "b9",
+                "mapped": [[("key", "x"), ("value", {"k": "b"}), ("extra", 99)]],
+                "error": None,
+            },
+        ),
+    ]
+    for pattern, rec in bad_cases:
+        with pytest.raises(ValueError, match=pattern):
+            sink.probe(rec)
+        direct = ParquetSink(tmp_path / f"direct-{rec['id']}", flush_every=10, schema=schema)
+        direct.append(rec)
+        with pytest.raises(ValueError, match=pattern):
+            direct.flush()
 
 
 def test_hf_flushes_preserve_part_metadata_and_strip_manifest_metadata(monkeypatch):
@@ -2680,14 +2720,23 @@ def test_estimate_bytes_shallow_first_arrow_cycles_and_cap():
     assert _estimate_bytes({"items": ["a" * 1024] * 5000}) >= 5_000_000
     assert _estimate_bytes({"items": [{"b": b"x" * 4096} for _ in range(5000)]}) >= 15_000_000
     assert _estimate_bytes({f"k{i}": b"x" * 100 for i in range(5000)}) >= 500_000
-    # Tail blob past max_nodes is still spotted without exploding intermediate estimates.
+    # Tail blob (scalar OR nested container) past max_nodes is spotted cleanly.
     tail_est = _estimate_bytes({"id": "t", "items": [0] * 5000 + [b"x" * 1_000_000]})
     assert 1_000_000 <= tail_est <= 1_200_000
-    # Unvisited sequence at cap exhaustion samples across the sequence, not seq[0] alone.
+    tail_dict_est = _estimate_bytes({"images": [None] * 5000 + [{"bytes": b"x" * 10_000_000}]})
+    assert 10_000_000 <= tail_dict_est <= 10_200_000
+    # Zero-byte leaf chunks still advance seq_leaves so sparse non-empty heads don't inflate.
+    sparse_empty = _estimate_bytes({"items": [b"x" * 1_000_000] + [b""] * 49_999})
+    assert 1_000_000 <= sparse_empty <= 20_000_000
+    # Unvisited sequence at cap exhaustion samples across the sequence (including nested dicts).
     unvisited_seq = _estimate_bytes(
         {"meta": {f"k{i}": i for i in range(5000)}, "images": [None] + [b"x" * 1_000_000] * 20}
     )
     assert unvisited_seq >= 20_000_000
+    unvisited_nested = _estimate_bytes(
+        {"meta": {f"k{i}": i for i in range(5000)}, "images": [None] + [{"bytes": b"x" * 10_000_000}] * 20}
+    )
+    assert unvisited_nested >= 100_000_000
     # Root-dict blob does not contaminate nested-container averages.
     unskewed = _estimate_bytes({"img": b"x" * 10_000_000, "items": [{"a": 1} for _ in range(5000)]})
     assert 10_000_000 <= unskewed <= 12_000_000

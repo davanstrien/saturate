@@ -75,6 +75,7 @@ _ESTIMATE_MAX_NODES = 4096  # caps traversal work per record
 _SEQ_BATCH = 256  # max sequence elements scanned per turn so wide lists cannot starve siblings
 _SEQ_CONTAINER_BATCH = 32  # pause container sequences so nested dicts/structs score before siblings
 _UNVISITED_SEQ_SAMPLES = 8  # probe points for sequences still unentered at traversal cap
+_TAIL_PROBE_NODES = 32  # bounded one-level budget when probing a sampled tail container at cap
 
 
 Shard = tuple[int, int]  # (rank, world): this run's shard of a fan-out
@@ -359,12 +360,12 @@ def _estimate_bytes(value: object, max_nodes: int = _ESTIMATE_MAX_NODES) -> int:
                                 break
             nodes += end - idx
             idx = end
+            seq_leaves += chunk_leaves + scalar_count
             own_add = chunk_leaf_bytes + scalar_count * 8
             if own_add:
                 self_bytes[cid] += own_add
                 nested_bytes += own_add
                 seq_leaf_bytes += own_add
-                seq_leaves += chunk_leaves + scalar_count
             if idx < n:
                 if nodes < max_nodes:
                     sequences.append((seq, idx, seq_leaf_bytes, seq_leaves, saw_container))
@@ -397,19 +398,25 @@ def _estimate_bytes(value: object, max_nodes: int = _ESTIMATE_MAX_NODES) -> int:
                 saw_sub = False
                 for j in range(k):
                     pos = (j * (rem - 1)) // max(1, k - 1) if k > 1 else 0
-                    sb = _leaf_bytes(seq[pos])
+                    sample_item = seq[pos]
+                    sb = _leaf_bytes(sample_item)
                     if sb is None:
                         saw_sub = True
-                        break
-                    if sb > sample_max:
+                        if max_nodes > _TAIL_PROBE_NODES:
+                            sb = _estimate_bytes(sample_item, max_nodes=_TAIL_PROBE_NODES)
+                    if sb is not None and sb > sample_max:
                         sample_max = sb
-                self_bytes[sid] = 32 + rem * (avg_container if saw_sub else sample_max)
+                per_item = max(avg_container, sample_max) if saw_sub else sample_max
+                self_bytes[sid] = 32 + rem * per_item
             elif saw_container:
                 self_bytes[sid] = self_bytes.get(sid, 32) + rem * avg_container
             else:
                 avg_leaf = max(8, (seq_leaf_bytes + seq_leaves - 1) // max(1, seq_leaves))
                 tail_est = rem * avg_leaf
-                last_b = _leaf_bytes(seq[-1])
+                last_item = seq[-1]
+                last_b = _leaf_bytes(last_item)
+                if last_b is None and max_nodes > _TAIL_PROBE_NODES:
+                    last_b = _estimate_bytes(last_item, max_nodes=_TAIL_PROBE_NODES)
                 if last_b is not None and last_b > avg_leaf:
                     tail_est = last_b + (rem - 1) * avg_leaf
                 self_bytes[sid] = self_bytes.get(sid, 32) + tail_est
@@ -592,8 +599,8 @@ class ParquetSink:
         # (embeddings) at ~1,100 rows/s. Outputs flush by rows (1000), buffered bytes (128 MiB
         # soft part cap), or age (10 s locally, 60 s remotely, where every write is slow), counted
         # from the oldest buffered row whether or not rows keep arriving (the writer flushes a
-        # quiet buffer on the same clock): a crash loses at most one flush of rows, which a resume
-        # re-requests.
+        # quiet buffer on the same clock): a crash loses at most the sink's unflushed buffer (plus
+        # any rows still queued in the writer/pipeline), which a resume re-requests.
         self.flush_every = flush_every if flush_every is not None else 1000
         self.flush_bytes: int | None = checked_bytes
         self.flush_interval_s = (

@@ -66,7 +66,8 @@ class Request:
 
 def make_json_request(route: str, json: Mapping[str, Any]) -> Request:
     """Build a JSON POST request to `route`."""
-    return Request(kind="json", route=route, json=json if isinstance(json, dict) else dict(json))
+    body = dict(json) if isinstance(json, Mapping) and not isinstance(json, dict) else json
+    return Request(kind="json", route=route, json=body)
 
 
 def make_multipart_request(route: str, data: dict[str, Any], files: dict[str, Any]) -> Request:
@@ -78,7 +79,8 @@ def coerce_request(payload: Request | Mapping[str, Any], route: str) -> Request:
     """Accept a plain dict from to_request (POC recipes) as a json request."""
     if isinstance(payload, Request):
         return payload
-    return Request(kind="json", route=route, json=payload if isinstance(payload, dict) else dict(payload))
+    body = dict(payload) if isinstance(payload, Mapping) and not isinstance(payload, dict) else payload
+    return Request(kind="json", route=route, json=body)
 
 
 class Breaker:

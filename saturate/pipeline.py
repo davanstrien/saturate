@@ -87,7 +87,7 @@ class _Run:
     client: AdaptiveClient
     limiter: AdaptiveLimiter
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]]
-    parse: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]
+    parse: Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]]
     route: str
     fail_fast: int
     prepare: anyio.Semaphore  # request bodies built but not yet admitted
@@ -374,6 +374,8 @@ async def _row(run: _Run, id_: str, row: dict) -> None:
         usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
         reasons = finish_reasons(body)
         out = run.parse(row, body)
+        if isinstance(out, Mapping) and not isinstance(out, dict):
+            out = dict(out)
         if not isinstance(out, dict):  # storage contract: rows are dicts
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
         run.publish(Done(id_, row, out, None, usage, reasons))
@@ -405,23 +407,17 @@ async def _build_request(run: _Run, row: dict):
 
 def adapt_parse(
     parse: Callable[..., Mapping[str, Any]],
-) -> Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]:
+) -> Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]]:
     """parse(row, resp) with row passthrough; a parse with one REQUIRED positional parameter
     is parse(resp). Parameters with defaults do not count: `lambda body, model=M: ...` takes
     the response, not the row."""
-
-    def _as_dict(out: Mapping[str, Any]) -> dict[str, Any]:
-        return out if isinstance(out, dict) else dict(out)
-
     try:
         sig = inspect.signature(parse)
     except (TypeError, ValueError):  # a callable with no introspectable signature: the documented form
-        return lambda row, resp: _as_dict(parse(row, resp))
+        return parse
     params = [
         p
         for p in sig.parameters.values()
         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty
     ]
-    if len(params) >= 2:
-        return lambda row, resp: _as_dict(parse(row, resp))
-    return lambda row, resp: _as_dict(parse(resp))
+    return parse if len(params) >= 2 else (lambda row, resp: parse(resp))

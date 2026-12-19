@@ -68,7 +68,7 @@ class StubServer:
         self.json_routes: dict[str, dict] = {}  # extra GET paths answered with JSON (capacity reads)
         self.port = 0
         self.requests = 0  # completion requests served (any status), probes excluded
-        self.probe_log: list[tuple[str, dict]] = []  # (path, body) of every circuit-breaker probe
+        self.probe_log: list[tuple[str, dict]] = []  # (path, body) of every x-saturate-probe request
         self.inflight = 0
         self.peak_inflight = 0
         # diagnostics for a slow test (conftest.py): requests being handled (any kind), the longest

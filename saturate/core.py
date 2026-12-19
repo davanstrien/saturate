@@ -38,7 +38,6 @@ from saturate.transport import (
     Response,
     call_endpoint,
     coerce_request,
-    request_model,
 )
 
 log = logging.getLogger(__name__)
@@ -567,7 +566,7 @@ class AdaptiveClient:
         `on_admit` fires once the request holds a window slot (through() releases its
         prepared-body bound there: from then on the body is in flight, not waiting)."""
         req = coerce_request(request, route)
-        await self.breaker.gate(self._client, f"{self.base}{req.route}", request_model(req))
+        self.breaker.check_alive()
         budget = self._budget
         units = budget.units(req) if budget is not None else 0
         if budget is not None and units > budget.total:  # the engine can never admit it: not sent

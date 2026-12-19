@@ -324,7 +324,7 @@ def test_breaker_aborts_run_when_server_dies(stub, tmp_path, monkeypatch):
     with pytest.raises(FatalTransportError, match="not coming back"):
         pump(rows(50), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
 
-    assert stub.probes >= 1  # the open circuit probed and never saw a live server
+    assert stub.probes == 0 and stub.requests >= 3  # real recovery trials ran; zero synthetic probes
     assert existing_ids(str(tmp_path)) == set()  # nothing durable: every row is re-admitted next run
     assert not list(tmp_path.glob("part-*.parquet"))
     assert not os.path.exists(tmp_path / "__saturate" / "completions" / "shard-0.done")
@@ -332,7 +332,7 @@ def test_breaker_aborts_run_when_server_dies(stub, tmp_path, monkeypatch):
 
 @pytest.fixture
 def quick_breaker(monkeypatch):
-    """threshold=2 trips the circuit on a row's own second failure; the probe retries fast;
+    """threshold=2 trips the circuit on a row's own second failure; half-open trials retry fast;
     the retry ladder's backoff is kept short so the test's cost stays small."""
 
     class QuickBreaker(Breaker):
@@ -344,7 +344,7 @@ def quick_breaker(monkeypatch):
 
 
 def down_then_up(n):
-    """status_for: 503 for the first n POSTs (probes included), 200 after."""
+    """status_for: 503 for the first n POSTs, 200 after."""
     calls = 0
 
     def status(request):
@@ -355,11 +355,17 @@ def down_then_up(n):
     return status
 
 
-def test_breaker_probes_the_request_route_with_a_tiny_body(stub, tmp_path, quick_breaker):
-    """A non-chat workload whose server 503s for a while: the recovery probe hits the route
-    the run uses (/embeddings) with the tiny generic body carrying the run's model — never
-    /chat/completions, never the caller's own body."""
-    stub.status_for = down_then_up(6)
+def test_breaker_recovers_non_chat_route_with_real_requests(stub, tmp_path, quick_breaker):
+    """A non-chat workload whose server 503s for a while: half-open recovery sends real caller
+    requests to /embeddings with zero synthetic chat probes, and recovers every row."""
+    seen_bodies: list[dict] = []
+    inner = down_then_up(6)
+
+    def status(request):
+        seen_bodies.append(request)
+        return inner(request)
+
+    stub.status_for = status
     stats = pump(
         rows(12),
         lambda r: {"model": "stub", "input": [r["text"]]},
@@ -370,46 +376,64 @@ def test_breaker_probes_the_request_route_with_a_tiny_body(stub, tmp_path, quick
         route="/embeddings",
     )
 
-    assert stats.breaker_opens >= 1 and stub.probes >= 1
-    assert {path for path, _ in stub.probe_log} == {"/v1/embeddings"}
-    assert all(
-        body["model"] == "stub" and body["max_tokens"] == 1 and body["input"] == "hi"
-        for _, body in stub.probe_log
-    )
+    assert stats.breaker_opens >= 1
+    assert stub.probes == 0  # zero synthetic chat probes
+    assert all("messages" not in b and isinstance(b.get("input"), list) for b in seen_bodies)
     assert (stats.rows_processed, stats.rows_failed) == (12, 0)  # the run recovered
 
 
-def test_breaker_probe_answers_inside_its_timeout_when_generations_are_long(
-    stub, tmp_path, quick_breaker, monkeypatch
-):
-    """Rows ask for long generations the server takes longer than the probe timeout to answer;
-    the probe (max_tokens=1) answers at once, so a healthy server closes the circuit."""
-    monkeypatch.setattr(saturate.transport, "PROBE_TIMEOUT_S", 0.3)
-    stub.latency_for = lambda request: 0.0 if request.get("max_tokens") == 1 else 1.0
+def test_breaker_recovers_long_generations_without_double_sending(stub, tmp_path, quick_breaker):
+    """A real recovery trial that completes a slower generation closes the circuit AND returns
+    its real response directly — never artificially cut off or double-sent."""
+    stub.latency_s = 0.2
     stub.status_for = down_then_up(4)
     long_request = lambda r: {**to_request(r), "max_tokens": 4096}  # noqa: E731
-    t = time.monotonic()
     stats = pump(rows(6), long_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
-    elapsed = time.monotonic() - t
 
-    assert stats.breaker_opens >= 1 and stub.probes >= 1
-    assert all(body["max_tokens"] == 1 for _, body in stub.probe_log)  # a row body would have timed out
+    assert stats.breaker_opens >= 1
+    assert stub.probes == 0
     assert (stats.rows_processed, stats.rows_failed) == (6, 0)
-    print(f"probe-timeout run: {elapsed:.2f}s, {stub.probes} probes")
+    assert stub.requests == 4 + 6  # 4 initial 503s + 6 real successes; trial response not resent
 
 
-def test_poison_rows_do_not_hold_the_circuit_open(stub, tmp_path, quick_breaker, monkeypatch):
-    """Every row makes the server 500 (poison) while the server itself is healthy: the probe
-    must not re-send a poison body, or the circuit never closes and the run aborts. The
-    probe closes it and the poison rows land as error rows."""
+def test_poison_4xx_trial_closes_circuit_and_poison_500_rotates_to_healthy_rows(
+    stub, tmp_path, quick_breaker, monkeypatch
+):
+    """When a poison-422 row is elected as a recovery trial, the 422 proves the server is alive
+    and closes the circuit; when poison-500 rows trip the breaker alongside healthy rows in the
+    window, FIFO trial rotation reaches a healthy row, closes the circuit, and lands every row."""
+    # 1. Poison-422 trial closes an open circuit while landing only the 422 row as an error.
+    out1 = tmp_path / "p422"
+    outage_left = [2]
+
+    def status_422(request):
+        msg = str(request.get("messages"))
+        if "poison" in msg:
+            return 422
+        if outage_left[0] > 0:
+            outage_left[0] -= 1
+            return 503
+        return 200
+
+    stub.status_for = status_422
+    data1 = [{"text": "ok 0"}, {"text": "ok 1"}, {"text": "poison 2"}, {"text": "ok 3"}]
+    stats1 = pump(
+        data1, to_request, parse, endpoint=stub.endpoint, output=str(out1), window=Fixed(4), fail_fast=0
+    )
+    assert stats1.breaker_opens >= 1 and stub.probes == 0
+    assert (stats1.rows_processed, stats1.rows_failed) == (3, 1)
+
+    # 2. Poison-500 rows trip the breaker; subsequent healthy rows trial recovery, close it, and succeed.
+    out2 = tmp_path / "p500"
     monkeypatch.setattr(saturate.transport, "RETRY_ACTIVE", False)
     stub.status_for = lambda request: 500 if "poison" in str(request.get("messages")) else 200
-    data = [{"text": f"poison {i}"} for i in range(6)]
-    stats = pump(data, to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(2))
-
-    assert stats.breaker_opens >= 1 and stub.probes >= 1
-    assert (stats.rows_processed, stats.rows_failed) == (0, 6)
-    assert existing_ids(str(tmp_path), retry_errors=True) == set()  # all six durable as error rows
+    data2 = [{"text": "poison 0"}, {"text": "poison 1"}, {"text": "ok 2"}, {"text": "ok 3"}, {"text": "ok 4"}]
+    stats2 = pump(
+        data2, to_request, parse, endpoint=stub.endpoint, output=str(out2), window=Fixed(2), fail_fast=0
+    )
+    assert stats2.breaker_opens == 1 and stub.probes == 0
+    assert (stats2.rows_processed, stats2.rows_failed) == (3, 2)
+    assert len(existing_ids(str(out2))) == 5 and len(existing_ids(str(out2), retry_errors=True)) == 3
 
 
 def test_a_slow_parse_reads_loop_bound(stub, tmp_path):

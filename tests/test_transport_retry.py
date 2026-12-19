@@ -444,8 +444,9 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
             super().__init__()
             self.gates = 0
 
-        async def gate(self, client, probe_url, model=None) -> None:
+        async def acquire(self):
             self.gates += 1
+            return await super().acquire()
 
     breaker = _CountingBreaker()
 
@@ -536,9 +537,10 @@ def test_retry_send_always_receives_positive_timeout_under_clock_jitter():
             idx += 1
 
         class _SlowGate(Breaker):
-            async def gate(self, client, probe_url, model=None) -> None:
+            async def acquire(self):
                 nonlocal now
                 now += ticks[min(idx, 4)][1]
+                return await super().acquire()
 
         class _Paced429Client:
             timeouts = Timeouts()
@@ -597,8 +599,9 @@ def test_breaker_open_time_credited_back_to_budget(monkeypatch):
     monkeypatch.setattr(transport, "RETRY_BUDGET_S", 0.05)
 
     class SlowGate(Breaker):
-        async def gate(self, client, probe_url, model=None):
+        async def acquire(self):
             await asyncio.sleep(0.1)  # longer than the entire budget
+            return await super().acquire()
 
     class _OkJson(_Resp):
         def json(self):
@@ -766,7 +769,13 @@ def test_a_row_that_always_fails_counts_as_backpressure_once(monkeypatch):
     monkeypatch.setattr(transport.asyncio, "sleep", no_sleep)
     fails = []
     breaker = Breaker()
-    monkeypatch.setattr(breaker, "fail", lambda: fails.append(1))
+    orig_fail = breaker.record_failure
+
+    def count_fail(permit=None):
+        fails.append(1)
+        orig_fail(permit)
+
+    monkeypatch.setattr(breaker, "record_failure", count_fail)
     observed = _Observed()
     client = _Client(_Resp(500))
     resp, fail = asyncio.run(
@@ -960,11 +969,12 @@ def test_call_endpoint_never_sleeps_without_buying_a_retry(budget, steps):
         return orig_next_wait(delay, retry_after, uniform=at(frac))
 
     class _FakeBreaker(Breaker):
-        async def gate(self, client, probe_url, model=None) -> None:
+        async def acquire(self):
             nonlocal now, t0_est
             g0 = now
             now += steps[idx][1]
             t0_est += now - g0
+            return await super().acquire()
 
     class _FakeClient:
         timeouts = Timeouts()

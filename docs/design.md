@@ -73,7 +73,7 @@ errored id is called healing; readers let the success win.
 | `controller.py` | pure `decide(obs, limit) -> new_limit`: `Fixed(n)` or `Auto` (below) |
 | `signals.py` | engine metrics scrape (`HttpScrape`: the `METRICS` table covers vLLM, SGLang, llama.cpp and TensorRT-LLM; TEI's one metric only names the engine) or none (`Null`); the startup `probe` (engine, capacity, metrics on?) |
 | `http.py` | `HttpClient`: one pooled aiohttp session per client |
-| `transport.py` | typed `Request` (json ⊕ multipart, `response="json"\|"text"\|"bytes"`), `Response`, `Failure`, RFC 9110 retry ladder, circuit breaker |
+| `transport.py` | typed `Request` (json ⊕ multipart, `response="json"\|"text"\|"bytes"`), `Response`, `Failure`, RFC 9110 retry ladder, route-agnostic half-open circuit breaker |
 | `core.py` | `AdaptiveLimiter` (slot/observe; the admission window is an anyio `CapacityLimiter` the controller resizes each tick) → `AdaptiveClient.send()` (+ `post()` compat) |
 | `pipeline.py` | `through()` and `ResponseParser`: rows in, a stream of `Done` results out (`id`, `row`, `out`, `error`, `usage`, `finish_reasons`, `error_kind`); [pipeline.md](pipeline.md) |
 | `writer.py` | `drain()`: finished rows to the sink on one writer thread; re-exports `SinkHooks`/`sink_hooks()` |

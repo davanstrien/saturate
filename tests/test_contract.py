@@ -971,13 +971,13 @@ def test_a_2xx_without_valid_json_is_a_server_error_not_a_success(stub, no_retri
 
 
 def test_a_proxy_page_for_every_request_ends_the_run_through_the_breaker(stub, tmp_path, quick_breaker):
-    """Every answer, the breaker's probe included, is a 200 HTML page: something stands in for
-    the server. The probe must not read that as recovery, or the circuit opens and closes
-    without end; it stays open and the run ends when the breaker gives up."""
+    """Every answer is a 200 HTML page: something stands in for the server. Half-open recovery
+    trials must not read that as recovery, or the circuit opens and closes without end; it
+    stays open and the run ends when the breaker gives up."""
     stub.raw_for = lambda request: b"<html>maintenance</html>"
     with pytest.raises(FatalTransportError, match="not coming back"):
         run_checked(lambda: pipeline(stub.endpoint, rows(20), ParquetSink(str(tmp_path)), fail_fast=0))
-    assert stub.probes >= 2  # it kept probing; it never closed on the page
+    assert stub.probes == 0 and stub.requests >= 4  # real trials only; never closed on the page
 
 
 def test_a_flush_error_on_a_run_that_did_not_fail_is_raised(stub):
@@ -1424,6 +1424,8 @@ class CountingClient(HttpClient):
 
 
 def test_concurrent_callers_elect_one_prober_and_pass_only_when_it_closes(stub):
+    from saturate.transport import call_endpoint, make_json_request
+
     healthy = threading.Event()
     stub.status_for = lambda request: 200 if healthy.is_set() else 503
     stub.latency_s = 0.01
@@ -1431,22 +1433,29 @@ def test_concurrent_callers_elect_one_prober_and_pass_only_when_it_closes(stub):
     async def go():
         breaker = Breaker(threshold=1, probe_interval=0.01)
         breaker.fail()
-        client = CountingClient()  # `async with ... as client` would type it as HttpClient, without `peak`
+        client = CountingClient()
+        req = make_json_request("/chat/completions", default_to_request({"text": "hi"}))
         async with client:
-            url = f"{stub.endpoint}/chat/completions"
-            gates = [asyncio.ensure_future(breaker.gate(client, url, "stub")) for _ in range(10)]
-            await until(lambda: stub.probes >= 3, "three failed probes")
-            assert not any(g.done() for g in gates)  # nobody passes an open circuit
+            calls = [
+                asyncio.ensure_future(call_endpoint(client, stub.endpoint, req, breaker, lambda _: None))
+                for _ in range(10)
+            ]
+            await until(lambda: stub.requests >= 3, "three failed recovery trials")
+            assert not any(c.done() for c in calls)  # nobody passes an open circuit
+            assert client.peak == 1  # one trial at a time while open, never ten
             healthy.set()
-            await asyncio.wait_for(asyncio.gather(*gates), 5.0)
-        return breaker, client.peak
+            results = await asyncio.wait_for(asyncio.gather(*calls), 5.0)
+        assert all(resp is not None and err is None for resp, err in results)
+        return breaker
 
-    breaker, peak = run_checked(go)
+    breaker = run_checked(go)
     assert breaker.opens == 1
-    assert peak == 1  # one probe at a time, never ten
+    assert stub.probes == 0  # real requests only, zero synthetic probes
 
 
 def test_a_cancelled_prober_hands_over_and_the_waiters_pass_only_when_it_closes(stub):
+    from saturate.transport import call_endpoint, make_json_request
+
     healthy = threading.Event()
     stub.status_for = lambda request: 200 if healthy.is_set() else 503
     stub.latency_s = 0.01
@@ -1454,43 +1463,51 @@ def test_a_cancelled_prober_hands_over_and_the_waiters_pass_only_when_it_closes(
     async def go():
         breaker = Breaker(threshold=1, probe_interval=0.01)
         breaker.fail()
-        client = CountingClient()  # `async with ... as client` would type it as HttpClient, without `peak`
+        client = CountingClient()
+        req = make_json_request("/chat/completions", default_to_request({"text": "hi"}))
         async with client:
-            url = f"{stub.endpoint}/chat/completions"
-            prober = asyncio.ensure_future(breaker.gate(client, url, "stub"))
-            await until(lambda: stub.probes >= 1, "the first caller probing")
-            waiters = [asyncio.ensure_future(breaker.gate(client, url, "stub")) for _ in range(2)]
+            trialer = asyncio.ensure_future(
+                call_endpoint(client, stub.endpoint, req, breaker, lambda _: None)
+            )
+            await until(lambda: stub.requests >= 1, "the first caller trialing")
+            waiters = [
+                asyncio.ensure_future(call_endpoint(client, stub.endpoint, req, breaker, lambda _: None))
+                for _ in range(2)
+            ]
             await asyncio.sleep(0.02)
-            prober.cancel()
-            await asyncio.gather(prober, return_exceptions=True)
-            at_cancel = stub.probes
-            await until(lambda: stub.probes >= at_cancel + 2, "a waiter probing in its place")
+            trialer.cancel()
+            await asyncio.gather(trialer, return_exceptions=True)
+            at_cancel = stub.requests
+            await until(lambda: stub.requests >= at_cancel + 2, "a waiter trialing in its place")
             assert not any(w.done() for w in waiters)  # still open: nobody passes
+            assert client.peak == 1
             healthy.set()
-            await asyncio.wait_for(asyncio.gather(*waiters), 5.0)
-        return breaker, client.peak
+            results = await asyncio.wait_for(asyncio.gather(*waiters), 5.0)
+        assert all(resp is not None and err is None for resp, err in results)
+        return breaker
 
-    breaker, peak = run_checked(go)
-    assert breaker.opens == 2  # re-opened by a waiter, not left unattended
-    assert peak == 1
+    breaker = run_checked(go)
+    assert breaker.opens == 1  # one shared outage epoch: cancelling a trial never double-counts opens
+    assert stub.probes == 0
 
 
 def test_an_open_breaker_gives_up_on_time_whatever_the_probe_interval(stub):
-    """max_open_s bounds the whole outage: probes and the sleeps between them are cut to it."""
+    """max_open_s bounds the whole outage: trials and the sleeps between them are cut to it."""
     import time
 
     from saturate.http import HttpClient
-    from saturate.transport import Breaker, FatalTransportError
+    from saturate.transport import Breaker, FatalTransportError, call_endpoint, make_json_request
 
     stub.status_for = lambda request: 503
 
     async def go():
         breaker = Breaker(threshold=1, probe_interval=30.0, max_open_s=0.3)
         breaker.fail()
+        req = make_json_request("/chat/completions", default_to_request({"text": "hi"}))
         async with HttpClient() as client:
             t = time.monotonic()
             with pytest.raises(FatalTransportError):
-                await breaker.gate(client, f"{stub.endpoint}/chat/completions", "stub")
+                await call_endpoint(client, stub.endpoint, req, breaker, lambda _: None)
             return time.monotonic() - t
 
     assert asyncio.run(go()) < 2.0
@@ -1500,17 +1517,18 @@ def test_an_open_breaker_gives_up_on_time_when_a_probe_hangs(stub):
     import time
 
     from saturate.http import HttpClient
-    from saturate.transport import Breaker, FatalTransportError
+    from saturate.transport import Breaker, FatalTransportError, call_endpoint, make_json_request
 
-    stub.latency_s = 1.0  # every probe hangs longer than the breaker may stay open (0.3 s)
+    stub.latency_s = 1.0  # every trial hangs longer than the breaker may stay open (0.3 s)
 
     async def go():
         breaker = Breaker(threshold=1, probe_interval=0.01, max_open_s=0.3)
         breaker.fail()
+        req = make_json_request("/chat/completions", default_to_request({"text": "hi"}))
         async with HttpClient() as client:
             t = time.monotonic()
             with pytest.raises(FatalTransportError):
-                await breaker.gate(client, f"{stub.endpoint}/chat/completions", "stub")
+                await call_endpoint(client, stub.endpoint, req, breaker, lambda _: None)
             return time.monotonic() - t
 
     assert asyncio.run(go()) < 2.0

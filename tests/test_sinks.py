@@ -2382,6 +2382,8 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
     bad_cases = [
         (r"fixed\[\]\.extra", {"id": "b1", "fixed": [{"k": "a", "extra": 1}], "error": None}),
         (r"fixed\[\]\.extra", {"id": "b2", "fixed": [[("k", "a"), ("extra", 42)]], "error": None}),
+        (r"fixed\[\]\.k", {"id": "b2dup", "fixed": [[("k", "first"), ("k", "second")]], "error": None}),
+        (r"fixed\[\]\[1\]", {"id": "b2raw", "fixed": [[("k", "first"), "surplus"]], "error": None}),
         (r"nested_tup\.inner\.extra", {"id": "b3", "nested_tup": ({"a": 1, "extra": 2},), "error": None}),
         (r"mapped\[\]\.value\.extra", {"id": "b4", "mapped": {"x": {"k": "b", "extra": 1}}, "error": None}),
         (
@@ -2405,6 +2407,14 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
             {
                 "id": "b9",
                 "mapped": [[("key", "x"), ("value", {"k": "b"}), ("extra", 99)]],
+                "error": None,
+            },
+        ),
+        (
+            r"mapped\[\]\.key",
+            {
+                "id": "b10",
+                "mapped": [[("key", "x"), ("value", {"k": "b"}), ("key", "dup")]],
                 "error": None,
             },
         ),

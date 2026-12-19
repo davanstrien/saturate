@@ -204,9 +204,15 @@ def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
                 else:
                     found.append(f"{path}.{key}")
         elif isinstance(value, list):
-            # PyArrow also builds structs from lists of (name, value) pairs and silently drops
-            # trailing pairs whose names are outside the declared struct.
-            for pair in value:
+            # PyArrow builds structs from lists of (name, value) pairs by position and silently
+            # ignores every element at index >= len(declared_type), even repeated names or non-pairs.
+            for idx, pair in enumerate(value):
+                if idx >= len(declared_type):
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2 and isinstance(pair[0], str):
+                        found.append(f"{path}.{pair[0]}")
+                    else:
+                        found.append(f"{path}[{idx}]")
+                    continue
                 if isinstance(pair, (list, tuple)) and len(pair) == 2 and isinstance(pair[0], str):
                     key, inner = pair
                     if key in names:

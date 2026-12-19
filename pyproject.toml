@@ -62,6 +62,9 @@ exclude = ["*.md"]  # Markdown snippets: blacken-docs (CI), at 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
+[tool.ty.src]
+exclude = ["tests/typing"]  # wheel-consumer fixture checked under mypy + basedpyright in CI
+
 [tool.ty.terminal]
 error-on-warning = true
 

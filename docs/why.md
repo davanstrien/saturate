@@ -173,7 +173,7 @@ actual rate. At ≤216 req/s the two are identical.
   dataclass drops, we had to fork and add `InferenceResult.reasoning`.
   > Receipt: `datatrove/pipeline/inference/types.py`, the `InferenceResult` dataclass @ `9f044f1`
   > (three fields, no `reasoning`); fork commit `f7df218` **(internal fork, not in this repo)**.
-  saturate's `parse(row, resp)` sees the raw response body; nothing to fork.
+  saturate's `parse(row, resp)` sees the whole decoded JSON response body; nothing to fork.
 
 **Complementary, not competitive.** The innermost saturate layer is an adaptive *semaphore*, not
 a client — `AdaptiveLimiter` with `slot()` / `observe()`. Dropping it into datatrove is a ~5-line
@@ -498,8 +498,8 @@ as typed array columns in parquet with zstd, and are read back without parsing.
   > Receipt: RESULTS.md §Soak.
 
 And across concurrent writers with no coordinator: 4 Jobs, 4 engines, one output directory —
-80 parts, 4,000 records, 4,000 unique, 0 duplicates, with each shard's controller finding its own
-equilibrium (80/80/72/32).
+80 parts, 4,000 records, 4,000 unique, 0 duplicates, with each shard's controller settling at
+its own window (80/80/72/32; settled values, not claimed as equilibria).
 
 > Receipt: RESULTS.md §Fan-out.
 
@@ -540,7 +540,7 @@ there is no error record and failures simply retry next run. That is a real loss
 "error rows, not lost rows" invariant, and it is documented as the trade rather than papered
 over.
 
-> Receipt: `README.md` §Bring your own IO; `CONTRACT.md` §4.
+> Receipt: `README.md` §Bring your own IO (`FileSink` trade; `CONTRACT.md` §4 scopes durable error rows to `ParquetSink`).
 
 **Honest counter.** For a few thousand rows, JSONL plus `sort -u` is fine and needs no library.
 The parquet contract earns its keep at the point where you have array columns, multiple concurrent

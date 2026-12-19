@@ -10,9 +10,13 @@ which is what an A/B across a rewrite needs.
 | `serve.py` | the test stub server in its own process (no GIL shared with the client) |
 | `ab.py` | two versions, interleaved runs, head/base ratio with a 95% bootstrap interval |
 | `jobs_ab.sh` | the same A/B against a real vLLM engine inside one HF Job |
-| `live_checks.py` | four end-to-end checks against a real engine (see the end of this page) |
+| `live_checks.py` | four row-count checks against a real engine, plus a fifth signals check with `--engine` (see the end of this page) |
+| `jobs_live.sh` | HF Job wrapper that runs `live_checks.py --engine` and writes `results/live-checks-*.jsonl` |
+| `matrix.py` | runs one Auto-vs-Fixed sweep cell against a running engine |
+| `matrix_cells.py` | lists, launches (`jobs_matrix.sh`), and summarises the 14-cell HF Jobs matrix (`results/matrix-*.jsonl`) |
+| `jobs_matrix.sh` | HF Job wrapper executed per matrix cell by `matrix_cells.py` |
 | `controller_sim.py` | `Auto` from any git refs against simulated engines (`tests/sim_engine.py`): one table of throughput share, latency, failures and ramp time |
-| `results/` | JSON from runs worth keeping (each names its base and head commits) |
+| `results/` | `ab.py` JSON outputs (base/head commits) plus JSONL logs from matrix, live-check, and route runs |
 
 ## Run
 

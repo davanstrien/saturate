@@ -22,7 +22,8 @@ PyPI. Lock and run with user config off (`UV_NO_CONFIG=1 uv lock`, and the same 
 `exclude-newer` otherwise lands in the lock.
 
 **Contract tests** (`tests/test_contract.py`) pin what each kind of failure does to a run and what
-the concurrency primitives guarantee, through public entry points only. Tests marked `internals`
+the concurrency primitives guarantee, through public entry points plus a marked transitional-seams
+section (and a few `internals`-marked tests). Tests marked `internals`
 reach into plumbing that is expected to change; `pytest -m 'not internals'` is the suite a
 refactor must pass unchanged.
 

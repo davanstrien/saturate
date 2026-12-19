@@ -79,7 +79,7 @@ max throughput, no crash-resume requirement, no second consumer: in-process is s
 marginally faster, and you should just do it. That is why the transport is a seam (bring your own through
 `AdaptiveLimiter`) and in-process is the planned post-v1 transport, not a rejected idea.
 
-> Receipt: [history/decisions.md](history/decisions.md) #15 — "transport option, not redesign".
+> Receipt: [decisions.md](decisions.md) #15 — "transport option, not redesign".
 
 **Honest scoping of the adaptive controller.** The controller is a *remote/shared-endpoint*
 thesis. In-process it degenerates to a fixed feed-ahead window, and the spike shows the window
@@ -241,7 +241,7 @@ discovering it by probing burns 429s for no information. That is why rate-limit 
 separate concept (a Pacer over the transport), explicitly deferred rather than folded into the
 controller.
 
-> Receipt: [history/decisions.md](history/decisions.md) #14 — "Pacer: DEFER post-v1; seams only".
+> Receipt: [decisions.md](decisions.md) #14 — "Pacer: DEFER post-v1; seams only".
 
 Curator also has real things we do not: a transparent fingerprinted request cache, structured
 outputs, provider batch-API support, and a much larger user base.
@@ -336,7 +336,7 @@ signal reaches the admission loop. That is structurally `AdaptiveLimiter.slot()/
 adopted their outcome-classification lesson — `observe()` takes a classified outcome, not a bare
 bool.
 
-> Receipt: [history/functional-core-proposal.md](history/functional-core-proposal.md) §NVIDIA DataDesigner; [history/decisions.md](history/decisions.md)
+> Receipt: [history/functional-core-proposal.md](history/functional-core-proposal.md) §NVIDIA DataDesigner; [decisions.md](decisions.md)
 > §Prior-art correction 2026-07-28.
 
 ---
@@ -363,7 +363,7 @@ follow. So: the semantics are contractual, the spellings are not. That is exactl
 table matches both prefix spellings and the scrape falls back to blind mode when it finds no
 gauges, rather than assuming names are stable.
 
-> Receipt: [history/decisions.md](history/decisions.md) #6; the live demonstration that
+> Receipt: [decisions.md](decisions.md) #6; the live demonstration that
 > spellings drift is https://github.com/sgl-project/sglang/issues/12618 — SGLang users saw
 > `sglang_` where the exporter emits `sglang:` (collector-side normalization, not an
 > exporter rename; the fix touched only a Grafana dashboard). Matching both spellings
@@ -594,7 +594,7 @@ elsewhere, here is its current status.
 | Claim | Status | Why |
 |---|---|---|
 | "datatrove's client costs 2.1× / 2.8×" | **REFUTED** | Controlled GPU A/B: 1.00×, all three arms. Cause was node contention. Receipt: datatrove-overhead probe notes **(internal)**, 2026-07-17 §GPU A/B, job `6a59f921d216bd6f3a1fad87`. |
-| "No datagen framework adapts at runtime" / "nobody adapts" | **RETIRED** | DataDesigner ships AIMD admission, default-on. Use the narrowed claim in §6. Receipt: [history/decisions.md](history/decisions.md) §Prior-art correction. |
+| "No datagen framework adapts at runtime" / "nobody adapts" | **RETIRED** | DataDesigner ships AIMD admission, default-on. Use the narrowed claim in §6. Receipt: [decisions.md](decisions.md) §Prior-art correction. |
 | "Nobody owns cost tracking" | **RETIRED** | batchata and BatchLLM ship budget-as-run-parameter; LiteLLM owns gateway budgets. Defensible remainder: per-row dollar *provenance* in the output data, self-hosted cost modeling, HF-native resumable parquet. Receipt: the design survey **(internal)** §1 finding 3 (corrected). |
 | "The keep-alive HTTP client is a performance fix" | **RETIRED** | raw == pooled == bare at 1.00× on a real vLLM. Pooled only helps at ~1000+ req/s with very short outputs. Receipt: datatrove-overhead probe notes **(internal)**, 2026-07-17 §What this means. |
 | "llm-d-async does AIMD on scraped /metrics" | **IMPRECISE** | The gauge-scrape gate is in `llm-d-async`; the AIMD dispatcher is in `llm-d-batch-gateway` and its signal is response status. See §7. |

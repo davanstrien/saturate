@@ -10,16 +10,16 @@ not substrate: `pumpjack-poc` is frozen; this repo is judged by `pumpjack-oracle
 | 1 | Layout | 9 modules (+`sources`). Scope-creep rule (final form, 2026-07-28): surface grows only by deliberate, recorded decision — a decisions.md entry naming the new surface and why. No line counting (the numeric ceiling/note is retired; its history below) |
 | 2 | Request | Typed union json⊕multipart, `.kind` discriminator; `_files` hack dead |
 | 3 | parse | `parse(row, resp)` row passthrough; single-arg `parse(resp)` also accepted (introspected) — keeps oracle + POC recipes working |
-| 4 | Engine | Boot templates (vllm/sglang/sgl-omni/llamacpp) + ceiling-flag table; readiness = health×N + trial response (**alive-only by default**: <500 incl. 404; workload-strict via `ready_accept=`); killpg group lifecycle; GGUF = download weights |
+| 4 | Engine | Boot templates (vllm/sglang/sgl-omni/llamacpp) + ceiling-flag table; readiness = health×N + trial response (**alive-only by default**: <500 incl. 404; workload-strict via `ready_accept=`); killpg group lifecycle; GGUF = download weights *(amended 2026-12-19: built-in templates are `vllm`/`sglang`/`llamacpp`; other engines such as `sglang-omni` use `cmd=`)* |
 | 5 | Controller | Sans-IO `decide(obs, limit)`; **throughput-primary, gauges secondary, blind AIMD floor**; debounced slow-start exit (the traces' priority fix); two-condition cut (kv high AND hits low); fixed band pending calibration grid; 429+Retry-After honored, never cut; `breaker_max_open_s` so a dead server exits |
-| 6 | Signals | `SignalSource` seam: `http-scrape` (MVP) / `in-process` (post-v1) / `none`. Scrape table keyed on GAIE model-server-protocol semantics, **dual prefix spellings** (`vllm:`/`vllm_`, `sglang:`/`sglang_`) — SGLang broke once (#12618), vLLM flip is roadmapped |
+| 6 | Signals | `SignalSource` seam: `http-scrape` (MVP) / `in-process` (post-v1) / `none`. Scrape table keyed on GAIE model-server-protocol semantics, **dual prefix spellings** (`vllm:`/`vllm_`, `sglang:`/`sglang_`) — SGLang broke once (#12618), vLLM flip is roadmapped *(amended 2026-12-19: vLLM #33824 was rejected; SGLang #12618 was collector-side normalisation; dual spellings remain cheap insurance)* |
 | 7 | Sink | `_manifest/` sidecar 1:1 with parts; manifest-first **exact** resume (unmatched parts scanned individually — kill-safe, no dupes); minimal-effort implementation per Daniel's steer |
 | 8 | CONTRACT | Frozen 2026-07-27 (this repo). id = content-hash default (`content_id`), simplest correct form |
 | 9 | Name/repo | `pumpjack` working name; private `davanstrien/pumpjack`, GitHub before PyPI; name not precious. Layer split (Daniel): "Inference Pipelines"-style official layer sits ON TOP of this client; HF names the wrapper, this library keeps its own identity |
 | 10 | Schemas | Telemetry v1 = 8 core + `tok_s`/`kv`/`hits`/`preempts`; Stats v1 = POC 11 keys + `breaker_opens`. Frozen in CONTRACT §6–7 |
 | 11 | Recipes | uv-scripts stay static mini-pumps; pilot = lighton-ocr2 transport swap, gate: name + CONTRACT + pilot green. Not this build |
 | 12 | Micro-batch-as-row | **PROVEN LIVE for embeddings** (64/req vLLM, 32/req TEI — array input is OpenAI-spec and effectively universal on `/v1/embeddings`). Route matrix (2026-07-28): `/embeddings` universal · `/completions` accepts `prompt: [list]` on vLLM+SGLang → a cheap high-rate escape for base-model workloads, worth trying BEFORE the in-process transport · `/chat/completions` never batches (spec: one conversation/request; `n`=samples) → chat keeps the in-process case alive |
-| 13 | Embeddings/TEI | DEFER. TEI-side steer (2026-07-27): TEI router is **token-based** (`--max-batch-tokens`, opt. `--max-batch-requests`); `/embed` takes string or list → batch-per-request natively supported; right admission unit is likely tokens. TEI dialect gauge ready when needed: `te_queue_size` (canonical KEDA signal). Ref: the TEI FineWiki/Cloud Run example (hf.co/docs/google-cloud) |
+| 13 | Embeddings/TEI | DEFER. TEI-side steer (2026-07-27): TEI router is **token-based** (`--max-batch-tokens`, opt. `--max-batch-requests`); `/embed` takes string or list → batch-per-request natively supported; right admission unit is likely tokens. TEI dialect gauge ready when needed: `te_queue_size` (canonical KEDA signal). Ref: the TEI FineWiki/Cloud Run example (hf.co/docs/google-cloud) *(amended 2026-12-19: TEI capacity budget landed in `core.py` + `signals.py`; `te_queue_size` only names the engine and remains unread because queue depth is not overload evidence for embedding batching)* |
 | 14 | Pacer | DEFER post-v1; seams only (header-dialect slot, 429 taxonomy in controller) |
 | 15 | In-process async transports | Engine-side steer (2026-07-27): use AsyncLLM, manage concurrency with asyncio, skip /metrics. SGLang parallel: `sgl.Engine.async_generate`. Verdict: **transport option, not redesign** — neither has persistence/resume/admission/remote; `Transport` is a protocol from day 0 (HTTP-only impl in MVP); the adaptive controller is a remote/shared-endpoint thesis, in-process degenerates to a Fixed feed-ahead window |
 
@@ -215,3 +215,38 @@ first module, `compile_cache`.
 - **Promotion / removal.** Promote (e.g. to an `Engine` option) only with receipts on more
   engines and GPUs and a stable profile for a few engine releases; remove when the engines or
   the platform persist these caches themselves.
+
+## 0.4 interface boundaries and format-agnostic direction (2026-12-19)
+
+Recorded per Decision #1 before landing the `0.4` PR series. Guiding principle: supporting more
+modalities (text, JSON, audio, images, video, PDF, embeddings, arbitrary bytes) and more HTTP
+providers should make the core understand **less**, never more.
+
+- **One canonical exchange & explicit response parsing:** introduce frozen `Response(body,
+  headers, status_code)` and `Failure(kind, message)`, with one canonical client method
+  `AdaptiveClient.send(request) -> (Response | None, Failure | None)` (`post()` remains a
+  body-only compatibility wrapper, preserving subclasses that override `post()`). Freeze legacy
+  1- and 2-argument `parse` introspection; opt into `(row, Response)` explicitly via a
+  non-callable `ResponseParser(fn)` wrapper rather than a third positional argument.
+- **Format- and provider-agnostic transport (`transport.py`):** add `Request.response` in
+  `Literal["json", "text", "bytes"]` (default `"json"`) and enforce `Request` `kind` XOR at
+  construction. `"json"` mode accepts any valid JSON value (including arrays such as TEI
+  `/embed`/`/rerank`; `parse() -> dict` remains the storage invariant) and handles `204 No
+  Content` cleanly. Keep `transport.py` free of MIME-prefix lists, vendor-prefixed token
+  headers, `200`-body error-envelope heuristics, and `503` message matching: stick to RFC 9110
+  status/header rules (`408`, `Retry-After` on `429`/`5xx`), strict stdlib charset decoding,
+  and generic fallback headers (`x-prompt-tokens`, `x-completion-tokens`, `x-finish-reason`).
+- **Route-agnostic half-open `Breaker`:** replace synthetic OpenAI chat `probe_body()` probes
+  on open circuits with a single real-request half-open trial under one shared outage deadline
+  (moving `probe_body()` into `engine.py` where local readiness lives).
+- **Minimal, strict sinks & frozen `pump()` surface:** keep the 3-method `Sink` `Protocol`
+  (zero inheritance/metaclasses) and consolidate optional hooks into `sink_hooks()`. Move
+  `FileSink` into `saturate/file_sink.py` (re-exported from `saturate` and `saturate.sink`) and
+  make it strictly type-directed (`str` as UTF-8, `bytes`/`bytearray`/`memoryview` as raw bytes
+  — no implicit `str()` coercion, no `mode=` flag). Add `ParquetSink`-only `flush_bytes`
+  (128 MiB default, explicitly a soft part-size threshold rather than a process RAM bound) and
+  `.arrow_schema` duck-typing (preserving Arrow metadata with zero `datasets` import in core).
+  Freeze `pump()`'s convenience parameters instead of mirroring new sink/client knobs onto it.
+- **Declarative `signals.py`:** engine metric/capacity knowledge stays isolated in declarative
+  tables and degrades to blind mode on any ambiguity. No media libraries or `datasets` imports
+  enter core.

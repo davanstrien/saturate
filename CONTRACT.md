@@ -107,9 +107,10 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
   duplicate IDs are admitted once, and repeats are skipped and counted in `rows_deduped`.
 - **Manifest-first scan:** reads manifest sidecars concurrently for existing parts (order-independent;
   orphan sidecars whose part is absent are ignored with a warning), scans any part missing its
-  sidecar, and skips unreadable files (≤ one flush — `flush_every` rows, `flush_bytes` buffered
-  payload bytes on `ParquetSink`, or the flush interval, whichever comes first — of rework, never
-  a hard error). Logs at INFO past 1,000 sidecars (raise `flush_every`, `flush_bytes`, or
+  sidecar, and skips unreadable files (at most one part — triggered by `flush_every` rows,
+  `flush_bytes` estimated buffered payload bytes on `ParquetSink` checked after append, or the
+  flush interval, whichever comes first, plus any single-row overshoot — of rework, never a hard
+  error). Logs at INFO past 1,000 sidecars (raise `flush_every`, `flush_bytes`, or
   `flush_interval_s` on `ParquetSink` to write fewer files).
 - **Breaker probes & run-fatal exception:** while the circuit is open, the breaker probes the
   run's real route about once a second for up to `max_open_s` (600 s default) with a one-token

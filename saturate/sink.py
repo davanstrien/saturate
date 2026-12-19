@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import sys
 import time
 import uuid
 from collections import deque
@@ -71,9 +72,9 @@ REMOTE_FLUSH_INTERVAL_S = 60.0  # a remote output's: each write there is a slow 
 DEFAULT_FLUSH_BYTES = 128 * 1024 * 1024  # 128 MiB soft part-size threshold (not a process RAM bound)
 _FLUSH_BYTES_SETTING = Setting("flush_bytes", whole=True, low=1, optional=True)
 _ESTIMATE_MAX_NODES = 4096  # caps traversal work per record
-_SEQ_BATCH = 256  # max sequence elements scanned per turn (and sample size for leaf-only wide lists)
+_SEQ_BATCH = 256  # max sequence elements scanned per turn so wide lists cannot starve siblings
 _SEQ_CONTAINER_BATCH = 32  # pause container sequences so nested dicts/structs score before siblings
-_SCALAR_TYPES = frozenset((int, float, bool, type(None)))
+_UNVISITED_SEQ_SAMPLES = 8  # probe points for sequences still unentered at traversal cap
 
 
 Shard = tuple[int, int]  # (rank, world): this run's shard of a fan-out
@@ -99,83 +100,149 @@ def _resolve_schema(schema: pa.Schema | ArrowSchemaLike | None) -> pa.Schema | N
     return arrow
 
 
+def _str_bytes(s: str) -> int:
+    """UTF-8 byte length of `s` (O(1) fast path for ASCII and large non-ASCII strings)."""
+    if s.isascii():
+        return len(s)
+    if len(s) <= 65536:
+        return len(s.encode("utf-8", "surrogatepass"))
+    return max(len(s) * 2, sys.getsizeof(s) - 80)
+
+
 def _leaf_bytes(value: object) -> int | None:
-    """Estimated byte weight of a non-container value, or None for containers to traverse."""
+    """Estimated byte weight of a non-container value, or None for containers to traverse.
+
+    Never raises on hostile objects (e.g. raising `@property nbytes` / `as_buffer` / `size`).
+    """
     if value is None or isinstance(value, (bool, int, float)):
         return 8
     if isinstance(value, (bytes, bytearray)):
         return len(value)
     if isinstance(value, str):
-        return len(value)
+        return _str_bytes(value)
+    if isinstance(value, (dict, list, tuple)):
+        return None
     if isinstance(value, memoryview):
         try:
             return value.nbytes
-        except (ValueError, BufferError):
+        except Exception:
             return 64
-    if isinstance(value, (dict, list, tuple)):
-        return None
     if isinstance(value, pa.Buffer):
-        return value.size
+        try:
+            return value.size
+        except Exception:
+            return 64
     if isinstance(value, pa.Scalar):
-        if not value.is_valid:
+        try:
+            if not value.is_valid:
+                return 8
+            if isinstance(value, pa.StructScalar):
+                return None
+            if isinstance(value, pa.ListScalar):
+                vals = value.values
+                return vals.nbytes if vals is not None else 8
+            as_buffer = getattr(value, "as_buffer", None)
+            if callable(as_buffer):
+                buf = as_buffer()
+                if isinstance(buf, pa.Buffer):
+                    return buf.size
             return 8
-        if isinstance(value, pa.StructScalar):
-            return None
-        if isinstance(value, pa.ListScalar):
-            vals = value.values
-            return vals.nbytes if vals is not None else 8
+        except Exception:
+            return 64
+    try:
         as_buffer = getattr(value, "as_buffer", None)
         if callable(as_buffer):
-            try:
-                buf = as_buffer()
-            except Exception:
-                buf = None
+            buf = as_buffer()
             if isinstance(buf, pa.Buffer):
                 return buf.size
-        return 8
-    as_buffer = getattr(value, "as_buffer", None)
-    if callable(as_buffer):
-        try:
-            buf = as_buffer()
-        except Exception:
-            buf = None
-        if isinstance(buf, pa.Buffer):
-            return buf.size
-        if isinstance(buf, (bytes, bytearray)):
-            return len(buf)
-        if isinstance(buf, memoryview):
-            try:
+            if isinstance(buf, (bytes, bytearray)):
+                return len(buf)
+            if isinstance(buf, memoryview):
                 return buf.nbytes
-            except (ValueError, BufferError):
-                pass
-        size = getattr(buf, "size", None)
-        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
-            return size
-    nbytes = getattr(value, "nbytes", None)
-    if isinstance(nbytes, int) and not isinstance(nbytes, bool) and nbytes >= 0:
-        return nbytes
+            size = getattr(buf, "size", None)
+            if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+                return size
+    except Exception:
+        pass
+    try:
+        nbytes = getattr(value, "nbytes", None)
+        if isinstance(nbytes, int) and not isinstance(nbytes, bool) and nbytes >= 0:
+            return nbytes
+    except Exception:
+        pass
     return 64
 
 
-def _estimate_bytes(value: object, max_nodes: int = _ESTIMATE_MAX_NODES) -> int:
-    """Shallow-first, cycle-safe approximate byte weight of a record for `flush_bytes`.
+def _fold_dag_weights(
+    root_cid: int,
+    self_bytes: dict[int, int],
+    child_refs: dict[int, dict[int, int]],
+) -> int:
+    """Fold container weights from `root_cid`: shared DAG aliases multiply by reference count
+    (matching Arrow serialization), while active cycle back-edges contribute 0."""
+    if not child_refs:
+        return self_bytes.get(root_cid, 0)
 
-    Scores direct scalars, blobs, and Arrow buffers on each mapping before descending into
-    wide sequences, and conservatively extrapolates unvisited entries if `max_nodes` is hit.
+    memo: dict[int, int] = {}
+    visiting: set[int] = {root_cid}
+    # Frame: (cid, mult_for_parent, iterator of (child_cid, count), accumulated_bytes)
+    stack: list[tuple[int, int, Iterator[tuple[int, int]], int]] = [
+        (root_cid, 1, iter(child_refs.get(root_cid, {}).items()), self_bytes.get(root_cid, 0))
+    ]
+
+    while stack:
+        cid, mult, it, acc = stack[-1]
+        pushed = False
+        for child_cid, count in it:
+            if child_cid in memo:
+                acc += count * memo[child_cid]
+                continue
+            if child_cid in visiting:
+                continue  # active back-edge: break cycle cleanly
+            if child_cid not in child_refs:
+                w = self_bytes.get(child_cid, 0)
+                memo[child_cid] = w
+                acc += count * w
+                continue
+            stack[-1] = (cid, mult, it, acc)
+            visiting.add(child_cid)
+            stack.append(
+                (child_cid, count, iter(child_refs[child_cid].items()), self_bytes.get(child_cid, 0))
+            )
+            pushed = True
+            break
+        if not pushed:
+            stack.pop()
+            visiting.discard(cid)
+            memo[cid] = acc
+            if stack:
+                p_cid, p_mult, p_it, p_acc = stack[-1]
+                stack[-1] = (p_cid, p_mult, p_it, p_acc + mult * acc)
+    return memo[root_cid]
+
+
+def _estimate_bytes(value: object, max_nodes: int = _ESTIMATE_MAX_NODES) -> int:
+    """Shallow-first, cycle-safe, DAG-aware approximate byte weight for `flush_bytes`.
+
+    Scores direct scalars, UTF-8 strings, blobs, and Arrow buffers on each mapping before
+    descending into sequences, multiplies shared container aliases as Arrow serializes them,
+    and conservatively extrapolates unvisited entries if `max_nodes` is reached.
     """
     leaf = _leaf_bytes(value)
     if leaf is not None:
         return leaf
 
-    total = 0
+    root_cid = id(value)
     nodes = 0
     nested_bytes = 0  # bytes observed inside non-root containers (avoids root-blob skew)
     nested_containers = 0
-    seen: dict[int, object] = {}  # id -> live container (prevents cycle loops and id() reuse)
+    # id -> live container kept alive for the whole traversal (prevents cycle loops and id() reuse)
+    enqueued: dict[int, object] = {root_cid: value}
+    self_bytes: dict[int, int] = {}
+    child_refs: dict[int, dict[int, int]] = {}
     mappings: deque[tuple[dict[Any, Any] | pa.StructScalar, bool]] = deque()
     # (sequence, next_index, leaf_bytes_seen, leaves_seen, saw_container)
     sequences: deque[tuple[list[Any] | tuple[Any, ...], int, int, int, bool]] = deque()
-    scalars = _SCALAR_TYPES
 
     if isinstance(value, (dict, pa.StructScalar)):
         mappings.append((value, True))
@@ -185,200 +252,177 @@ def _estimate_bytes(value: object, max_nodes: int = _ESTIMATE_MAX_NODES) -> int:
     while (mappings or sequences) and nodes < max_nodes:
         if mappings:
             cur, is_root = mappings.popleft()
-            if isinstance(cur, dict):
-                cid = id(cur)
-                if cid in seen:
-                    continue
-                seen[cid] = cur
+            cid = id(cur)
+            if cid in self_bytes:
+                continue
+            own = 64
             if not is_root:
                 nested_containers += 1
                 nested_bytes += 64
-            total += 64
             inspected = 0
             dict_bytes = 0
             dict_total = len(cur) if isinstance(cur, dict) else len(cur.type)
+            refs = child_refs.get(cid)
             for k, v in cur.items():
                 if nodes >= max_nodes:
                     rem = max(0, dict_total - inspected)
                     per_entry = max(64, (dict_bytes + inspected - 1) // inspected) if inspected else 64
                     extra = rem * per_entry
-                    total += extra
+                    own += extra
                     if not is_root:
                         nested_bytes += extra
                     break
                 nodes += 1
                 inspected += 1
-                kb = len(k) if type(k) is str else (_leaf_bytes(k) or 64)
+                kb = _str_bytes(k) if type(k) is str else (_leaf_bytes(k) or 64)
                 tv = type(v)
-                if tv in scalars:
+                if v is None or tv is int or tv is float or tv is bool:
                     vb: int | None = 8
-                elif tv is bytes or tv is bytearray or tv is str:
+                elif tv is bytes or tv is bytearray:
                     vb = len(v)
+                elif tv is str:
+                    vb = _str_bytes(v)
                 else:
                     vb = _leaf_bytes(v)
                 if vb is not None:
                     entry = kb + vb
-                    total += entry
+                    own += entry
                     dict_bytes += entry
                     if not is_root:
                         nested_bytes += entry
                 else:
-                    total += kb
+                    own += kb
                     dict_bytes += kb + 64
                     if not is_root:
                         nested_bytes += kb
-                    if isinstance(v, (dict, pa.StructScalar)):
-                        mappings.append((v, False))
-                    elif isinstance(v, (list, tuple)):
-                        sequences.append((v, 0, 0, 0, False))
+                    vcid = id(v)
+                    if refs is None:
+                        refs = {}
+                        child_refs[cid] = refs
+                    refs[vcid] = refs.get(vcid, 0) + 1
+                    if vcid not in enqueued:
+                        enqueued[vcid] = v
+                        if isinstance(v, (dict, pa.StructScalar)):
+                            mappings.append((v, False))
+                        elif isinstance(v, (list, tuple)):
+                            sequences.append((v, 0, 0, 0, False))
+            self_bytes[cid] = own
         else:
             seq, idx, seq_leaf_bytes, seq_leaves, saw_container = sequences.popleft()
+            cid = id(seq)
             if idx == 0:
-                cid = id(seq)
-                if cid in seen:
+                if cid in self_bytes:
                     continue
-                seen[cid] = seq
+                self_bytes[cid] = 32
                 nested_containers += 1
                 nested_bytes += 32
-                total += 32
             n = len(seq)
-            if idx == 0 and n > _SEQ_BATCH and max_nodes - nodes >= _SEQ_BATCH:
-                # Wide sequence fast path: scan the first half linearly; if it is leaf-only,
-                # sample the strided tail (always including seq[-1]) and extrapolate in O(_SEQ_BATCH).
-                # If a container appears in the prefix, fall through immediately to linear chunking.
-                half = _SEQ_BATCH // 2
-                prefix_leaf_bytes = 0
-                prefix_leaves = 0
-                hit_container = False
-                for pos in range(half):
-                    item = seq[pos]
-                    ti = type(item)
-                    if ti in scalars:
-                        prefix_leaf_bytes += 8
-                        prefix_leaves += 1
-                    elif ti is bytes or ti is bytearray or ti is str:
-                        prefix_leaf_bytes += len(item)
-                        prefix_leaves += 1
-                    else:
-                        ib = _leaf_bytes(item)
-                        if ib is not None:
-                            prefix_leaf_bytes += ib
-                            prefix_leaves += 1
-                        else:
-                            hit_container = True
-                            break
-                if not hit_container:
-                    nodes += half
-                    total += prefix_leaf_bytes
-                    nested_bytes += prefix_leaf_bytes
-                    seq_leaf_bytes += prefix_leaf_bytes
-                    seq_leaves += prefix_leaves
-                    rem_len = n - half
-                    tail_leaf_bytes = 0
-                    tail_leaves = 0
-                    tail_containers: list[Any] = []
-                    for j in range(half):
-                        pos = half + (j * (rem_len - 1)) // max(1, half - 1)
-                        item = seq[pos]
-                        nodes += 1
-                        ti = type(item)
-                        if ti in scalars:
-                            tail_leaf_bytes += 8
-                            tail_leaves += 1
-                        elif ti is bytes or ti is bytearray or ti is str:
-                            tail_leaf_bytes += len(item)
-                            tail_leaves += 1
-                        else:
-                            ib = _leaf_bytes(item)
-                            if ib is not None:
-                                tail_leaf_bytes += ib
-                                tail_leaves += 1
-                            else:
-                                tail_containers.append(item)
-                    total += tail_leaf_bytes
-                    nested_bytes += tail_leaf_bytes
-                    seq_leaf_bytes += tail_leaf_bytes
-                    seq_leaves += tail_leaves
-                    if not tail_containers:
-                        avg = max(8, (seq_leaf_bytes + seq_leaves - 1) // max(1, seq_leaves))
-                        extra = (n - 2 * half) * avg
-                        total += extra
-                        nested_bytes += extra
-                        continue
-                    for item in tail_containers[:_SEQ_CONTAINER_BATCH]:
-                        if isinstance(item, (dict, pa.StructScalar)):
-                            mappings.append((item, False))
-                        elif isinstance(item, (list, tuple)):
-                            sequences.append((item, 0, 0, 0, False))
-                    sequences.append((seq, half, seq_leaf_bytes, seq_leaves, True))
-                    continue
-
-            scanned = 0
+            step = min(n - idx, max_nodes - nodes, _SEQ_BATCH)
+            end = idx + step
+            scalar_count = 0
+            chunk_leaves = 0
+            chunk_leaf_bytes = 0
             queued_containers = 0
-            while idx < n and nodes < max_nodes:
-                item = seq[idx]
-                idx += 1
-                nodes += 1
-                scanned += 1
+            refs = child_refs.get(cid)
+            for pos in range(idx, end):
+                item = seq[pos]
                 ti = type(item)
-                if ti in scalars:
-                    ib = 8
-                elif ti is bytes or ti is bytearray or ti is str:
-                    ib = len(item)
+                if ti is float or ti is int or ti is bool or item is None:
+                    scalar_count += 1
+                elif ti is bytes or ti is bytearray:
+                    chunk_leaf_bytes += len(item)
+                    chunk_leaves += 1
+                elif ti is str:
+                    chunk_leaf_bytes += _str_bytes(item)
+                    chunk_leaves += 1
                 else:
                     ib = _leaf_bytes(item)
-                if ib is not None:
-                    total += ib
-                    nested_bytes += ib
-                    seq_leaf_bytes += ib
-                    seq_leaves += 1
-                else:
-                    saw_container = True
-                    if isinstance(item, (dict, pa.StructScalar)):
-                        mappings.append((item, False))
-                    elif isinstance(item, (list, tuple)):
-                        sequences.append((item, 0, 0, 0, False))
-                    queued_containers += 1
-                if idx < n and (queued_containers >= _SEQ_CONTAINER_BATCH or scanned >= _SEQ_BATCH):
+                    if ib is not None:
+                        chunk_leaf_bytes += ib
+                        chunk_leaves += 1
+                    else:
+                        saw_container = True
+                        icid = id(item)
+                        if refs is None:
+                            refs = {}
+                            child_refs[cid] = refs
+                        refs[icid] = refs.get(icid, 0) + 1
+                        if icid not in enqueued:
+                            enqueued[icid] = item
+                            if isinstance(item, (dict, pa.StructScalar)):
+                                mappings.append((item, False))
+                            elif isinstance(item, (list, tuple)):
+                                sequences.append((item, 0, 0, 0, False))
+                            queued_containers += 1
+                            if queued_containers >= _SEQ_CONTAINER_BATCH:
+                                end = pos + 1
+                                break
+            nodes += end - idx
+            idx = end
+            own_add = chunk_leaf_bytes + scalar_count * 8
+            if own_add:
+                self_bytes[cid] += own_add
+                nested_bytes += own_add
+                seq_leaf_bytes += own_add
+                seq_leaves += chunk_leaves + scalar_count
+            if idx < n:
+                if nodes < max_nodes:
                     sequences.append((seq, idx, seq_leaf_bytes, seq_leaves, saw_container))
-                    break
-            else:
-                if idx < n:
+                else:
                     sequences.appendleft((seq, idx, seq_leaf_bytes, seq_leaves, saw_container))
 
     if mappings or sequences:
-        # Traversal hit max_nodes with unvisited work remaining: estimate conservatively from
-        # observed nested container density rather than silently under-counting the unvisited tail.
-        avg_container = max(64, nested_bytes // nested_containers) if nested_containers else max(64, total)
+        # Traversal hit max_nodes with unvisited work remaining: attach conservative remainder
+        # weights to each truncated/unvisited container so DAG folding propagates aliases too.
+        avg_container = (
+            max(64, nested_bytes // nested_containers)
+            if nested_containers
+            else max(64, sum(self_bytes.values()))
+        )
         for m, _is_root in mappings:
-            if isinstance(m, dict):
-                mid = id(m)
-                if mid in seen:
-                    continue
-                seen[mid] = m
-            m_len = len(m) if isinstance(m, dict) else len(m.type)
-            total += max(avg_container, 64 + m_len * 64)
+            mid = id(m)
+            if mid not in self_bytes:
+                m_len = len(m) if isinstance(m, dict) else len(m.type)
+                self_bytes[mid] = max(avg_container, 64 + m_len * 64)
         for seq, idx, seq_leaf_bytes, seq_leaves, saw_container in sequences:
-            if idx == 0:
-                sid = id(seq)
-                if sid in seen:
-                    continue
-                seen[sid] = seq
+            sid = id(seq)
             rem = len(seq) - idx
             if rem <= 0:
                 continue
             if idx == 0:
-                first_leaf = _leaf_bytes(seq[0])
-                if first_leaf is not None:
-                    total += 32 + rem * max(8, first_leaf)
-                else:
-                    total += 32 + rem * avg_container
+                if sid in self_bytes:
+                    continue
+                k = min(rem, _UNVISITED_SEQ_SAMPLES)
+                sample_max = 8
+                saw_sub = False
+                for j in range(k):
+                    pos = (j * (rem - 1)) // max(1, k - 1) if k > 1 else 0
+                    sb = _leaf_bytes(seq[pos])
+                    if sb is None:
+                        saw_sub = True
+                        break
+                    if sb > sample_max:
+                        sample_max = sb
+                self_bytes[sid] = 32 + rem * (avg_container if saw_sub else sample_max)
             elif saw_container:
-                total += rem * avg_container
+                self_bytes[sid] = self_bytes.get(sid, 32) + rem * avg_container
             else:
                 avg_leaf = max(8, (seq_leaf_bytes + seq_leaves - 1) // max(1, seq_leaves))
-                total += rem * avg_leaf
-    return total
+                tail_est = rem * avg_leaf
+                last_b = _leaf_bytes(seq[-1])
+                if last_b is not None and last_b > avg_leaf:
+                    tail_est = last_b + (rem - 1) * avg_leaf
+                self_bytes[sid] = self_bytes.get(sid, 32) + tail_est
+
+    return _fold_dag_weights(root_cid, self_bytes, child_refs)
+
+
+def _safe_estimate_bytes(value: object) -> int:
+    """Failure-safe wrapper around `_estimate_bytes`: estimation must never abort `append()`."""
+    try:
+        return _estimate_bytes(value)
+    except Exception:
+        return 64
 
 
 class Resumable(Protocol):
@@ -826,11 +870,11 @@ class ParquetSink:
                 self._buf_schema = self._widen_buffer(stored)
             except UNSTORABLE:
                 pass  # a direct append of a row that does not fit: flush demotes it (the guarantee)
+        est = _safe_estimate_bytes(record) if self.flush_bytes is not None else 0
         if not self._buf:
             self._buf_since = time.monotonic()
         self._buf.append(record)
-        if self.flush_bytes is not None:
-            self._buf_bytes += _estimate_bytes(record)
+        self._buf_bytes += est
         if self._flush_due():
             self.flush()
 
@@ -1090,6 +1134,10 @@ class ParquetSink:
         bad += sum(1 for c, t in zip(conformed, tables, strict=True) if c is not None and t is None)
         tables = [pa.Table.from_pylist([self._buf[i]]) if t is None else t for i, t in enumerate(tables)]
         self.rows_demoted += bad
+        if self.flush_bytes is not None:
+            # Demoted rows replaced larger payloads in place: refresh byte accounting so a
+            # failed write after salvage does not retain stale pre-demotion weights.
+            self._buf_bytes = sum(_safe_estimate_bytes(r) for r in self._buf)
         log.warning(f"{bad} of {len(self._buf)} rows do not fit the pinned schema: written as error rows")
         return pa.concat_tables(tables, promote_options="permissive")
 

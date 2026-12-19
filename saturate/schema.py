@@ -180,8 +180,18 @@ def cast_columns(table: pa.Table, schema: pa.Schema) -> pa.Table:
     return table
 
 
+def _is_declared_sequence(arrow_type: pa.DataType) -> bool:
+    """List-like Arrow types whose items live in `.value_type` (for declared-schema key checks)."""
+    return (
+        is_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+        or pa.types.is_list_view(arrow_type)
+        or pa.types.is_large_list_view(arrow_type)
+    )
+
+
 def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
-    """The paths of the dict keys in `value` (at any depth, inside lists too) that
+    """The paths of the dict keys in `value` (at any depth, inside lists and maps too) that
     `declared_type` has no struct field for, e.g. "m.b" or "items[].z"."""
     found = []
     if isinstance(value, dict) and pa.types.is_struct(declared_type):
@@ -192,9 +202,19 @@ def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
                 found.extend(_undeclared_keys(inner, inner_type, f"{path}.{key}"))
             else:
                 found.append(f"{path}.{key}")
-    elif isinstance(value, (list, tuple)) and is_list(declared_type):
+    elif isinstance(value, (list, tuple)) and _is_declared_sequence(declared_type):
         for item in value:
             found.extend(_undeclared_keys(item, declared_type.value_type, f"{path}[]"))
+    elif pa.types.is_map(declared_type):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                found.extend(_undeclared_keys(k, declared_type.key_type, f"{path}[]"))
+                found.extend(_undeclared_keys(v, declared_type.item_type, f"{path}[]"))
+        elif isinstance(value, (list, tuple)):
+            for pair in value:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    found.extend(_undeclared_keys(pair[0], declared_type.key_type, f"{path}[]"))
+                    found.extend(_undeclared_keys(pair[1], declared_type.item_type, f"{path}[]"))
     return found
 
 

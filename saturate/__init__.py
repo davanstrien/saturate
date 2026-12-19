@@ -271,11 +271,12 @@ def pump(
         must be split by `shard_of` (or `shard_select`); split any other way, pass no `shard`
         and give each Job its own output.
     flush_every: rows buffered before a parquet part is written. None (default) = 1000 rows,
-        or sooner once buffered payload bytes reach ParquetSink's soft part threshold (128 MiB by
-        default) or the oldest buffered row is 10 s old (60 s for a remote output, hf://,
-        s3://..., where each write is slow), whichever comes first: a row's output appears
-        within that long, and a crash loses at most one flush of rows, which a resume
-        re-requests. To tune or disable the byte threshold, pass
+        or sooner once estimated buffered payload bytes reach ParquetSink's soft part trigger
+        (128 MiB by default, checked after each append, allowing single-row overshoot) or the
+        oldest buffered row is 10 s old (60 s for a remote output, hf://, s3://..., where each
+        write is slow), whichever comes first: a row's output appears within that long, and a
+        crash loses at most the sink's unflushed buffer plus any rows still queued in the
+        writer/pipeline, which a resume re-requests. To tune or disable the byte trigger, pass
         `output=ParquetSink(..., flush_bytes=...)`.
     read_timeout: seconds to wait for the next part of a response (long generations are
         legitimate). 0 or None: no read limit; None needs an explicit retry_budget_s.

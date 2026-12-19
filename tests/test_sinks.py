@@ -2288,7 +2288,8 @@ def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
 
 def test_parquet_sink_datasets_features_roundtrip(tmp_path):
     """Real datasets.Features round-trips through ParquetSink with b'huggingface' metadata
-    intact so load_dataset decodes Image() and preserves ClassLabel names."""
+    intact so load_dataset decodes Image(), preserves ClassLabel names, and rejects undeclared
+    nested fields inside fixed-length datasets.List(..., length=1)."""
     import asyncio
     import io
 
@@ -2305,6 +2306,7 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
             "error": datasets.Value("string"),
             "img": datasets.Image(),
             "label": datasets.ClassLabel(names=["cat", "dog"]),
+            "fixed_items": datasets.List({"k": datasets.Value("string")}, length=1),
         }
     )
     buf = io.BytesIO()
@@ -2314,22 +2316,116 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
     out = tmp_path / "ds_out"
     sink = ParquetSink(out, flush_every=1, schema=features)
     rows = [
-        Done("ok-1", {}, {"img": {"bytes": png_bytes, "path": "a.png"}, "label": 1}, None, {}),
+        Done(
+            "ok-1",
+            {},
+            {"img": {"bytes": png_bytes, "path": "a.png"}, "label": 1, "fixed_items": [{"k": "v"}]},
+            None,
+            {},
+        ),
         Done("bad-extra", {}, {"img": {"bytes": png_bytes, "oops": 1}, "label": 0}, None, {}),
+        Done(
+            "bad-fixed-list",
+            {},
+            {"img": None, "label": 0, "fixed_items": [{"k": "v", "unexpected": 42}]},
+            None,
+            {},
+        ),
         Done("err-1", {}, None, "http 500", {}),
     ]
     stats = asyncio.run(drain(iter_async(rows), sink))
-    assert (stats.rows_processed, stats.rows_failed) == (1, 2)
+    assert (stats.rows_processed, stats.rows_failed) == (1, 3)
+
+    # Probe and direct flush both reject undeclared keys inside fixed-length datasets.List.
+    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
+        sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
+    direct = ParquetSink(tmp_path / "direct_fixed", flush_every=10, schema=features)
+    direct.append({"id": "d", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
+    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
+        direct.flush()
 
     loaded = datasets.load_dataset(str(out), split="train")
     assert loaded.features["label"].names == ["cat", "dog"]
     by_id = {row["id"]: row for row in loaded}
-    assert set(by_id) == {"ok-1", "bad-extra", "err-1"}
+    assert set(by_id) == {"ok-1", "bad-extra", "bad-fixed-list", "err-1"}
     assert isinstance(by_id["ok-1"]["img"], pil_image.Image)
     assert by_id["ok-1"]["img"].size == (6, 4)
     assert by_id["ok-1"]["label"] == 1
+    assert by_id["ok-1"]["fixed_items"] == [{"k": "v"}]
     assert by_id["err-1"]["img"] is None and by_id["err-1"]["label"] is None
     assert by_id["bad-extra"]["error"] is not None and by_id["bad-extra"]["img"] is None
+    assert by_id["bad-fixed-list"]["error"] is not None and by_id["bad-fixed-list"]["fixed_items"] is None
+
+
+def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tmp_path):
+    """Fixed-size lists, list views, and maps in declared schemas must reject undeclared
+    nested struct keys rather than letting Arrow drop them silently."""
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("error", pa.string()),
+            ("fixed", pa.list_(pa.struct([("k", pa.string())]), 1)),
+            ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
+        ]
+    )
+    sink = ParquetSink(tmp_path / "out", flush_every=1, schema=schema)
+    sink.probe({"id": "ok", "fixed": [{"k": "a"}], "mapped": {"x": {"k": "b"}}, "error": None})
+    with pytest.raises(ValueError, match=r"fixed\[\]\.extra"):
+        sink.probe({"id": "bad1", "fixed": [{"k": "a", "extra": 1}], "error": None})
+    with pytest.raises(ValueError, match=r"mapped\[\]\.extra"):
+        sink.probe({"id": "bad2", "mapped": {"x": {"k": "b", "extra": 1}}, "error": None})
+    with pytest.raises(ValueError, match=r"mapped\[\]\.extra"):
+        sink.probe({"id": "bad3", "mapped": [("x", {"k": "b", "extra": 1})], "error": None})
+
+
+def test_hf_flushes_preserve_part_metadata_and_strip_manifest_metadata(monkeypatch):
+    """Both hf://buckets and hf://datasets flushes preserve Arrow schema metadata on data
+    parts while stripping schema metadata from ids-*.parquet manifest sidecars."""
+    import huggingface_hub
+
+    meta = {b"huggingface": b'{"info": {"features": {"img": {"_type": "Image"}}}}'}
+    schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("text", pa.string())], metadata=meta)
+
+    class Carrier:
+        @property
+        def arrow_schema(self) -> pa.Schema:
+            return schema
+
+    bucket_adds: list[tuple[bytes, str]] = []
+    dataset_ops: list[Any] = []
+
+    class FakeApi:
+        def create_bucket(self, repo, **kw):
+            pass
+
+        def create_repo(self, repo, **kw):
+            pass
+
+        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
+            bucket_adds.extend(add or ())
+
+        def create_commit(self, *, repo_id, repo_type, operations, commit_message, **kw):
+            dataset_ops.extend(operations)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+
+    bsink = ParquetSink("hf://buckets/owner/buck/out", flush_every=1, schema=Carrier())
+    monkeypatch.setattr(bsink.fs, "invalidate_cache", lambda path=None: None)
+    bsink.append({"id": "b1", "text": "ok", "error": None})
+    (b_part, _), (b_man, _) = bucket_adds
+    b_part_meta = pq.read_schema(pa.BufferReader(b_part)).metadata
+    b_man_meta = pq.read_schema(pa.BufferReader(b_man)).metadata
+    assert b_part_meta is not None and b_part_meta.get(b"huggingface") == meta[b"huggingface"]
+    assert not (b_man_meta and b"huggingface" in b_man_meta)
+
+    dsink = ParquetSink("hf://datasets/owner/ds/out", flush_every=1, schema=Carrier())
+    monkeypatch.setattr(dsink.fs, "invalidate_cache", lambda path=None: None)
+    dsink.append({"id": "d1", "text": "ok", "error": None})
+    d_part_op, d_man_op = dataset_ops
+    d_part_meta = pq.read_schema(pa.BufferReader(d_part_op.path_or_fileobj)).metadata
+    d_man_meta = pq.read_schema(pa.BufferReader(d_man_op.path_or_fileobj)).metadata
+    assert d_part_meta is not None and d_part_meta.get(b"huggingface") == meta[b"huggingface"]
+    assert not (d_man_meta and b"huggingface" in d_man_meta)
 
 
 def test_parquet_sink_flush_bytes_validation_and_defaults(tmp_path):
@@ -2408,7 +2504,59 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     assert len(flaky._buf) == 0 and flaky._buf_bytes == 0 and flaky.buffered_since() is None
     assert flaky.existing_ids() == {"f1"}
 
-    # 4. flush_bytes=None disables byte flushing and avoids calling _estimate_bytes.
+    # 4. Failed write after salvage refreshes _buf_bytes to the demoted error rows.
+    salv_dir = tmp_path / "fail_after_salvage"
+    salv = ParquetSink(salv_dir, flush_every=100, flush_bytes=5000)
+    real_salv_write = salv._write
+    monkeypatch.setattr(salv, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    salv.append({"id": "bad", "blob": b"x" * 4000, "bad": object(), "error": None})
+    with pytest.raises(OSError, match="disk full"):
+        salv.append({"id": "ok", "blob": b"y" * 2000, "error": None})
+    # Salvage replaced the 4 KB unconvertible row with a small error row; _buf_bytes dropped < 5000.
+    assert salv.rows_demoted == 1 and 2000 < salv._buf_bytes < 5000
+    monkeypatch.setattr(salv, "_write", real_salv_write)
+    # Appending another tiny row stays buffered rather than spuriously flushing on stale bytes.
+    salv.append({"id": "small", "blob": b"z" * 100, "error": None})
+    assert len(list(salv_dir.glob("part-*.parquet"))) == 0
+    salv.flush()
+    assert salv.existing_ids() == {"bad", "ok", "small"}
+    assert salv.existing_ids(retry_errors=True) == {"ok", "small"}
+
+    # 5. Hostile raising properties / unhashable metaclass never abort direct append().
+    class RaisingNbytes:
+        @property
+        def nbytes(self):
+            raise RuntimeError("nbytes boom")
+
+    class RaisingAsBuffer:
+        @property
+        def as_buffer(self):
+            raise RuntimeError("as_buffer boom")
+
+    class RaisingBufSize:
+        def as_buffer(self):
+            class _B:
+                @property
+                def size(self):
+                    raise RuntimeError("size boom")
+
+            return _B()
+
+    class UnhashableMeta(type):
+        __hash__ = None
+
+    class WeirdObj(metaclass=UnhashableMeta):
+        pass
+
+    hostile_dir = tmp_path / "hostile"
+    hostile = ParquetSink(hostile_dir, flush_every=10, flush_bytes=4096)
+    for i, obj in enumerate((RaisingNbytes(), RaisingAsBuffer(), RaisingBufSize(), WeirdObj())):
+        hostile.append({"id": f"h{i}", "val": obj, "error": None})
+    hostile.append({"id": "good", "val": "ok", "error": None})
+    hostile.flush()
+    assert hostile.rows_demoted == 4 and hostile.existing_ids(retry_errors=True) == {"good"}
+
+    # 6. flush_bytes=None disables byte flushing and avoids calling _estimate_bytes.
     off_dir = tmp_path / "disabled"
     off = ParquetSink(off_dir, flush_every=10, flush_bytes=None)
     monkeypatch.setattr(
@@ -2423,21 +2571,46 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
 
 
 def test_estimate_bytes_shallow_first_arrow_cycles_and_cap():
-    """_estimate_bytes handles cycles without spinning, counts memoryview/nbytes/Arrow buffers,
-    scores top-level and nested mapping blobs before descending wide lists, and extrapolates
-    conservatively on cap without falsely triggering huge estimates on embeddings."""
+    """_estimate_bytes handles cycles without spinning, counts shared DAG aliases per
+    serialized occurrence, measures UTF-8 strings and Arrow/memoryview buffers, scans sequences
+    within budget without premature sampling, and extrapolates conservatively on cap."""
     import numpy as np
 
     from saturate.sink import _estimate_bytes
 
-    # Cycles must terminate immediately via cycle guard (not spin to max_nodes).
+    # Cycles (self and mutual) must terminate immediately without spinning.
     cyc_dict: dict[str, object] = {"id": "r1"}
     cyc_dict["self"] = cyc_dict
     assert _estimate_bytes(cyc_dict) < 512
 
+    a: dict[str, object] = {}
+    b: dict[str, object] = {"a": a}
+    a["b"] = b
+    assert _estimate_bytes(a) < 512
+
     cyc_list: list[object] = []
     cyc_list.append(cyc_list)
     assert _estimate_bytes({"id": "r1", "loop": cyc_list}) < 512
+
+    # Shared DAG aliases count per serialized occurrence (matching Arrow serialization).
+    image = {"bytes": b"x" * 1_000_000, "path": None}
+    assert _estimate_bytes({"id": "a", "error": None, "images": [image] * 200}) >= 200_000_000
+    shared_list = [b"x" * 100_000]
+    single_w = _estimate_bytes({"a": shared_list})
+    double_w = _estimate_bytes({"a": shared_list, "b": shared_list})
+    assert double_w >= single_w + 100_000
+
+    # Deep diamond DAG folds in O(depth) time while reflecting exponential serialized blowup.
+    dag: dict[str, object] = {"leaf": b"x" * 1000}
+    for _ in range(25):
+        dag = {"l": dag, "r": dag}
+    assert _estimate_bytes(dag) >= 1000 * (2**25)
+
+    # UTF-8 string byte sizing (small exact + large O(1) non-ASCII + lone surrogate safe).
+    assert _estimate_bytes("🚀" * 1000) == 4000
+    assert _estimate_bytes("中" * 1000) == 3000
+    assert _estimate_bytes("🚀" * 100_000) >= 390_000
+    assert _estimate_bytes("\ud800") == 3
 
     # memoryview weight uses nbytes (not constant fallback); released memoryview stays safe.
     mv = memoryview(bytearray(4096))
@@ -2491,6 +2664,13 @@ def test_estimate_bytes_shallow_first_arrow_cycles_and_cap():
     siblings = {"vec": [0.1] * 10_000, "blobs": [0, b"z" * 100_000]}
     assert _estimate_bytes(siblings) >= 100_000 + 80_000
 
+    # Sequences within budget scan every element (no off-stride miss or tail double-counting).
+    assert _estimate_bytes({"items": [None] * 255 + [b"x" * 10_000_000, None]}) >= 10_000_000
+    mixed_seq = _estimate_bytes({"items": [b"a" * 1000] * 500 + [{"k": 1}]})
+    assert 500_000 <= mixed_seq <= 505_000
+    no_double = _estimate_bytes({"items": [None] * 256 + [{"k": 1}]})
+    assert no_double == 64 + len("items") + 32 + 256 * 8 + (64 + 1 + 8)
+
     # Standard 4096-dim embedding stays accurately sized (never falsely inflated to flush_bytes).
     emb_row = {"id": "e1", "error": None, "embedding": [0.1] * 4096}
     emb_est = _estimate_bytes(emb_row)
@@ -2500,11 +2680,19 @@ def test_estimate_bytes_shallow_first_arrow_cycles_and_cap():
     assert _estimate_bytes({"items": ["a" * 1024] * 5000}) >= 5_000_000
     assert _estimate_bytes({"items": [{"b": b"x" * 4096} for _ in range(5000)]}) >= 15_000_000
     assert _estimate_bytes({f"k{i}": b"x" * 100 for i in range(5000)}) >= 500_000
-    # Wide leaf list strided sampling catches a large blob at the tail and avoids root-blob skew.
-    tail_est = _estimate_bytes({"id": "t", "items": [0] * 300 + [b"x" * 1_000_000]})
-    assert 1_000_000 <= tail_est <= 2_000_000
+    # Tail blob past max_nodes is still spotted without exploding intermediate estimates.
+    tail_est = _estimate_bytes({"id": "t", "items": [0] * 5000 + [b"x" * 1_000_000]})
+    assert 1_000_000 <= tail_est <= 1_200_000
+    # Unvisited sequence at cap exhaustion samples across the sequence, not seq[0] alone.
+    unvisited_seq = _estimate_bytes(
+        {"meta": {f"k{i}": i for i in range(5000)}, "images": [None] + [b"x" * 1_000_000] * 20}
+    )
+    assert unvisited_seq >= 20_000_000
+    # Root-dict blob does not contaminate nested-container averages.
     unskewed = _estimate_bytes({"img": b"x" * 10_000_000, "items": [{"a": 1} for _ in range(5000)]})
     assert 10_000_000 <= unskewed <= 12_000_000
+    # Zero/tiny max_nodes still returns a positive conservative estimate.
+    assert _estimate_bytes({"a": 1, "b": 2}, max_nodes=0) > 0
 
 
 class _ParquetCrashResumeMachine(RuleBasedStateMachine):
@@ -2707,13 +2895,14 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
     def heal_error_row(self) -> None:
         assert self.sink is not None
         rid = sorted(self.durable_err - set(self.durable_ok))[0]
-        type(self)._heals += 1
-        # Use a schema-compatible payload (float fits declared; None fits any dynamic pin).
+        # Use a schema-compatible payload (float/None fits declared; None fits any dynamic pin).
         fields: dict[str, Any] = {"score": None, "blob": b"healed"}
         self._append_via_probe(rid, fields)
         if self.buffered:
             self.sink.flush()
             self._commit_buffered()
+        assert rid in self.durable_ok and self.durable_ok[rid]["blob"] == b"healed"
+        type(self)._heals += 1
 
     @rule(
         drop_manifest=st.booleans(),

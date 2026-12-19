@@ -1,6 +1,7 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   workflow_call:
@@ -9,10 +10,39 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+concurrency:
+  # keep `labeled` separate so adding the `slow` label never cancels an in-flight PR run,
+  # and never cancel `main` or `release.yml` calls
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'labeled' && '-labeled' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 
 jobs:
+  lint:
+    # Python-version-independent checks: run once for fast feedback instead of across the matrix
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv python install 3.13
+      - name: the lock names public PyPI only
+        # a maintainer's private index or mirror would otherwise leak into it
+        shell: bash
+        run: |
+          set -euo pipefail
+          registries=$(grep -oE 'registry = "[^"]+"' uv.lock | sort -u)
+          echo "$registries"
+          test "$registries" = 'registry = "https://pypi.org/simple"'
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run --with blacken-docs blacken-docs -l 100 README.md CONTRACT.md docs/*.md && git diff --exit-code
   test:
     # a label only matters to the slow job: adding one does not rerun the matrix
     if: github.event.action != 'labeled'
@@ -32,18 +62,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv python install ${{ matrix.python }}
-      - name: the lock names public PyPI only
-        # a maintainer's private index or mirror would otherwise leak into it
-        shell: bash
-        run: |
-          set -euo pipefail
-          registries=$(grep -oE 'registry = "[^"]+"' uv.lock | sort -u)
-          echo "$registries"
-          test "$registries" = 'registry = "https://pypi.org/simple"'
       - run: uv sync --locked --python ${{ matrix.python }}
-      - run: uv run ruff check .
-      - run: uv run ruff format --check .
-      - run: uv run --with blacken-docs blacken-docs -l 100 README.md CONTRACT.md docs/*.md && git diff --exit-code
       - run: uv run pytest tests/ -q
       - name: contract suite size (the tests a refactor must pass unchanged)
         shell: bash
@@ -75,6 +94,7 @@ jobs:
       - run: uv run pytest -q -o timeout=1800 tests/test_controller_properties.py tests/test_controller_perf.py
   types:
     # ty (locked in uv.lock) over the whole package and the test suite
+    if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.13"
@@ -144,8 +164,9 @@ jobs:
             mypy --warn-unused-ignores consumer.py
           uv run --isolated --no-project --with ./saturate-*.whl --with basedpyright==1.40.2 \
             basedpyright consumer.py
-  lowest:
+  lowest-direct:
     # the declared dependency floors: an unlocked sync only ever tests the newest releases
+    if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.10"
@@ -158,7 +179,18 @@ jobs:
       - run: uv sync --python 3.10 --resolution lowest-direct
       - run: uv pip list | grep -iE "^(aiohttp|anyio|fsspec|pyarrow|huggingface-hub|datasets) "
       - run: uv run --no-sync pytest tests/ -q
-      # the core floors are pinned by hand here (keep in sync with pyproject.toml); the hf-extra tests need huggingface_hub and are skipped
+  lowest-core:
+    # core floors without optional hf extra; pinned by hand here (keep in sync with pyproject.toml)
+    if: github.event.action != 'labeled'
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.10"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv python install 3.10
       - run: >-
           uv run --isolated --no-project --python 3.10 --with pyarrow==21.0.0 --with "numpy<2.3"
           --with fsspec==2024.3.0 --with aiohttp==3.14.4 --with anyio==4.16.0 --with pytest --with "hypothesis>=6.100" --with-editable .

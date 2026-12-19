@@ -59,9 +59,9 @@ claims go in `spikes/RESULTS.md` with job ids.
 
 **Where each fact lives (single source of truth)**: public storage layout, telemetry ticks, and
 agent stdout JSON live in [CONTRACT.md](../CONTRACT.md); API behaviour and parameters live in
-the code docstrings; engine metric/capacity tables live in `saturate/signals.py` (docs link to
-them rather than copying tables); public-surface decisions live in [decisions.md](decisions.md);
-`docs/history/` is archived provenance only.
+the code docstrings; engine metric/capacity tables live in `saturate/signals.py` (docs refer to
+those symbols rather than copying the tables); public-surface decisions live in
+[decisions.md](decisions.md); `docs/history/` is archived provenance only.
 
 **Releasing**: one PR. Bump `version` in `pyproject.toml` (and the `saturate` entry in
 `uv.lock`), and change the CHANGELOG heading from `## [X.Y.Z] - unreleased` to the release

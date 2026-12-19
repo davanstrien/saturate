@@ -373,10 +373,12 @@ Resume isn't tied to Parquet — any sink implementing `existing_ids(retry_error
 `append(record)`, and `flush()` gets exact resume. Alongside `ParquetSink`, `saturate` ships
 `FileSink` (defaults `ext=".txt"`, `key="text"`): one file per row, named by id. Values must be
 `str` (written as UTF-8) or `bytes`/`bytearray`/`memoryview` (written raw — e.g. `.png`, `.wav`,
-`.mp4`); other types are rejected rather than converted with `str()`. Failed rows leave no file
-and retry next run (there is no error record — that's the trade). If the first 32 rows are all
-unwritable (an unsafe filename id, missing `key`, or unsupported value type), the run stops with
-a `RuntimeError`: check `key=` and `parse()`.
+`.mp4`); other types are rejected rather than converted with `str()`. (If upgrading from an older
+release that wrote `str(bytes)` text into a binary output directory, start in a fresh directory
+because resume trusts existing filenames.) Failed rows leave no file and retry next run (there is
+no error record — that's the trade). If the first 32 rows are all unwritable (an unsafe filename
+id, missing `key`, or unsupported value type), the run stops with a `RuntimeError`: check `key=`
+and `parse()`.
 
 ```python
 from saturate import FileSink

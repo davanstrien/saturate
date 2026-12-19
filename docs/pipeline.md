@@ -141,7 +141,10 @@ the stored ids).
 **Output protocol.** A `typing.Protocol` with `existing_ids`, `append` and `flush`; all
 optional features (`probe`, `flush_interval_s`, `buffered_since`, `begin_run`,
 `write_telemetry`, `write_stats`, `write_marker`, `telemetry_every_ticks`, `rows_demoted`, and
-`error_only_ids`) are read in one function, `sink_hooks()`. No base class.
+`error_only_ids`) are read in one function, `sink_hooks()`. A custom `probe()` rejects a single
+row by raising `ValueError`, `TypeError`, or `OverflowError` (translating backend-specific
+errors such as PyArrow exceptions inside `probe()`); any other exception aborts the run. No
+base class.
 
 **Known costs.** The reader and writer threads cost about 0.15 ms of CPU per row (thread
 wake-ups in both directions; about 4% of a core at 250 rows/s; throughput is unaffected). And on

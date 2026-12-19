@@ -20,9 +20,8 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
 from typing import Any, NoReturn, cast
 
-from saturate.sink import ParquetSink, Resumable
+from saturate.sink import ParquetSink, Resumable, sink_hooks
 from saturate.stats import Stats
-from saturate.writer import sink_hooks
 
 BYTE_FORMATS = ("B", "b", "c")  # memoryview formats whose items are single bytes
 BYTES_PREFIX = "bytes-v1:"  # starts the hashed text of a row that holds bytes

@@ -390,30 +390,88 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
         admitted()  # never strand the prepare limit: a failed or cancelled row frees it too
 
 
-def _snapshot_buffers(out: dict[str, Any], _seen: set[int] | None = None) -> dict[str, Any]:
-    """Copy mutable binary buffers (bytearray/memoryview) before publishing across the async
-    queue to the writer thread, so reusing or releasing a scratch buffer on a later row cannot
-    corrupt an earlier finished row."""
-    copied: dict[str, Any] | None = None
-    for k, v in out.items():
-        if isinstance(v, (bytearray, memoryview)):
-            nv: Any = bytes(v)
-        elif isinstance(v, dict):
-            seen = {id(out)} if _seen is None else _seen
-            if id(v) not in seen:
-                seen.add(id(v))
-                nv = _snapshot_buffers(v, seen)
-                seen.discard(id(v))
-            else:
-                nv = v
-        else:
-            nv = v
-        if copied is not None:
-            copied[k] = nv
-        elif nv is not v:
-            copied = dict(out)
-            copied[k] = nv
-    return copied if copied is not None else out
+class _CycleDetected(Exception):
+    pass
+
+
+def _snapshot_value(val: Any, memo: dict[int, Any], active: set[int]) -> Any:
+    if isinstance(val, bytearray):
+        return bytes(val)
+    if isinstance(val, memoryview):
+        return val.tobytes()
+    if isinstance(val, (dict, Mapping, list, tuple)):
+        oid = id(val)
+        if oid in memo:
+            return memo[oid]
+        if oid in active:
+            raise _CycleDetected
+        active.add(oid)
+        try:
+            if isinstance(val, (dict, Mapping)):
+                copied: dict[Any, Any] | None = None
+                for k, v in val.items():
+                    nv = _snapshot_value(v, memo, active)
+                    if copied is not None:
+                        copied[k] = nv
+                    elif nv is not v:
+                        copied = dict(val)
+                        copied[k] = nv
+                res: Any = copied if copied is not None else val
+            elif isinstance(val, list):
+                copied_list: list[Any] | None = None
+                for i, v in enumerate(val):
+                    nv = _snapshot_value(v, memo, active)
+                    if copied_list is not None:
+                        copied_list.append(nv)
+                    elif nv is not v:
+                        copied_list = list(val[:i])
+                        copied_list.append(nv)
+                res = copied_list if copied_list is not None else val
+            else:  # tuple
+                items = [_snapshot_value(v, memo, active) for v in val]
+                res = tuple(items) if any(nv is not ov for nv, ov in zip(items, val, strict=True)) else val
+        finally:
+            active.discard(oid)
+        memo[oid] = res
+        return res
+    return val
+
+
+def _snapshot_cyclic(val: Any, memo: dict[int, Any]) -> Any:
+    """Fallback for cyclic containers: eagerly copies dicts/lists/tuples into detached snapshots."""
+    if isinstance(val, bytearray):
+        return bytes(val)
+    if isinstance(val, memoryview):
+        return val.tobytes()
+    oid = id(val)
+    if oid in memo:
+        return memo[oid]
+    if isinstance(val, (dict, Mapping)):
+        out_d: dict[Any, Any] = {}
+        memo[oid] = out_d
+        for k, v in val.items():
+            out_d[k] = _snapshot_cyclic(v, memo)
+        return out_d
+    if isinstance(val, list):
+        out_l: list[Any] = []
+        memo[oid] = out_l
+        for v in val:
+            out_l.append(_snapshot_cyclic(v, memo))
+        return out_l
+    if isinstance(val, tuple):
+        return tuple(_snapshot_cyclic(v, memo) for v in val)
+    return val
+
+
+def _snapshot_buffers(out: dict[str, Any]) -> dict[str, Any]:
+    """Copy mutable binary buffers (bytearray/memoryview) at any nesting depth before publishing
+    across the async queue to the writer thread, so reusing or releasing a scratch buffer on a
+    later row cannot corrupt an earlier finished row. Acyclic dicts/lists/tuples with no mutable
+    buffers return the original object with O(V + E) linear memoized traversal."""
+    try:
+        return _snapshot_value(out, {}, set())
+    except _CycleDetected:
+        return _snapshot_cyclic(out, {})
 
 
 async def _build_request(run: _Run, row: dict):

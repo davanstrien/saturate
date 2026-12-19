@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import logging
 import time
 from collections.abc import AsyncIterable, Callable
@@ -20,7 +19,17 @@ from concurrent.futures import ThreadPoolExecutor
 import anyio
 
 from saturate.core import Done
-from saturate.sink import Resumable, Shard, Sink, error_row
+from saturate.sink import (
+    Shard,
+    Sink,
+    error_row,
+)
+from saturate.sink import (
+    SinkHooks as SinkHooks,
+)
+from saturate.sink import (
+    sink_hooks as sink_hooks,
+)
 from saturate.stats import Stats
 from saturate.transport import usage_tokens
 
@@ -32,40 +41,6 @@ _PROBE_REJECTED = (TypeError, ValueError, OverflowError)
 
 WRITER_QUEUE = 256  # finished rows waiting for the writer; a full queue makes drain wait
 _END = object()  # put in the writer's queue after the last row
-
-
-@dataclasses.dataclass(frozen=True)
-class SinkHooks:
-    """The optional parts of the sink contract, read in one place. A hook the sink does not
-    have is None (or a zero/empty reader for counters)."""
-
-    probe: Callable[[dict], None] | None  # check a record fits before it is buffered
-    flush_interval_s: float | None  # flush buffered rows once the oldest has waited this long
-    begin_run: Callable[[Shard], None] | None  # a run on this shard starts
-    write_telemetry: Callable[[Shard, list[str]], None] | None  # the run's tick lines so far, all of them
-    write_stats: Callable[[Shard, str], None] | None  # the run's Stats as JSON
-    write_marker: Callable[[Shard], None] | None  # the shard is complete
-    telemetry_every_ticks: int
-    buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
-    rows_demoted: Callable[[], int] = lambda: 0  # cumulative rows flush demoted to errors
-    error_only_ids: Callable[[], set[str]] = lambda: set()  # error-only ids from last existing_ids()
-
-
-def sink_hooks(sink: Resumable) -> SinkHooks:
-    """Collect the optional lifecycle, accounting, and telemetry hooks exposed by a `Sink`."""
-    interval = getattr(sink, "flush_interval_s", None)
-    return SinkHooks(
-        probe=getattr(sink, "probe", None),
-        flush_interval_s=interval if interval and interval > 0 else None,  # 0: no timer
-        begin_run=getattr(sink, "begin_run", None),
-        write_telemetry=getattr(sink, "write_telemetry", None),
-        write_stats=getattr(sink, "write_stats", None),
-        write_marker=getattr(sink, "write_marker", None),
-        telemetry_every_ticks=max(1, getattr(sink, "telemetry_every_ticks", 30)),
-        buffered_since=getattr(sink, "buffered_since", None),
-        rows_demoted=lambda: getattr(sink, "rows_demoted", 0),
-        error_only_ids=lambda: getattr(sink, "error_only_ids", set()),
-    )
 
 
 async def drain(

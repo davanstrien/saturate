@@ -191,7 +191,7 @@ def test_sink_contract_error_and_retry_semantics(case: SinkCase, tmp_path: pathl
 
 
 @pytest.mark.parametrize("case", SINK_CASES, ids=lambda c: c.name)
-def test_sink_contract_idempotent_overwrite(case: SinkCase, tmp_path: pathlib.Path):
+def test_sink_contract_latest_write_wins(case: SinkCase, tmp_path: pathlib.Path):
     sink = case.make(tmp_path)
     sink.append({"id": "x", "text": "v1", "error": None})
     sink.flush()
@@ -214,6 +214,48 @@ def test_sink_hooks_exposes_rows_demoted_and_error_only_ids(tmp_path: pathlib.Pa
     pq_sink.existing_ids()
     assert p_hooks.error_only_ids() == {"e1"}
     assert p_hooks.rows_demoted() == 0
+
+
+def test_skip_done_tolerates_none_telemetry_setting_on_resume_only_object():
+    """skip_done() must not crash when a resume-only object has telemetry_every_ticks=None."""
+    from saturate import skip_done
+
+    class ResumeOnly:
+        telemetry_every_ticks = None
+
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return {"a"}
+
+    assert list(skip_done([("a", {}), ("b", {})], ResumeOnly())) == [("b", {})]
+
+
+def test_custom_probe_exception_contract(tmp_path: pathlib.Path):
+    """Custom probe() ValueError/TypeError/OverflowError -> row error; other exceptions abort run."""
+    import asyncio
+
+    from saturate import drain
+    from saturate.core import Done
+
+    class RejectProbe(MinimalSink):
+        def probe(self, record: dict[str, Any]) -> None:
+            if record.get("text") == "bad":
+                raise ValueError("bad row")
+            if record.get("text") == "fatal":
+                raise RuntimeError("misconfigured sink")
+
+    async def feed(items: list[Done]):
+        for d in items:
+            yield d
+
+    sink = RejectProbe()
+    stats = asyncio.run(
+        drain(feed([Done("1", {}, {"text": "ok"}, None), Done("2", {}, {"text": "bad"}, None)]), sink)
+    )
+    assert (stats.rows_processed, stats.rows_failed) == (1, 1)
+    assert sink.existing_ids() == {"1"}
+
+    with pytest.raises(RuntimeError, match="misconfigured sink"):
+        asyncio.run(drain(feed([Done("3", {}, {"text": "fatal"}, None)]), sink))
 
 
 def test_filesink_module_and_reexport():
@@ -256,10 +298,57 @@ def test_filesink_strictly_rejects_non_str_or_bytes_and_bad_utf8_and_control_ids
         with pytest.raises(ValueError, match="FileSink:"):
             sink.append({"id": "badval", "text": bad_val, "error": None})
 
-    for bad_id in ("a\x00b", "a\nb", "a\rb", "a\x7fb", "a\\b"):
-        with pytest.raises(ValueError, match="not a safe filename"):
+    for bad_id in ("a\x00b", "a\nb", "a\rb", "a\x7fb", "a\\b", "\ud800x", "a" * 250):
+        with pytest.raises(ValueError, match="FileSink:"):
             sink.append({"id": bad_id, "text": "ok", "error": None})
 
+    # Empty str and empty bytes are valid payloads.
+    sink.append({"id": "empty_str", "text": "", "error": None})
+    sink.append({"id": "empty_bytes", "text": b"", "error": None})
+    assert (tmp_path / "out" / "empty_str.txt").read_bytes() == b""
+    assert (tmp_path / "out" / "empty_bytes.txt").read_bytes() == b""
+    assert sink.existing_ids() == {"empty_str", "empty_bytes"}
+
+
+def test_filesink_does_not_cache_stale_payload_on_mutated_record(tmp_path: pathlib.Path):
+    """Mutating a record dict between probe() and append() never writes stale data."""
+    sink = FileSink(tmp_path / "out", ext=".txt", key="text")
+    rec: dict[str, Any] = {"id": "a", "text": "old", "error": None}
+    sink.probe(rec)
+    sink.append({"id": "err", "error": "http 400: nope"})
+    rec["id"] = "b"
+    rec["text"] = "new"
+    sink.append(rec)
+    assert sink.existing_ids() == {"b"}
+    assert (tmp_path / "out" / "b.txt").read_text(encoding="utf-8") == "new"
+    assert not (tmp_path / "out" / "a.txt").exists()
+
+    # Mutating the value to an invalid type after probe() is still rejected on append().
+    rec2: dict[str, Any] = {"id": "c", "text": "ok", "error": None}
+    sink.probe(rec2)
+    rec2["text"] = 12345
+    with pytest.raises(ValueError, match="expected str or bytes"):
+        sink.append(rec2)
+
+
+def test_filesink_released_memoryviews_count_toward_first_rows_stop(tmp_path: pathlib.Path):
+    """Released memoryviews go through normal probe() rejection accounting and trip FIRST_ROWS=32."""
+    sink = FileSink(tmp_path / "out", ext=".bin", key="blob")
+    mv = memoryview(bytearray(b"abc"))
+    mv.release()
+    for i in range(31):
+        with pytest.raises(ValueError, match="FileSink:.*memoryview"):
+            sink.probe({"id": f"r{i}", "blob": mv, "error": None})
+    with pytest.raises(RuntimeError, match="first 32 rows"):
+        sink.probe({"id": "r31", "blob": mv, "error": None})
+
+
+def test_filesink_existing_ids_handles_non_directory_path(tmp_path: pathlib.Path):
+    """If outdir is replaced by a regular file, existing_ids() returns empty set cleanly."""
+    out = tmp_path / "out"
+    sink = FileSink(out)
+    out.rmdir()
+    out.write_text("not a dir", encoding="utf-8")
     assert sink.existing_ids() == set()
 
 
@@ -322,3 +411,47 @@ def test_pipeline_snapshots_mutable_buffers_before_writer_handoff(tmp_path: path
         rid = f"r{i:03d}"
         expected = rid.encode("ascii").ljust(8, b"_")[:8]
         assert (tmp_path / "out" / f"{rid}.bin").read_bytes() == expected
+
+
+def test_snapshot_buffers_handles_nested_lists_tuples_dags_and_cycles():
+    """Deterministic checks for _snapshot_buffers(): lists, tuples, nested dicts, shared DAGs, cycles."""
+    from saturate.pipeline import _snapshot_buffers
+
+    scratch = bytearray(b"orig")
+    mv = memoryview(scratch)
+    nested: dict[str, Any] = {
+        "list": [scratch],
+        "list_dict": [{"bytes": mv}],
+        "tuple": (scratch, {"inner": mv}),
+    }
+    snapped = _snapshot_buffers(nested)
+    scratch[:] = b"XXXX"
+    mv.release()
+    assert snapped["list"] == [b"orig"]
+    assert snapped["list_dict"] == [{"bytes": b"orig"}]
+    assert snapped["tuple"] == (b"orig", {"inner": b"orig"})
+
+    # Zero-copy fast path when no mutable buffers exist.
+    plain = {"a": [1, 2], "b": {"c": b"immutable"}}
+    assert _snapshot_buffers(plain) is plain
+
+    # Shared 30-level DAG must complete in O(V+E) time, not 2**30 visits.
+    node: dict[str, Any] = {"leaf": bytearray(b"z")}
+    for _ in range(30):
+        node = {"left": node, "right": node}
+    dag_snap = _snapshot_buffers(node)
+    cur = dag_snap
+    for _ in range(30):
+        assert cur["left"] is cur["right"]
+        cur = cur["left"]
+    assert cur["leaf"] == b"z"
+
+    # Self-referencing cycle with a bytearray detaches completely from the original mutable dict.
+    cyc_buf = bytearray(b"hi")
+    cyc: dict[str, Any] = {"buf": cyc_buf}
+    cyc["self"] = cyc
+    cyc_snap = _snapshot_buffers(cyc)
+    cyc_buf[:] = b"no"
+    assert cyc_snap["buf"] == b"hi"
+    assert cyc_snap["self"] is cyc_snap
+    assert cyc_snap is not cyc

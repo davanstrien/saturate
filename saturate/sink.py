@@ -15,11 +15,12 @@ compatibility.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -78,12 +79,50 @@ class Resumable(Protocol):
 class Sink(Resumable, Protocol):
     """What a run needs from an output: the ids it holds, and somewhere to put a record. Anything
     with these three methods is a sink. The optional extras (probe, buffered_since, begin_run,
-    write_telemetry, write_stats, write_marker and two settings) are read in one place,
-    saturate.writer.sink_hooks()."""
+    write_telemetry, write_stats, write_marker, rows_demoted, error_only_ids and two settings)
+    are read in one place, saturate.sink.sink_hooks()."""
 
     def append(self, record: dict[str, Any], /) -> None: ...
 
     def flush(self) -> None: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class SinkHooks:
+    """The optional parts of the sink contract, read in one place. A hook the sink does not
+    have is None (or a zero/empty reader for counters). A custom probe() should raise
+    ValueError, TypeError, or OverflowError to reject a single row (translating backend
+    exceptions inside probe()); any other exception aborts the run."""
+
+    probe: Callable[[dict], None] | None  # check a record fits before it is buffered
+    flush_interval_s: float | None  # flush buffered rows once the oldest has waited this long
+    begin_run: Callable[[Shard], None] | None  # a run on this shard starts
+    write_telemetry: Callable[[Shard, list[str]], None] | None  # the run's tick lines so far, all of them
+    write_stats: Callable[[Shard, str], None] | None  # the run's Stats as JSON
+    write_marker: Callable[[Shard], None] | None  # the shard is complete
+    telemetry_every_ticks: int
+    buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
+    rows_demoted: Callable[[], int] = lambda: 0  # cumulative rows flush demoted to errors
+    error_only_ids: Callable[[], set[str]] = lambda: set()  # error-only ids from last existing_ids()
+
+
+def sink_hooks(sink: Resumable) -> SinkHooks:
+    """Collect the optional lifecycle, accounting, and telemetry hooks exposed by a `Sink`."""
+    interval = getattr(sink, "flush_interval_s", None)
+    raw_ticks = getattr(sink, "telemetry_every_ticks", 30)
+    ticks = raw_ticks if isinstance(raw_ticks, int) and not isinstance(raw_ticks, bool) else 30
+    return SinkHooks(
+        probe=getattr(sink, "probe", None),
+        flush_interval_s=interval if interval and interval > 0 else None,  # 0: no timer
+        begin_run=getattr(sink, "begin_run", None),
+        write_telemetry=getattr(sink, "write_telemetry", None),
+        write_stats=getattr(sink, "write_stats", None),
+        write_marker=getattr(sink, "write_marker", None),
+        telemetry_every_ticks=max(1, ticks),
+        buffered_since=getattr(sink, "buffered_since", None),
+        rows_demoted=lambda: getattr(sink, "rows_demoted", 0),
+        error_only_ids=lambda: getattr(sink, "error_only_ids", set()),
+    )
 
 
 def _parquet_bytes(table: pa.Table) -> bytes:

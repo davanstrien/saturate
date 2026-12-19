@@ -132,12 +132,28 @@ def test_transport_has_zero_vendor_headers_or_mime_prefix_lists():
         ('text/plain; charset="ISO-8859-1"', ("text/plain", "ISO-8859-1", False)),
         ("text/plain; charset*=utf-8''iso-8859-1", ("text/plain", "iso-8859-1", False)),
         ("application/json; charset=", ("application/json", None, False)),
-        # Malformed mixed RFC 2231 params must be contained instead of raising TypeError.
-        ("text/plain; charset*=utf-8''utf-8; charset*0=x", ("text/plain", None, True)),
     ],
 )
 def test_content_type_parser_handles_edge_cases(raw_ct, expected):
     assert _content_type({"Content-Type": raw_ct}) == expected
+
+
+def test_content_type_parser_contains_malformed_rfc2231_across_pythons(monkeypatch):
+    # Older CPython email.utils.decode_params raises TypeError on mixed RFC 2231 params;
+    # newer CPython recovers 'x'. Either way _content_type never raises and keeps ct='text/plain'.
+    ct, charset, malformed = _content_type({"Content-Type": "text/plain; charset*=utf-8''utf-8; charset*0=x"})
+    assert ct == "text/plain"
+    assert (charset, malformed) in ((None, True), ("x", False))
+
+    # Deterministically exercise the charset_malformed=True fallback on all Python versions.
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError("malformed rfc2231")
+
+    monkeypatch.setattr(transport.Message, "get_param", boom)
+    assert _content_type({"Content-Type": "text/plain; charset=utf-8"}) == ("text/plain", None, True)
+    bad = _read(Reply(200, {"Content-Type": "text/plain; charset=utf-8"}, b"hi"), "text")
+    assert not isinstance(bad, Response) and bad.kind == "http 200 (not text)"
+    assert isinstance(_read(Reply(200, {"Content-Type": "application/json"}, b'{"ok": 1}'), "json"), Response)
 
 
 @pytest.mark.parametrize(

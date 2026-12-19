@@ -229,7 +229,8 @@ def test_skip_done_tolerates_none_telemetry_setting_on_resume_only_object():
     assert list(skip_done([("a", {}), ("b", {})], ResumeOnly())) == [("b", {})]
 
 
-def test_custom_probe_exception_contract(tmp_path: pathlib.Path):
+@pytest.mark.parametrize("exc_cls", [ValueError, TypeError, OverflowError])
+def test_custom_probe_exception_contract(exc_cls: type[Exception]):
     """Custom probe() ValueError/TypeError/OverflowError -> row error; other exceptions abort run."""
     import asyncio
 
@@ -239,7 +240,7 @@ def test_custom_probe_exception_contract(tmp_path: pathlib.Path):
     class RejectProbe(MinimalSink):
         def probe(self, record: dict[str, Any]) -> None:
             if record.get("text") == "bad":
-                raise ValueError("bad row")
+                raise exc_cls("bad row")
             if record.get("text") == "fatal":
                 raise RuntimeError("misconfigured sink")
 
@@ -455,3 +456,27 @@ def test_snapshot_buffers_handles_nested_lists_tuples_dags_and_cycles():
     assert cyc_snap["buf"] == b"hi"
     assert cyc_snap["self"] is cyc_snap
     assert cyc_snap is not cyc
+
+    # Aliased buffer references share one immutable bytes object instead of multiplying RAM.
+    shared_buf = bytearray(b"shared")
+    aliased = _snapshot_buffers({"refs": [shared_buf] * 500})
+    assert len(aliased["refs"]) == 500
+    assert aliased["refs"][0] == b"shared"
+    assert all(item is aliased["refs"][0] for item in aliased["refs"])
+
+    # Combined cycle + 30-level shared tuple DAG stays O(V+E) and memoizes tuples + buffers.
+    tup_leaf = bytearray(b"t")
+    t_dag: Any = (tup_leaf,)
+    for _ in range(30):
+        t_dag = (t_dag, t_dag)
+    cyc_dag: dict[str, Any] = {"dag": t_dag, "again": tup_leaf}
+    cyc_dag["self"] = cyc_dag
+    cd_snap = _snapshot_buffers(cyc_dag)
+    tup_leaf[:] = b"X"
+    assert cd_snap["self"] is cd_snap
+    cur_t = cd_snap["dag"]
+    for _ in range(30):
+        assert cur_t[0] is cur_t[1]
+        cur_t = cur_t[0]
+    assert cur_t[0] == b"t"
+    assert cur_t[0] is cd_snap["again"]

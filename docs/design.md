@@ -76,7 +76,7 @@ errored id is called healing; readers let the success win.
 | `transport.py` | typed `Request` (json ⊕ multipart), retry ladder, circuit breaker |
 | `core.py` | `AdaptiveLimiter` (slot/observe; the admission window is an anyio `CapacityLimiter` the controller resizes each tick) → `AdaptiveClient` (+HTTP) |
 | `pipeline.py` | `through()`: rows in, a stream of `Done` results out (`id`, `row`, `out`, `error`, `usage`, `finish_reasons`); [pipeline.md](pipeline.md) |
-| `writer.py` | `drain()`: finished rows to the sink on one writer thread; `sink_hooks()` |
+| `writer.py` | `drain()`: finished rows to the sink on one writer thread; re-exports `SinkHooks`/`sink_hooks()` |
 | `source.py` | `stream` (lazy normalize, content-hash ids), `skip_done` (anti-join + dedup), `shard_of` / `shard_select` (fan-out by a hash of the id), `prepare_ahead` |
 | `sources.py` | HF-native inputs (`[hf]` extra, lazy): `dataset_rows` (streaming Hub datasets), `bucket_rows` (raw objects by fsspec glob, bounded prefetch) |
 | `sink.py` | `Sink` / `Resumable` protocols, `sink_hooks()`, `ParquetSink` (full contract), `read_output`; re-exports `FileSink` |

@@ -395,10 +395,13 @@ class _CycleDetected(Exception):
 
 
 def _snapshot_value(val: Any, memo: dict[int, Any], active: set[int]) -> Any:
-    if isinstance(val, bytearray):
-        return bytes(val)
-    if isinstance(val, memoryview):
-        return val.tobytes()
+    if isinstance(val, (bytearray, memoryview)):
+        oid = id(val)
+        if oid in memo:
+            return memo[oid]
+        snap = bytes(val) if isinstance(val, bytearray) else val.tobytes()
+        memo[oid] = snap
+        return snap
     if isinstance(val, (dict, Mapping, list, tuple)):
         oid = id(val)
         if oid in memo:
@@ -439,10 +442,13 @@ def _snapshot_value(val: Any, memo: dict[int, Any], active: set[int]) -> Any:
 
 def _snapshot_cyclic(val: Any, memo: dict[int, Any]) -> Any:
     """Fallback for cyclic containers: eagerly copies dicts/lists/tuples into detached snapshots."""
-    if isinstance(val, bytearray):
-        return bytes(val)
-    if isinstance(val, memoryview):
-        return val.tobytes()
+    if isinstance(val, (bytearray, memoryview)):
+        oid = id(val)
+        if oid in memo:
+            return memo[oid]
+        snap = bytes(val) if isinstance(val, bytearray) else val.tobytes()
+        memo[oid] = snap
+        return snap
     oid = id(val)
     if oid in memo:
         return memo[oid]
@@ -459,7 +465,9 @@ def _snapshot_cyclic(val: Any, memo: dict[int, Any]) -> Any:
             out_l.append(_snapshot_cyclic(v, memo))
         return out_l
     if isinstance(val, tuple):
-        return tuple(_snapshot_cyclic(v, memo) for v in val)
+        out_t = tuple(_snapshot_cyclic(v, memo) for v in val)
+        memo[oid] = out_t
+        return out_t
     return val
 
 

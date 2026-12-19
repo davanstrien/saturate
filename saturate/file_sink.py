@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 FIRST_ROWS = 32  # this many rejected records before any accepted one stop the run
 LOGGED_REJECTIONS = 10
 _MAX_FILENAME_BYTES = 255  # POSIX NAME_MAX; checked against the longer temp filename
+_MIN_TEMP_OVERHEAD = len(".a.000000.tmp")  # minimum bytes besides `ext` (1-byte id + dot/uuid/.tmp)
 
 
 def _has_control_chars(text: str) -> bool:
@@ -50,7 +51,7 @@ class FileSink:
             ext_bytes = ext.encode("utf-8")
         except UnicodeEncodeError as e:
             raise ValueError(f"FileSink: unsafe ext {ext!r}") from e
-        if len(ext_bytes) > 64:
+        if len(ext_bytes) > _MAX_FILENAME_BYTES - _MIN_TEMP_OVERHEAD:
             raise ValueError(f"FileSink: unsafe ext {ext!r} (too long)")
         if "://" in str(outdir):  # Path() would quietly make a local "hf:/..." directory
             raise ValueError(
@@ -78,45 +79,51 @@ class FileSink:
             if p.is_file() and not p.name.startswith(".") and p.name.endswith(self.ext) and p.name != self.ext
         }
 
-    def _prepare(self, record: dict[str, Any]) -> tuple[str, bytes | None, str | None]:
+    def _validate(self, record: dict[str, Any]) -> tuple[str, str | None]:
+        """Validate record without copying binary buffers (used by probe() and append())."""
         id_ = str(record["id"])
         if not id_ or id_ != Path(id_).name or "\\" in id_ or id_.startswith(".") or _has_control_chars(id_):
-            return id_, None, f"id {id_!r} is not a safe filename"
+            return id_, f"id {id_!r} is not a safe filename"
         try:
             # Check both UTF-8 validity (rejects lone surrogates) and POSIX filename byte budget
             # for the atomic temp file `.{id_}.{6-hex}{ext}.tmp`.
             tmp_len = len(f".{id_}.000000{self.ext}.tmp".encode())
         except UnicodeEncodeError:
-            return id_, None, f"id {id_!r} is not a safe filename (invalid UTF-8)"
+            return id_, f"id {id_!r} is not a safe filename (invalid UTF-8)"
         if tmp_len > _MAX_FILENAME_BYTES:
-            return (
-                id_,
-                None,
-                f"id {id_!r} is too long for a filename ({tmp_len} > {_MAX_FILENAME_BYTES} bytes)",
-            )
+            return id_, f"id {id_!r} is too long for a filename ({tmp_len} > {_MAX_FILENAME_BYTES} bytes)"
         if self.key not in record or record[self.key] is None:
-            return id_, None, f"parse returned no {self.key!r} value (FileSink(key={self.key!r}))"
+            return id_, f"parse returned no {self.key!r} value (FileSink(key={self.key!r}))"
         val = record[self.key]
         if isinstance(val, str):
             try:
-                return id_, val.encode("utf-8"), None
+                val.encode("utf-8")
             except UnicodeEncodeError as e:
-                return id_, None, f"{self.key!r} is not valid UTF-8: {e}"
-        if isinstance(val, bytes):
-            return id_, val, None
-        if isinstance(val, bytearray):
-            return id_, bytes(val), None
+                return id_, f"{self.key!r} is not valid UTF-8: {e}"
+            return id_, None
+        if isinstance(val, (bytes, bytearray)):
+            return id_, None
         if isinstance(val, memoryview):
             try:
-                return id_, val.tobytes(), None
+                _ = val.nbytes  # raises ValueError on a released view without copying bytes
             except (ValueError, BufferError, TypeError) as e:
-                return id_, None, f"{self.key!r} is not a readable memoryview: {e}"
+                return id_, f"{self.key!r} is not a readable memoryview: {e}"
+            return id_, None
         return (
             id_,
-            None,
             f"expected str or bytes for {self.key!r}, got {type(val).__name__} "
             "(convert to str or bytes in parse())",
         )
+
+    def _to_bytes(self, val: Any) -> bytes:
+        if isinstance(val, str):
+            return val.encode("utf-8")
+        if isinstance(val, bytes):
+            return val
+        if isinstance(val, bytearray):
+            return bytes(val)
+        assert isinstance(val, memoryview)
+        return val.tobytes()
 
     def probe(self, record: dict[str, Any]) -> None:
         """Raise ValueError if this record cannot become a file: its id is not a safe filename,
@@ -125,7 +132,7 @@ class FileSink:
         runs again on the next run. The first rejections are logged. When the first FIRST_ROWS
         records are all rejected, the sink is misconfigured (a wrong `key=`, ids that are paths,
         wrong output type): probe raises RuntimeError, which stops the run."""
-        _, _, reason = self._prepare(record)
+        _, reason = self._validate(record)
         if reason is None:
             self._accepted = True
             return
@@ -142,11 +149,11 @@ class FileSink:
     def append(self, record: dict[str, Any]) -> None:
         if record.get("error") is not None:
             return
-        id_, data, reason = self._prepare(record)
+        id_, reason = self._validate(record)
         if reason is not None:
             self.probe(record)  # logs, enforces FIRST_ROWS, and raises ValueError/RuntimeError
             return
-        assert data is not None
+        data = self._to_bytes(record[self.key])
         self._accepted = True
         # dot-prefix + .tmp never match existing_ids; uuid keeps concurrent duplicate-id writers
         # from colliding on the temp name (last replace wins, both files complete)

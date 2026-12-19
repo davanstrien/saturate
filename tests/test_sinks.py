@@ -2334,7 +2334,7 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
 
     # Fixed-length datasets.List(..., length=1) maps to pa.FixedSizeListType: probe, drain, and
     # direct flush must all reject undeclared nested keys rather than letting Arrow drop them.
-    # Kept separate from `out` because PyArrow < 25 raises on reading Parquet files containing
+    # Kept separate from `out` because PyArrow < 26 raises on reading Parquet files containing
     # null rows in a FixedSizeList<Struct> column.
     fixed_features = datasets.Features(
         {
@@ -2354,6 +2354,15 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
     assert (fixed_stats.rows_processed, fixed_stats.rows_failed) == (1, 2)
     assert fixed_sink.existing_ids() == {"ok-1", "bad-fixed-list", "err-1"}
     assert fixed_sink.existing_ids(retry_errors=True) == {"ok-1"}
+    if tuple(int(part) for part in (pa.__version__ or "0.0").split(".")[:2]) >= (26, 0):
+        loaded_mixed = datasets.load_dataset(str(fixed_out), split="train")
+        mixed_by_id = {row["id"]: row for row in loaded_mixed}
+        assert mixed_by_id["ok-1"]["fixed_items"] == [{"k": "v"}]
+        assert (
+            mixed_by_id["bad-fixed-list"]["error"] is not None
+            and mixed_by_id["bad-fixed-list"]["fixed_items"] is None
+        )
+        assert mixed_by_id["err-1"]["fixed_items"] is None
 
     with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
         fixed_sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
@@ -2370,14 +2379,17 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
 
 
 def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tmp_path):
-    """Fixed-size lists, list views, pair-list/tuple structs, and map dicts/pairs in declared
-    schemas must reject undeclared nested struct keys rather than letting Arrow drop them."""
+    """Fixed-size lists, list views, pair-list/tuple structs (including duplicate nested field
+    names), and map dicts/pairs in declared schemas must reject undeclared nested struct keys."""
+    dup_nested = pa.struct([("x", pa.struct([("a", pa.int64())])), ("x", pa.int64())])
     schema = pa.schema(
         [
             ("id", pa.string()),
             ("error", pa.string()),
             ("fixed", pa.list_(pa.struct([("k", pa.string())]), 1)),
+            ("view", pa.list_view(pa.struct([("k", pa.string())]))),
             ("nested_tup", pa.struct([("inner", pa.struct([("a", pa.int64())]))])),
+            ("dup_struct", dup_nested),
             ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
         ]
     )
@@ -2386,17 +2398,25 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
         {
             "id": "ok",
             "fixed": [{"k": "a"}],
+            "view": [{"k": "a"}],
             "nested_tup": ({"a": 1},),
+            "dup_struct": ({"a": 1}, 0),
             "mapped": {"x": {"k": "b"}},
             "error": None,
         }
     )
     bad_cases = [
         (r"fixed\[\]\.extra", {"id": "b1", "fixed": [{"k": "a", "extra": 1}], "error": None}),
+        (r"view\[\]\.extra", {"id": "b1v", "view": [{"k": "a", "extra": 1}], "error": None}),
         (r"fixed\[\]\.extra", {"id": "b2", "fixed": [[("k", "a"), ("extra", 42)]], "error": None}),
         (r"fixed\[\]\.k", {"id": "b2dup", "fixed": [[("k", "first"), ("k", "second")]], "error": None}),
         (r"fixed\[\]\[1\]", {"id": "b2raw", "fixed": [[("k", "first"), "surplus"]], "error": None}),
         (r"nested_tup\.inner\.extra", {"id": "b3", "nested_tup": ({"a": 1, "extra": 2},), "error": None}),
+        (r"dup_struct\.x\.extra", {"id": "b3dup", "dup_struct": ({"a": 1, "extra": 2}, 0), "error": None}),
+        (
+            r"dup_struct\.x\.extra",
+            {"id": "b3pair", "dup_struct": [("x", {"a": 1, "extra": 2}), ("x", 0)], "error": None},
+        ),
         (r"mapped\[\]\.value\.extra", {"id": "b4", "mapped": {"x": {"k": "b", "extra": 1}}, "error": None}),
         (
             r"mapped\[\]\.value\.extra",

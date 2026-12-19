@@ -29,7 +29,7 @@ from saturate import _logs, settings
 from saturate.controller import Auto, Fixed, Obs
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
 from saturate.engine import Engine, wait_for_health
-from saturate.pipeline import through
+from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
 from saturate.signals import CEILING_FLAG
 from saturate.sink import ArrowSchemaLike, FileSink, ParquetSink, Shard, Sink, as_sink, read_output
@@ -47,8 +47,10 @@ from saturate.stats import Stats
 from saturate.telemetry import Tick, advise, advise_input, bound_by_counts, cut_reasons
 from saturate.transport import (
     Attempt,
+    Failure,
     FatalTransportError,
     Request,
+    Response,
     make_json_request,
     make_multipart_request,
 )
@@ -68,6 +70,9 @@ __all__ = [
     "Engine",
     "wait_for_health",
     "Request",
+    "Response",
+    "Failure",
+    "ResponseParser",
     "make_json_request",
     "make_multipart_request",
     "existing_ids",
@@ -226,8 +231,7 @@ class RowsLostError(RuntimeError):
 def pump(
     rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
-    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
-    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
+    parse: ParseFn,
     endpoint: str,
     output: str | Path | Sink,
     window: Fixed | Auto | None = None,
@@ -254,9 +258,13 @@ def pump(
     directory: otherwise the old results are reused.
 
     rows: iterable of dict rows (or (id, row) pairs) — the input to process.
-    to_request: row -> Request (or a plain dict body posted to `route`).
-    parse: (row, response_json) -> output dict, or parse(response_json) if only one
-        positional parameter is required. Return just your fields; pump adds `id` and `error`.
+    to_request: row -> Request (or a plain dict body posted to `route`). Pass
+        `make_json_request(..., response="text" | "bytes")` or
+        `make_multipart_request(..., response="text" | "bytes")` for non-JSON responses.
+    parse: (row, body) -> output dict, parse(body) if only one required positional parameter
+        is declared, or `ResponseParser(lambda row, resp: ...)` to receive the full `Response`
+        (decoded body, case-insensitive headers, status_code). Return just your fields; pump
+        adds `id` and `error`.
     endpoint: base URL of the OpenAI-compatible server, e.g. "http://host:8000/v1".
     output: output directory or URI (local, hf://, s3://...) or a sink object.
     window: Auto (default) adapts concurrency to the engine; Fixed(n) pins it.
@@ -286,10 +294,10 @@ def pump(
         read_timeout): a retry must be able to wait as long as the first attempt did. Each
         retry's phase timeouts are capped to what is left of it, and any retry wait that meets or
         exceeds the remaining finite budget fails the row immediately instead of sleeping it out.
-        With `math.inf`, finite `429`
-        `Retry-After` header values up to 24 h (`transport.MAX_RETRY_WAIT_S`, before 1.0–1.2x
-        upward jitter) are honoured; non-finite or longer `429` `Retry-After` headers fail the
-        row immediately instead of hanging.
+        With `math.inf`, finite `Retry-After` header values up to 24 h
+        (`transport.MAX_RETRY_WAIT_S`, before 1.0–1.2x upward jitter) are honoured on `429`,
+        `408`, and `5xx`; non-finite or longer `Retry-After` headers fail the row immediately
+        instead of hanging.
     timeouts: the other HTTP phases, any of {"connect", "write", "pool"} in seconds (30 each by
         default). "pool" is the whole wait for a connection to send on, opening a new one
         included. A request's total limit is pool + write + read_timeout.
@@ -450,8 +458,7 @@ def _retry_hint(stats: Stats, sink: Sink) -> str | None:
 async def _pump(
     rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
-    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
-    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
+    parse: ParseFn,
     endpoint: str,
     output: str | Path | Sink,
     window: Fixed | Auto | None,
@@ -509,6 +516,7 @@ async def _pump(
             route=route,
             prepare_workers=prepare_workers,
             fail_fast=0 if retry_errors else fail_fast,
+            _keep_row=False,
         ) as results:
             await drain(results, sink, shard=shard, stats=stats)
         limiter = client.limiter

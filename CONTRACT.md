@@ -158,7 +158,7 @@ controller tick (~2 s), rewritten periodically (interval =
 | `limit` | window limit this tick |
 | `inflight` | requests in flight |
 | `waiting` / `running` | engine queue gauges (`null` when blind) |
-| `bp` | backpressure events this tick (saturation-shaped 429 without `Retry-After`, timeout, 5xx) |
+| `bp` | backpressure events this tick (saturation-shaped 429 without `Retry-After`, 408, timeout, 5xx) |
 | `ok` | requests that succeeded this tick (saturation failures surface in `bp`; poison 3xx/4xx and paced `Retry-After` 429s appear in row `error` / `error_counts`) |
 | `retries` | retry attempts started this tick (`bp` counts each row once; this counts every resend) |
 | `input_bound` | `true` when `bound_by` is `source`, `prep`, or `sink` with `inflight < 0.5 * limit` |
@@ -185,9 +185,9 @@ via the `saturate` logger while the caller has configured no logging handler.
 `elapsed_s`, `final_limit`, `input_bound` (`true` if any tick was `input_bound`),
 `breaker_opens`, `retries`, `hints`, `tokens_per_sec`, `rows_per_sec` (successful rows per
 elapsed second), `cut_reasons` (counts by telemetry `cut:*` reason), `bound_by` (counts by
-verdict, excluding `null`), `finish_reasons` (counts of `choices[*].finish_reason` across
-responses that reported them; empty on routes without choices), `error_counts` (advisory failure
-classes summing to `rows_failed`).
+verdict, excluding `null`), `finish_reasons` (counts of `choices[*].finish_reason` or generic
+`x-finish-reason` response headers across responses that reported them; empty otherwise),
+`error_counts` (structured failure classes summing to `rows_failed`).
 
 ## 8. Non-guarantees
 

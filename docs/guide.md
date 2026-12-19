@@ -16,8 +16,10 @@ Jump to: [Tuning the window](#tuning-the-window) ·
 ## Tuning the window
 
 The in-flight window tunes itself. It backs off when the server shows pressure
-(saturation-shaped 429s without `Retry-After`, timeouts, 5xx, a growing queue); a 429 carrying
-`Retry-After` is waited out rather than cut, and 3xx/4xx poison responses never retry or cut.
+(saturation-shaped 429s without `Retry-After`, 408, timeouts, 5xx, a growing queue); a 429
+carrying `Retry-After` is waited out rather than cut (`Retry-After` on `408`/`5xx` is also
+waited out while still counting as server pressure), and other 3xx/4xx poison responses never
+retry or cut.
 Otherwise it tries a wider or narrower window: it keeps a wider
 one when delivered throughput improves, and a narrower one when throughput holds
 ([design.md](design.md), "The controller"). When the engine's metrics gauges are reachable
@@ -43,7 +45,10 @@ may count toward a requests-per-minute quota.
 
 For per-request and transport overrides, `pump()` also accepts `read_timeout=`, `timeouts=`,
 `retry_budget_s=`, `proxy=`, and `fail_fast=` (default 32; see the `pump()` docstring for
-details).
+details). For non-JSON endpoints (e.g. TTS audio or SRT/VTT transcripts), build requests with
+`make_json_request(..., response="bytes" | "text")` or
+`make_multipart_request(..., response="bytes" | "text")`, and wrap `parse` in
+`ResponseParser(lambda row, resp: ...)` when you also need response headers or status codes.
 
 ## Ids and output paths
 

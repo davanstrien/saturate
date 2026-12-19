@@ -22,15 +22,16 @@ from hypothesis.stateful import (
 
 import saturate.transport as transport
 from saturate.http import HttpClient, Reply, Timeouts, TransportError
-from saturate.transport import Breaker, FatalTransportError, _read, _server_answered
+from saturate.transport import Breaker, FatalTransportError, Response, _read, _server_answered
 
 
 @pytest.mark.internals
 @example(status=101, body=b'{"ok": true}', ra=None)
+@example(status=408, body=b"timeout", ra=None)
 @example(status=600, body=b'{"ok": true}', ra=None)
 @given(
     status=st.integers(min_value=0, max_value=999),
-    body=st.sampled_from([b'{"ok": true}', b"[1, 2]", b"null", b"<html>proxy</html>"]),
+    body=st.sampled_from([b'{"ok": true}', b"[1, 2]", b"null", b"", b"<html>proxy</html>"]),
     ra=st.one_of(st.none(), st.just("5"), st.just("bad")),
 )
 def test_server_answered_matches_read_breaker_fail_for_all_statuses(status: int, body: bytes, ra: str | None):
@@ -39,7 +40,7 @@ def test_server_answered_matches_read_breaker_fail_for_all_statuses(status: int,
     headers = {} if ra is None else {"retry-after": ra}
     reply = Reply(status, headers, body)
     res = _read(reply)
-    breaker_fail = not isinstance(res, dict) and res.breaker_fail
+    breaker_fail = not isinstance(res, Response) and res.breaker_fail
     assert _server_answered(reply) is (not breaker_fail)
 
 

@@ -1,9 +1,10 @@
 """HTTP for saturate: one pooled aiohttp session per client.
 
 Everything else talks HTTP through this module: `HttpClient` sends a request and returns a
-`Reply` read in full; a request that gets no complete answer raises `TransportError`. The
-retry ladder, the breaker and the metrics scrape decide what a reply or a failure means.
-Why aiohttp: bench/README.md, "The HTTP client".
+`Reply` read in full (except 2xx non-204 `text/event-stream` responses, which close early with
+`b""` so open SSE streams fail fast instead of hanging until `read_timeout`); a request that
+gets no complete answer raises `TransportError`. The retry ladder, the breaker and the metrics
+scrape decide what a reply or a failure means. Why aiohttp: bench/README.md, "The HTTP client".
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
+from multidict import CIMultiDict, CIMultiDictProxy
 
 # The pool's size. The window limits requests in flight; a window above this queues the rest on
 # the pool, where each waits at most the `pool` limit (a timeout there counts as a failure).
@@ -78,11 +80,16 @@ class Timeouts:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Reply:
-    """A response read in full; its connection is back in the pool. `headers` ignores case."""
+    """A response read in full (or closed early with `b""` on 2xx non-204 `text/event-stream`);
+    its connection is back in the pool or closed. `headers` ignores case."""
 
     status_code: int
     headers: Mapping[str, str]
     body: bytes
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.headers, CIMultiDictProxy):
+            object.__setattr__(self, "headers", CIMultiDictProxy(CIMultiDict(self.headers)))
 
     @property
     def text(self) -> str:
@@ -162,6 +169,12 @@ class HttpClient:
                 allow_redirects=False,
                 **body,
             ) as r:
+                ct = r.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if 200 <= r.status < 300 and r.status != 204 and ct == "text/event-stream":
+                    # Never buffer an open SSE stream until read_timeout: close the streaming
+                    # transport and let transport._read() return a non-retryable stream=false error.
+                    r.close()
+                    return Reply(r.status, r.headers, b"")
                 return Reply(r.status, r.headers, await r.read())
         except aiohttp.InvalidURL:
             raise  # a caller's mistake, not the server's

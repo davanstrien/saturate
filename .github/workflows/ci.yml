@@ -202,7 +202,8 @@ jobs:
                   body, err = await client.post(req_j)
                   assert_type(body, dict[str, Any] | None)
                   assert_type(err, str | None)
-                  async with through(client, [], lambda row: row, lambda row, b: b) as results:
+                  typed_pairs: list[tuple[str, InputRow]] = [("1", {"text": "hello"})]
+                  async with through(client, typed_pairs, lambda row: row, parse_typed) as results:
                       async for done in results:
                           assert_type(done, Done)
           PY

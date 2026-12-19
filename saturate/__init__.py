@@ -18,14 +18,12 @@ import logging
 import os
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import pyarrow as pa
-
-if TYPE_CHECKING:
-    from decimal import Decimal
-    from fractions import Fraction
 
 from saturate import _logs, settings
 from saturate.controller import Auto, Fixed, Obs

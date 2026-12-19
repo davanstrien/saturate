@@ -3,6 +3,7 @@ shard= contract (selects input, with an escape hatch)."""
 
 import dataclasses
 import inspect
+import typing
 
 import pytest
 
@@ -49,3 +50,9 @@ def test_sink_lazy_drain_and_unknown_export():
     missing_attr = "not_a_real_export"
     with pytest.raises(AttributeError):
         getattr(saturate.sink, missing_attr)
+
+
+def test_pump_type_hints_resolve_at_runtime():
+    """Public pump() annotations must resolve via typing.get_type_hints() without NameError."""
+    hints = typing.get_type_hints(pump)
+    assert "timeouts" in hints and "rows" in hints

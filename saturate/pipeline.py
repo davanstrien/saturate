@@ -158,7 +158,7 @@ class _Run:
 @contextlib.asynccontextmanager
 async def through(
     client: AdaptiveClient,
-    rows: Iterable[tuple[str, dict[str, Any]]],
+    rows: Iterable[tuple[str, Mapping[str, Any]]],
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
     parse: Callable[[dict[str, Any]], Mapping[str, Any]]
     | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
@@ -292,7 +292,7 @@ async def _take(limit: anyio.Semaphore, note_wait: Callable[[float], None]) -> N
 class _Row:
     """A row the reader handed over, and how long the input took to yield it."""
 
-    item: tuple[str, dict]
+    item: tuple[str, Mapping[str, Any]]
     waited: float
 
 
@@ -309,7 +309,7 @@ class _Reader:
     `next()` cannot be interrupted, so a stopped run leaves it behind, and it never holds up
     exit. An input left behind like that must not be reused."""
 
-    def __init__(self, rows: Iterable[tuple[str, dict]]):
+    def __init__(self, rows: Iterable[tuple[str, Mapping[str, Any]]]):
         self._source = iter(rows)
         self._room = threading.Semaphore(READ_AHEAD)
         self._stopped = threading.Event()
@@ -352,7 +352,7 @@ class _Reader:
             pass
 
 
-async def _row(run: _Run, id_: str, row: dict) -> None:
+async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
     """One row: build the request, wait for a slot, send it, parse the reply, publish."""
     holding_prepare = True
 
@@ -364,7 +364,9 @@ async def _row(run: _Run, id_: str, row: dict) -> None:
 
     usage: dict = {}
     reasons: tuple[str, ...] = ()
+    row: dict[str, Any] = {}
     try:
+        row = raw_row if isinstance(raw_row, dict) else dict(raw_row)
         request = await _build_request(run, row)
         body, error = await run.client.post(request, run.route, on_admit=admitted)
         if body is None:  # the request failed: `error` says why

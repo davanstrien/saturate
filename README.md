@@ -518,4 +518,4 @@ an upstream PyArrow shutdown bug — see the
 - [docs/why.md](https://github.com/davanstrien/saturate/blob/main/docs/why.md) — "why not just use X", with receipts
 - [CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md) — on-disk output format and stdout JSON schema
 - [spikes/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/spikes/RESULTS.md) and [bench/README.md](https://github.com/davanstrien/saturate/blob/main/bench/README.md) — benchmark numbers with job ids
-- [docs/history/decisions.md](https://github.com/davanstrien/saturate/blob/main/docs/history/decisions.md) — the decision log
+- [docs/decisions.md](https://github.com/davanstrien/saturate/blob/main/docs/decisions.md) — the decision log

@@ -54,8 +54,14 @@ ORACLE_ADAPTER=clean uv run pytest -q    # "clean" = this package; "poc" = the f
 **Contribution posture**: this is a proof of concept shared for feedback — issues and
 design comments are the most useful contribution right now; small PRs are welcome, big
 ones deserve an issue first. New public surface needs a recorded decision in
-[history/decisions.md](history/decisions.md) (the scope rule; there is no numeric LOC
-ceiling). Real-workload claims go in `spikes/RESULTS.md` with job ids.
+[decisions.md](decisions.md) (the scope rule; there is no numeric LOC ceiling). Real-workload
+claims go in `spikes/RESULTS.md` with job ids.
+
+**Where each fact lives (single source of truth)**: public storage layout, telemetry ticks, and
+agent stdout JSON live in [CONTRACT.md](../CONTRACT.md); API behaviour and parameters live in
+the code docstrings; engine metric/capacity tables live in `saturate/signals.py` (docs link to
+them rather than copying tables); public-surface decisions live in [decisions.md](decisions.md);
+`docs/history/` is archived provenance only.
 
 **Releasing**: one PR. Bump `version` in `pyproject.toml` (and the `saturate` entry in
 `uv.lock`), and change the CHANGELOG heading from `## [X.Y.Z] - unreleased` to the release

@@ -197,24 +197,32 @@ def _pair_key(item: object) -> str | None:
     return None
 
 
-def _undeclared_struct(value: object, struct_type: pa.StructType, path: str) -> list[str]:
-    """Undeclared keys for any Python representation PyArrow accepts for a struct:
-    a dict, a list of `(name, value)` pairs, or a positional tuple."""
-    fields = {f.name: f.type for f in struct_type}
-    found: list[str] = []
+def _struct_pairs(
+    value: object, struct_type: pa.StructType, path: str
+) -> tuple[list[tuple[str, object]], list[str]]:
+    """Extract `(field_name, value)` pairs plus any surplus-position paths from a struct value."""
     if isinstance(value, dict):
-        pairs = list(value.items())
-    elif isinstance(value, list):
-        # PyArrow reads pair-lists up to len(struct_type) and silently ignores trailing items.
-        limit = len(struct_type)
-        for idx, item in enumerate(value[limit:], start=limit):
-            key = _pair_key(item)
-            found.append(f"{path}.{key}" if key is not None else f"{path}[{idx}]")
-        pairs = [(key, item[1]) for item in value[:limit] if (key := _pair_key(item)) is not None]
-    elif isinstance(value, tuple) and len(value) == len(struct_type):
-        pairs = [(f.name, inner) for f, inner in zip(struct_type, value, strict=True)]
-    else:
+        return list(value.items()), []
+    if isinstance(value, tuple) and len(value) == len(struct_type):
+        return [(f.name, inner) for f, inner in zip(struct_type, value, strict=True)], []
+    if not isinstance(value, list):
+        return [], []
+    # PyArrow reads pair-lists up to len(struct_type) and silently ignores trailing items.
+    limit = len(struct_type)
+    surplus = [
+        f"{path}.{key}" if (key := _pair_key(item)) is not None else f"{path}[{idx}]"
+        for idx, item in enumerate(value[limit:], start=limit)
+    ]
+    pairs = [(key, item[1]) for item in value[:limit] if (key := _pair_key(item)) is not None]
+    return pairs, surplus
+
+
+def _undeclared_struct(value: object, struct_type: pa.StructType, path: str) -> list[str]:
+    """Undeclared keys for any Python representation PyArrow accepts for a struct."""
+    pairs, found = _struct_pairs(value, struct_type, path)
+    if not pairs:
         return found
+    fields = {f.name: f.type for f in struct_type}
     for key, inner in pairs:
         if key in fields:
             found.extend(_undeclared_keys(inner, fields[key], f"{path}.{key}"))

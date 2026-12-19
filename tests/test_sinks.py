@@ -383,9 +383,8 @@ def iter_async(items):
 
 
 def test_generic_sink_not_subject_to_arrow_rules(tmp_path):
-    """FileSink str()s its values — a stringable object its own
-    append() can persist must NOT be rejected by an Arrow probe it never asked
-    for (validation belongs to sinks that supply probe())."""
+    """A custom sink without probe() is not subject to Arrow serialization rules
+    (validation belongs to sinks that supply probe())."""
     import asyncio
 
     from saturate.core import Done
@@ -395,10 +394,24 @@ def test_generic_sink_not_subject_to_arrow_rules(tmp_path):
         def __str__(self):
             return "# rendered"
 
-    sink = FileSink(tmp_path / "out", ext=".md", key="markdown")
+    class TextCollector:
+        def __init__(self) -> None:
+            self.items: dict[str, str] = {}
+
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set(self.items)
+
+        def append(self, record: dict) -> None:
+            if record.get("error") is None:
+                self.items[str(record["id"])] = str(record["markdown"])
+
+        def flush(self) -> None:
+            pass
+
+    sink = TextCollector()
     stats = asyncio.run(drain(iter_async([Done("a", {}, {"markdown": Rendered()}, None, {})]), sink))
     assert (stats.rows_processed, stats.rows_failed) == (1, 0)
-    assert (tmp_path / "out" / "a.md").read_text() == "# rendered"
+    assert sink.items == {"a": "# rendered"}
 
 
 def test_dynamic_type_change_becomes_error_row_at_flush(tmp_path):
@@ -862,10 +875,10 @@ def test_nonserializable_parse_value_becomes_error_row(tmp_path):
 
 
 def test_filesink_rejects_unsafe_ext(tmp_path):
-    """ext lands in filenames and the resume glob."""
+    """ext lands in filenames and must be a safe literal suffix."""
     import pytest
 
-    for bad in ("txt", ".t/xt", "..txt"):
+    for bad in ("", ".", "txt", ".t/xt", ".t\\xt", "..txt", ".a\x00b", ".a\x7fb"):
         with pytest.raises(ValueError, match="unsafe ext"):
             FileSink(tmp_path / "out", ext=bad)
 

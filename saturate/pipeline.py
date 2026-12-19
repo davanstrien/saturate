@@ -380,7 +380,7 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
             out = dict(out)
         if not isinstance(out, dict):  # storage contract: rows are dicts
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
-        run.publish(Done(id_, row, out, None, usage, reasons))
+        run.publish(Done(id_, row, _snapshot_buffers(out), None, usage, reasons))
     except FatalTransportError as e:  # the run cannot go on: stop it, never a row error
         run.backlog.release()
         run.fail(e)
@@ -388,6 +388,32 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
         run.publish(Done(id_, row, None, f"client: {type(e).__name__}: {e}", usage, reasons))
     finally:
         admitted()  # never strand the prepare limit: a failed or cancelled row frees it too
+
+
+def _snapshot_buffers(out: dict[str, Any], _seen: set[int] | None = None) -> dict[str, Any]:
+    """Copy mutable binary buffers (bytearray/memoryview) before publishing across the async
+    queue to the writer thread, so reusing or releasing a scratch buffer on a later row cannot
+    corrupt an earlier finished row."""
+    copied: dict[str, Any] | None = None
+    for k, v in out.items():
+        if isinstance(v, (bytearray, memoryview)):
+            nv: Any = bytes(v)
+        elif isinstance(v, dict):
+            seen = {id(out)} if _seen is None else _seen
+            if id(v) not in seen:
+                seen.add(id(v))
+                nv = _snapshot_buffers(v, seen)
+                seen.discard(id(v))
+            else:
+                nv = v
+        else:
+            nv = v
+        if copied is not None:
+            copied[k] = nv
+        elif nv is not v:
+            copied = dict(out)
+            copied[k] = nv
+    return copied if copied is not None else out
 
 
 async def _build_request(run: _Run, row: dict):

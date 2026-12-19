@@ -1,4 +1,4 @@
-"""Telemetry v1 (frozen keys, CONTRACT §6) + the run-end advisor."""
+"""Telemetry ticks (CONTRACT §6) + the run-end advisor."""
 
 from __future__ import annotations
 

@@ -64,10 +64,12 @@ class Request:
 
 
 def make_json_request(route: str, json: dict) -> Request:
+    """Build a JSON POST request to `route`."""
     return Request(kind="json", route=route, json=json)
 
 
 def make_multipart_request(route: str, data: dict, files: dict) -> Request:
+    """Build a multipart POST request to `route`."""
     return Request(kind="multipart", route=route, data=data, files=files)
 
 

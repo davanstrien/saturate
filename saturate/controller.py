@@ -53,6 +53,8 @@ def as_obs(obs: Obs | dict) -> Obs:
 
 
 class Fixed:
+    """Fixed concurrency window: holds the admission limit constant at `n`."""
+
     last_reason: Reason = "hold"
 
     def __init__(self, n: int):

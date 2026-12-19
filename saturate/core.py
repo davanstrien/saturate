@@ -71,7 +71,7 @@ class _Slot:
         if task.exception() is not None:
             raise FatalTransportError(f"controller loop died: {task.exception()!r}")
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> None:
         await self.acquire()
 
     async def __aexit__(self, *exc):
@@ -260,7 +260,7 @@ class AdaptiveLimiter:
         """Age of the oldest request in flight (None when nothing is in flight)."""
         return time.monotonic() - min(self._admitted.values()) if self._admitted else None
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> AdaptiveLimiter:
         self._t0 = self._t_last = time.monotonic()
         self._closing = False  # entered again after an earlier exit: supervise the new loop
         self._signals_failing = False  # and warn again if the source still fails
@@ -479,7 +479,7 @@ class AdaptiveClient:
         limiter = AdaptiveLimiter(self._window, signals=signals, on_tick=self._on_tick)
         return client, limiter, Breaker()
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> AdaptiveClient:
         if self._client.closed:  # entered again after an earlier `async with`: start fresh
             self._client, self.limiter, self.breaker = self._build()
         try:

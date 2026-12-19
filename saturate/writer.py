@@ -46,6 +46,7 @@ class SinkHooks:
 
 
 def sink_hooks(sink: Sink) -> SinkHooks:
+    """Collect the optional lifecycle and telemetry hooks exposed by a `Sink`."""
     interval = getattr(sink, "flush_interval_s", None)
     return SinkHooks(
         probe=getattr(sink, "probe", None),

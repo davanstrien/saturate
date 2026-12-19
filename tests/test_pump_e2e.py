@@ -15,8 +15,9 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.transport
-from saturate import Auto, FatalTransportError, Fixed, existing_ids, pump, read_output
+from saturate import Auto, FatalTransportError, Fixed, Stats, existing_ids, pump, read_output
 from saturate.source import content_id
+from saturate.telemetry import Tick
 from saturate.transport import Breaker
 
 TELEMETRY_KEYS = {
@@ -38,6 +39,7 @@ TELEMETRY_KEYS = {
     "bound_by",
     "source_s",
     "prep_s",
+    "sink_s",
     "prep_n",
     "prep_workers",
     "loop_lag_s",
@@ -82,6 +84,11 @@ def read_ticks(out):
     """The run's telemetry: one dict per controller tick (CONTRACT §6)."""
     (telemetry,) = list(out.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))
     return [json.loads(line) for line in telemetry.read_text().splitlines()]
+
+
+def test_contract_key_sets_match_definitions():
+    assert TELEMETRY_KEYS == set(Tick.__annotations__)
+    assert STATS_KEYS == set(json.loads(Stats().to_json()))
 
 
 @pytest.fixture

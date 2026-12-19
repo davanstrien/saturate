@@ -17,7 +17,7 @@ import saturate.core
 import saturate.transport
 from saturate import Auto, FatalTransportError, Fixed, Stats, existing_ids, pump, read_output
 from saturate.source import content_id
-from saturate.telemetry import Tick
+from saturate.telemetry import Tick, tick_record
 from saturate.transport import Breaker
 
 TELEMETRY_KEYS = {
@@ -86,8 +86,11 @@ def read_ticks(out):
     return [json.loads(line) for line in telemetry.read_text().splitlines()]
 
 
+@pytest.mark.internals
 def test_contract_key_sets_match_definitions():
     assert TELEMETRY_KEYS == set(Tick.__annotations__)
+    sample = tick_record(0.0, 1, 0, None, 0, 0, False, 0.0, "hold")
+    assert set(sample) == TELEMETRY_KEYS
     assert STATS_KEYS == set(json.loads(Stats().to_json()))
 
 

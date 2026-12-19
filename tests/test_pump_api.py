@@ -1,6 +1,7 @@
 """pump() is the front door: its docstring must document every parameter and the
 shard= contract (selects input, with an escape hatch)."""
 
+import dataclasses
 import inspect
 
 import saturate
@@ -26,6 +27,7 @@ def test_all_public_exports_have_docstrings():
     for name in saturate.__all__:
         obj = getattr(saturate, name)
         if callable(obj) or inspect.isclass(obj):
-            if not (getattr(obj, "__doc__", None) or "").strip():
+            doc = (getattr(obj, "__doc__", None) or "").strip()
+            if not doc or (dataclasses.is_dataclass(obj) and doc.startswith(f"{name}(")):
                 missing.append(name)
     assert not missing, f"missing docstrings on public exports: {missing}"

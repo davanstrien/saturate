@@ -23,9 +23,6 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-if TYPE_CHECKING:
-    from saturate.writer import drain as drain
-
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -39,6 +36,9 @@ from .schema import (
     without_untyped,
     without_untyped_schema,
 )
+
+if TYPE_CHECKING:
+    from saturate.writer import drain as drain
 
 log = logging.getLogger(__name__)
 

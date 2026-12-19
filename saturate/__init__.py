@@ -19,9 +19,13 @@ import os
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
+
+if TYPE_CHECKING:
+    from decimal import Decimal
+    from fractions import Fraction
 
 from saturate import _logs, settings
 from saturate.controller import Auto, Fixed, Obs
@@ -221,10 +225,10 @@ class RowsLostError(RuntimeError):
 
 
 def pump(
-    rows: Iterable[dict[str, Any] | tuple[object, dict[str, Any]]],
-    to_request: Callable[[dict[str, Any]], Request | dict[str, Any]],
-    parse: Callable[[dict[str, Any]], dict[str, Any]]
-    | Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+    rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
+    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
+    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
     endpoint: str,
     output: str | Path | Sink,
     window: Fixed | Auto | None = None,
@@ -241,7 +245,7 @@ def pump(
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,
-    timeouts: Mapping[str, float | None] | None = None,
+    timeouts: Mapping[str, float | Decimal | Fraction | None] | None = None,
     proxy: str | bool | None = None,
 ) -> Stats:
     """Run rows through the endpoint, write the results and return Stats for this run.
@@ -440,10 +444,10 @@ def _retry_hint(stats: Stats, sink: Sink) -> str | None:
 
 
 async def _pump(
-    rows: Iterable[dict[str, Any] | tuple[object, dict[str, Any]]],
-    to_request: Callable[[dict[str, Any]], Request | dict[str, Any]],
-    parse: Callable[[dict[str, Any]], dict[str, Any]]
-    | Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+    rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
+    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
+    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
     endpoint: str,
     output: str | Path | Sink,
     window: Fixed | Auto | None,

@@ -112,9 +112,11 @@ jobs:
           uv build --wheel --out-dir "$dist"
           cd "$dist"  # the checkout must not shadow the installed package
           cat > consumer.py <<'PY'
+          from decimal import Decimal
+          from fractions import Fraction
           from pathlib import Path
           from types import MappingProxyType
-          from typing import Any, assert_type
+          from typing import Any, TypedDict, assert_type
           from saturate import (
               AdaptiveClient,
               AdaptiveLimiter,
@@ -136,18 +138,32 @@ jobs:
           from saturate.sink import drain as sink_drain
           from saturate.sink import not_a_real_export  # type: ignore[attr-defined]
 
+
+          class InputRow(TypedDict):
+              text: str
+
+
+          class ParsedRow(TypedDict):
+              answer: str
+
+
+          def parse_typed(row: dict[str, Any], body: dict[str, Any]) -> ParsedRow:
+              return {"answer": str(row["text"])}
+
+
           _ = sink_drain
           _ = not_a_real_export
           out = Path("out")
+          typed_rows: list[InputRow] = [{"text": "hello"}]
           stats = pump(
-              [],
-              lambda row: row,
-              lambda body: body,
+              typed_rows,
+              lambda row: {"model": "m", "text": row["text"]},
+              parse_typed,
               "url",
               out,
               headers=MappingProxyType({"Authorization": "Bearer test"}),
               signal_source="none",
-              timeouts=MappingProxyType({"connect": 5.0, "write": None}),
+              timeouts=MappingProxyType({"connect": Decimal("5"), "write": Fraction(5), "pool": None}),
           )
           assert_type(stats, Stats)
           assert_type(stats.rows_processed, int)
@@ -160,6 +176,7 @@ jobs:
           assert_type(req_j, Request)
           assert_type(req_m, Request)
           dataset_rows("org/ds", ids=lambda ex: ex["id"])
+          dataset_rows(typed_rows, ids=lambda ex: ex["text"])
           bucket_rows("*.png", ids=lambda path: path, skip=frozenset({"a.png"}))
           pump([], lambda row: req_j, lambda row, body: body, "url", FileSink(Path("files")))
           pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]
@@ -167,7 +184,9 @@ jobs:
           stream([(1, 1)])  # type: ignore[list-item]
           Request("oops", "/chat/completions")  # type: ignore[arg-type]
           bucket_rows("*.png", ids="index")  # type: ignore[arg-type]
-          dataset_rows(123)  # type: ignore[arg-type]
+          bucket_rows("*.png", skip="a.png")  # type: ignore[arg-type]
+          dataset_rows(123)  # type: ignore[call-overload]
+          dataset_rows("org/ds", ids=lambda a, b: a)  # type: ignore[arg-type, misc]
 
 
           async def check_async() -> None:

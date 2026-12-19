@@ -22,10 +22,13 @@ Needs `datasets` (the [hf] extra); the import is lazy so the core never pays.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
-from typing import Any, Literal
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
+from typing import Any, Literal, TypeVar, overload
 
 from saturate.source import check_shard, content_id, rolling_map, shard_of
+
+_RowT = TypeVar("_RowT", bound=Mapping[str, Any])
 
 
 def _index_id_prefix(repo: str | None, revision: str | None, config: str | None, split: str) -> str:
@@ -41,7 +44,7 @@ def _index_id_prefix(repo: str | None, revision: str | None, config: str | None,
 
 
 def _row_id(
-    ids: str | Callable[[dict[str, Any]], object],
+    ids: str | Callable[[Any], object],
     example: Mapping[str, Any],
     row: dict[str, Any] | None,
     i: int,
@@ -50,11 +53,12 @@ def _row_id(
     """The id of example `i` under the `ids` strategy. `row` (the yielded row) is needed only
     for ids="content"."""
     if callable(ids):
-        rid = ids(example if isinstance(example, dict) else dict(example))
+        rid = ids(example)
     elif ids == "index":
         rid = f"{prefix}:{i:09d}"
     elif ids == "content":
-        rid = content_id(row if row is not None else dict(example))
+        content_row = row if row is not None else (example if isinstance(example, dict) else dict(example))
+        rid = content_id(content_row)
     else:
         rid = example[ids]
     if rid is None or str(rid) == "":
@@ -63,6 +67,38 @@ def _row_id(
             'collide rows on "None"/""; fix the callable/column or use ids="index"'
         )
     return str(rid)
+
+
+@overload
+def dataset_rows(
+    dataset: str,
+    config: str | None = None,
+    split: str = "train",
+    *,
+    columns: list[str] | None = None,
+    limit: int | None = None,
+    streaming: bool = True,
+    revision: str | None = None,
+    ids: str | Callable[[dict[str, Any]], object] = "index",
+    token: str | None = None,
+    shard: tuple[int, int] | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]: ...
+
+
+@overload
+def dataset_rows(
+    dataset: Iterable[_RowT],
+    config: str | None = None,
+    split: str = "train",
+    *,
+    columns: list[str] | None = None,
+    limit: int | None = None,
+    streaming: bool = True,
+    revision: str | None = None,
+    ids: str | Callable[[_RowT], object] = "index",
+    token: str | None = None,
+    shard: tuple[int, int] | None = None,
+) -> Iterator[tuple[str, dict[str, Any]]]: ...
 
 
 def dataset_rows(
@@ -74,7 +110,7 @@ def dataset_rows(
     limit: int | None = None,
     streaming: bool = True,
     revision: str | None = None,
-    ids: str | Callable[[dict[str, Any]], object] = "index",
+    ids: str | Callable[[Any], object] = "index",
     token: str | None = None,
     shard: tuple[int, int] | None = None,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -183,7 +219,7 @@ def dataset_rows(
 
 def _iter_dataset(
     dataset: Iterable[Mapping[str, Any]],
-    ids: str | Callable[[dict[str, Any]], object],
+    ids: str | Callable[[Any], object],
     columns: list[str] | None,
     limit: int | None,
     prefix: str,
@@ -230,7 +266,7 @@ def bucket_rows(
     *,
     ids: Literal["path"] | Callable[[str], object] = "path",
     root: str | None = None,
-    skip: Collection[str] | None = None,
+    skip: AbstractSet[str] | None = None,
     limit: int | None = None,
     read: bool = True,
     prefetch: int = 8,

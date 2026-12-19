@@ -346,3 +346,13 @@ def test_a_shard_that_is_not_a_pair_raises_a_clear_error():
     for bad in bad_shards:
         with pytest.raises(TypeError, match="pair of ints"):
             check_shard(bad)
+
+
+def test_dataset_rows_preserves_custom_mapping_in_ids_callback():
+    """Callable ids= receives the original Mapping object without plain-dict coercion."""
+    from multidict import CIMultiDict
+
+    examples = [CIMultiDict([("ID", "first"), ("text", "a")]), CIMultiDict([("ID", "second"), ("text", "b")])]
+    got = list(dataset_rows(examples, ids=lambda ex: ex.get("id", "missing")))
+    assert [rid for rid, _ in got] == ["first", "second"]
+    assert all(type(row) is dict for _, row in got)

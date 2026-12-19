@@ -529,7 +529,7 @@ class AdaptiveClient:
 
     async def post(
         self,
-        request: Request | dict[str, Any],
+        request: Request | Mapping[str, Any],
         route: str = "/chat/completions",
         on_admit: Callable[[], None] | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:

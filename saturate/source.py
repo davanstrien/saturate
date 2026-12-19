@@ -15,7 +15,7 @@ import hashlib
 import json
 import numbers
 from collections import deque
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
 from typing import Any, NoReturn, cast
@@ -101,13 +101,13 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
 
 
 def normalize(
-    rows: Iterable[dict[str, Any] | tuple[object, dict[str, Any]]],
+    rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     id_key: str | None = None,
     id_keys: list[str] | None = None,
     id_fn: Callable[[dict[str, Any]], object] | None = None,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
-    """Yield (id, row) lazily. Pass (id, row) tuples or dicts; dicts get an id
-    from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`).
+    """Yield (id, row) lazily. Pass (id, dict) tuples or dict/Mapping rows; rows without an id
+    get one from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`).
     Ids are converted to strings; None and the empty string are refused."""
     for item in rows:
         if isinstance(item, tuple) and len(item) == 2:
@@ -117,26 +117,27 @@ def normalize(
                     "pairs that already carry an id; drop id_key/id_fn or pass dicts"
                 )
             id_, row = item
-            if not isinstance(row, dict):
+            if not isinstance(row, Mapping):
                 raise TypeError(f"row in (id, row) tuple must be dict, got {type(row).__name__}")
             if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
                 raise ValueError(f"row id is {id_!r}: every row needs a non-empty id")
-            yield str(id_), row
-        elif isinstance(item, dict):
+            yield str(id_), (row if isinstance(row, dict) else dict(row))
+        elif isinstance(item, Mapping):
+            row = item if isinstance(item, dict) else dict(item)
             if id_fn is not None:
-                id_ = id_fn(item)
+                id_ = id_fn(row)
                 if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
                     raise ValueError(f"row id is {id_!r} (from id_fn): every row needs a non-empty id")
-                yield str(id_), item
+                yield str(id_), row
             elif id_key is not None:
-                id_ = item[id_key]
+                id_ = row[id_key]
                 if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
                     raise ValueError(
                         f"row id is {id_!r} (from id_key={id_key!r}): every row needs a non-empty id"
                     )
-                yield str(id_), item
+                yield str(id_), row
             else:
-                yield content_id(item, id_keys), item
+                yield content_id(row, id_keys), row
         else:
             raise TypeError(f"row must be (id, dict) or dict, got {type(item).__name__}")
 
@@ -264,8 +265,8 @@ def shard_of(row_id: str, world: int) -> int:
 
 
 def shard_select(
-    rows: Iterable[tuple[str, dict]], rank: int = 0, world: int = 1
-) -> Iterator[tuple[str, dict]]:
+    rows: Iterable[tuple[str, dict[str, Any]]], rank: int = 0, world: int = 1
+) -> Iterator[tuple[str, dict[str, Any]]]:
     """The (id, row) pairs that belong to shard `rank` of `world`: those with
     `shard_of(id, world) == rank` (CONTRACT §2). pump(shard=) applies this to its input."""
     rank, world = check_shard((rank, world))  # checked now, not at the first row

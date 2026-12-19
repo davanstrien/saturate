@@ -17,7 +17,7 @@ import inspect
 import logging
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from typing import Any
 
 import anyio
@@ -86,7 +86,7 @@ class _Run:
 
     client: AdaptiveClient
     limiter: AdaptiveLimiter
-    to_request: Callable[[dict[str, Any]], Request | dict[str, Any]]
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]]
     parse: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]
     route: str
     fail_fast: int
@@ -159,9 +159,9 @@ class _Run:
 async def through(
     client: AdaptiveClient,
     rows: Iterable[tuple[str, dict[str, Any]]],
-    to_request: Callable[[dict[str, Any]], Request | dict[str, Any]],
-    parse: Callable[[dict[str, Any]], dict[str, Any]]
-    | Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
+    to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
+    parse: Callable[[dict[str, Any]], Mapping[str, Any]]
+    | Callable[[dict[str, Any], dict[str, Any]], Mapping[str, Any]],
     route: str = "/chat/completions",
     prepare_workers: int = 0,
     fail_fast: int = 32,
@@ -403,17 +403,25 @@ async def _build_request(run: _Run, row: dict):
     return request
 
 
-def adapt_parse(parse: Callable) -> Callable[[dict, dict], dict]:
+def adapt_parse(
+    parse: Callable[..., Mapping[str, Any]],
+) -> Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]:
     """parse(row, resp) with row passthrough; a parse with one REQUIRED positional parameter
     is parse(resp). Parameters with defaults do not count: `lambda body, model=M: ...` takes
     the response, not the row."""
+
+    def _as_dict(out: Mapping[str, Any]) -> dict[str, Any]:
+        return out if isinstance(out, dict) else dict(out)
+
     try:
         sig = inspect.signature(parse)
     except (TypeError, ValueError):  # a callable with no introspectable signature: the documented form
-        return parse
+        return lambda row, resp: _as_dict(parse(row, resp))
     params = [
         p
         for p in sig.parameters.values()
         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty
     ]
-    return parse if len(params) >= 2 else (lambda row, resp: parse(resp))
+    if len(params) >= 2:
+        return lambda row, resp: _as_dict(parse(row, resp))
+    return lambda row, resp: _as_dict(parse(resp))

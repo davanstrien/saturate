@@ -20,7 +20,7 @@ import math
 import random
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from saturate.http import HttpClient, Reply, TransportError, multipart, resendable
@@ -64,9 +64,9 @@ class Request:
     files: dict[str, Any] | None = None
 
 
-def make_json_request(route: str, json: dict[str, Any]) -> Request:
+def make_json_request(route: str, json: Mapping[str, Any]) -> Request:
     """Build a JSON POST request to `route`."""
-    return Request(kind="json", route=route, json=json)
+    return Request(kind="json", route=route, json=json if isinstance(json, dict) else dict(json))
 
 
 def make_multipart_request(route: str, data: dict[str, Any], files: dict[str, Any]) -> Request:
@@ -74,11 +74,11 @@ def make_multipart_request(route: str, data: dict[str, Any], files: dict[str, An
     return Request(kind="multipart", route=route, data=data, files=files)
 
 
-def coerce_request(payload: Request | dict[str, Any], route: str) -> Request:
+def coerce_request(payload: Request | Mapping[str, Any], route: str) -> Request:
     """Accept a plain dict from to_request (POC recipes) as a json request."""
     if isinstance(payload, Request):
         return payload
-    return Request(kind="json", route=route, json=payload)
+    return Request(kind="json", route=route, json=payload if isinstance(payload, dict) else dict(payload))
 
 
 class Breaker:

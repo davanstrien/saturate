@@ -1,8 +1,8 @@
 # Developing
 
-Python ≥3.10; CI tests every supported version (3.14t, free-threaded, is informational). On every
-push CI runs these (plus a check that `uv.lock` names only public PyPI, and an `[hf]` import
-check):
+Python ≥3.10; CI tests every supported version (3.14t, free-threaded, is informational). On pushes
+to `main` and pull requests CI runs these (plus a check that `uv.lock` names only public PyPI, and
+an `[hf]` import check):
 
 ```bash
 uv sync --locked

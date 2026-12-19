@@ -11,10 +11,10 @@ on:
         default: false
   workflow_dispatch:
 concurrency:
-  # keep `labeled` separate so adding the `slow` label never cancels an in-flight PR run,
-  # and never cancel `main` or `release.yml` calls
-  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.action == 'labeled' && '-labeled' || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # keep `labeled` and event types separate so adding a label never cancels an in-flight PR or
+  # slow run, and `workflow_dispatch` on `main` never queues behind `push`
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.action == 'labeled' && '-labeled' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
 permissions:
   contents: read
 

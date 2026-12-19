@@ -29,7 +29,7 @@ Only `r3` and `r4` need requests. Re-run after an interruption to resume. To ada
 replace `REVIEWS` with your own `id`/`text` rows and edit `LABELS` and the prompt in `to_request`.
 For large Parquet files, stream batches with
 `pq.ParquetFile(f, pre_buffer=False).iter_batches(columns=..., use_threads=False)` (see
-[Preparing input](../README.md#preparing-input)) rather than loading the whole table into memory.
+[Preparing input](guide.md#preparing-input)) rather than loading the whole table into memory.
 Keep ids unique and stable. **Use a fresh `--run-name` when the model, prompt, labels or input
 snapshot changes**: resume looks only at ids, not at what you asked about them.
 

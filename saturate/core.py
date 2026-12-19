@@ -281,6 +281,8 @@ class AdaptiveLimiter:
         self._t0 = self._t_last = time.monotonic()
         self._closing = False  # entered again after an earlier exit: supervise the new loop
         self._signals_failing = False  # and warn again if the source still fails
+        self._counts = _TickCounts()  # fresh run: discard any unticked counts from a prior exit
+        self._last_tokens = self.tokens_total
         self._reports_tokens = False  # fresh run: don't carry token-reporting state across runs
         self._task = asyncio.create_task(self._loop())
         return self

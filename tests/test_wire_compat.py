@@ -242,6 +242,7 @@ def test_read_empty_200_and_html_and_sse_and_mismatch():
             False,
         )
         assert bad.kind == "http 200 (content-type)"
+        assert "response='bytes'" in bad.error and "response='text'" in bad.error
 
     # Malformed Content-Type without single '/' falls back to missing CT -> unreadable_body.
     for garbage_ct in ("not-a-mime-type", "foo/bar/baz"):
@@ -465,19 +466,19 @@ def test_sticky_token_fix_clears_when_tokenless_completions_arrive():
     assert ctrl.seen[3].tok_s is None
     assert ctrl.seen[4].tok_s == 0.0
 
-    # Re-entering AdaptiveLimiter resets _reports_tokens so a second tokenless run does not
-    # inherit a false stall reading from the previous run.
+    # Re-entering AdaptiveLimiter resets _reports_tokens, pending _counts, and _last_tokens
+    # (even when exiting before any tick ran) so a second tokenless run sees clean state.
     async def check_reenter():
         lim = AdaptiveLimiter(window=cast(Fixed, _Recorder()))
         async with lim:
             lim.observe(Attempt(ok=True, tokens=50, tokens_reported=True))
-            await lim._tick()
-            assert lim._reports_tokens is True
+            # Exit WITHOUT ticking: pending counts and token delta must not leak into run 2.
         async with lim:
             assert lim._reports_tokens is False
             async with lim.slot():
                 await lim._tick()
-            assert cast(Any, lim.controller).seen[-1].tok_s is None
+            obs = cast(Any, lim.controller).seen[-1]
+            assert obs.tok_s is None and obs.successes == 0
 
     asyncio.run(check_reenter())
 

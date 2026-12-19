@@ -1,9 +1,10 @@
 """HTTP for saturate: one pooled aiohttp session per client.
 
 Everything else talks HTTP through this module: `HttpClient` sends a request and returns a
-`Reply` read in full; a request that gets no complete answer raises `TransportError`. The
-retry ladder, the breaker and the metrics scrape decide what a reply or a failure means.
-Why aiohttp: bench/README.md, "The HTTP client".
+`Reply` read in full (except 2xx non-204 `text/event-stream` responses, which close early with
+`b""` so open SSE streams fail fast instead of hanging until `read_timeout`); a request that
+gets no complete answer raises `TransportError`. The retry ladder, the breaker and the metrics
+scrape decide what a reply or a failure means. Why aiohttp: bench/README.md, "The HTTP client".
 """
 
 from __future__ import annotations
@@ -79,7 +80,8 @@ class Timeouts:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Reply:
-    """A response read in full; its connection is back in the pool. `headers` ignores case."""
+    """A response read in full (or closed early with `b""` on 2xx non-204 `text/event-stream`);
+    its connection is back in the pool or closed. `headers` ignores case."""
 
     status_code: int
     headers: Mapping[str, str]

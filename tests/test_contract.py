@@ -1056,8 +1056,8 @@ def test_a_trickling_stream_cannot_hold_a_row_past_the_flush_interval(tmp_path):
 
         class TimingSink(ParquetSink):
             def flush(self):
-                super().flush()
                 flush_times.append(time.monotonic())
+                super().flush()
                 loop.call_soon_threadsafe(flushed.set)
 
         sink = TimingSink(str(tmp_path), flush_every=1000, flush_interval_s=0.25)

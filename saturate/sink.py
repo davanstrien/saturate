@@ -603,8 +603,12 @@ class ParquetSink:
     an example). Construction validates top-level nullability, nested struct field uniqueness,
     and Parquet/PyArrow read-back compatibility (e.g. fixed-size lists require positive length,
     PyArrow >=26, and nullable fields inside nullable containers); remaining nested non-null
-    value constraints surface at probe/flush time. `flush_bytes` (default 128 MiB; `None`
-    disables) is a soft per-part buffered payload threshold, not a process RAM bound.
+    value constraints surface at probe/flush time. Flushes are triggered inside `append()` by
+    `flush_every` rows (default 1000), `flush_bytes` estimated buffered payload bytes (default
+    128 MiB, a soft per-part threshold checked after each append, not a process RAM bound;
+    `None` disables), or the oldest buffered row reaching `flush_interval_s` (default 10 s
+    locally, 60 s remotely; `0` disables). The writer also enforces the age trigger with no
+    new arrivals.
     """
 
     def __init__(
@@ -642,10 +646,11 @@ class ParquetSink:
         # a flush writes a part and its manifest (one batch upload on hf://buckets, one commit on
         # hf://datasets, two files elsewhere), and 10-row local flushes capped a fast run
         # (embeddings) at ~1,100 rows/s. Outputs flush by rows (1000), buffered bytes (128 MiB
-        # soft part cap), or age (10 s locally, 60 s remotely, where every write is slow), counted
-        # from the oldest buffered row whether or not rows keep arriving (the writer flushes a
-        # quiet buffer on the same clock): a crash loses at most the sink's unflushed buffer (plus
-        # any rows still queued in the writer/pipeline), which a resume re-requests.
+        # soft part cap), or age (10 s locally, 60 s remotely, where every write is slow); all
+        # three are checked inside append(), counted from the oldest buffered row whether or not
+        # rows keep arriving (the writer also flushes a quiet buffer on the same clock): a crash
+        # loses at most the sink's unflushed buffer (plus any rows still queued in the
+        # writer/pipeline), which a resume re-requests.
         self.flush_every = flush_every if flush_every is not None else 1000
         self.flush_bytes: int | None = checked_bytes
         self.flush_interval_s = (

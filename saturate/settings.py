@@ -1,4 +1,4 @@
-"""Checks for the numbers a caller passes in: one table per entry point, one check for all.
+"""Checks for the settings a caller passes in: one table per entry point, one check for all.
 
 A setting that cannot work is refused when the object is built, with a message that names the
 setting, the range it needs and the value given, not discovered mid-run.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import numbers
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -116,3 +117,63 @@ def coerce(owner: str, table: tuple[Setting, ...], values: dict[str, object]) ->
     """Validate `values` against `table` and return them coerced to native Python ints/floats."""
     check(owner, table, values)
     return {setting.name: native(owner, setting, values[setting.name]) for setting in table}
+
+
+def seconds(name: str, *, optional: bool = False, infinite: bool = False) -> Setting:
+    """A duration in seconds, 0 or more. Finite unless `infinite`: an infinite HTTP timeout
+    fails every request."""
+    return Setting(name, whole=False, low=0, high_open=not infinite, optional=optional)
+
+
+PHASES = ("connect", "write", "pool")
+TIMEOUT_PHASES = {phase: seconds(f"timeouts[{phase!r}]", optional=True) for phase in PHASES}
+SIGNAL_SOURCES = ("auto", "none")
+DURATION_SETTINGS = (
+    seconds("read_timeout", optional=True),  # 0 or None: no read limit; None needs retry_budget_s
+    seconds("retry_budget_s", optional=True, infinite=True),  # 0: the first attempt only
+)
+
+
+def check_signal_source(owner: str, signal_source: object) -> None:
+    """Refuse a signal source outside (`auto`, `none`) before any probe or scrape starts."""
+    if signal_source not in SIGNAL_SOURCES:
+        raise ValueError(f"{owner} requires signal_source in {SIGNAL_SOURCES}, not {signal_source!r}")
+
+
+def check_durations(
+    owner: str, read_timeout: object, retry_budget_s: object
+) -> tuple[float | None, float | None]:
+    """Validate a row's two durations (`read_timeout`, `retry_budget_s`) and return native floats.
+    `read_timeout=None` (no read limit) needs an explicit `retry_budget_s`."""
+    check(
+        owner,
+        DURATION_SETTINGS,
+        {"read_timeout": read_timeout, "retry_budget_s": retry_budget_s},
+    )
+    if read_timeout is None and retry_budget_s is None:
+        raise ValueError(f"{owner} requires retry_budget_s when read_timeout is None")
+    return (
+        native(owner, DURATION_SETTINGS[0], read_timeout, allow_zero_underflow=False),
+        native(owner, DURATION_SETTINGS[1], retry_budget_s, allow_zero_underflow=False),
+    )
+
+
+def check_timeouts(owner: str, timeouts: object) -> dict[str, float | None] | None:
+    """Validate a mapping of the non-read HTTP phase timeouts (`connect`, `write`, `pool`) and
+    return native floats (None or 0 means no limit, as in `Timeouts`)."""
+    if timeouts is None:
+        return None
+    if not isinstance(timeouts, Mapping):
+        raise ValueError(f"{owner} requires timeouts to be a dict or None, not {timeouts!r}")
+    unknown = sorted(set(timeouts) - set(PHASES))
+    if unknown:
+        raise ValueError(f"{owner} timeouts: unknown phase(s) {unknown}; the read timeout is read_timeout")
+    check(
+        owner,
+        tuple(TIMEOUT_PHASES.values()),
+        {TIMEOUT_PHASES[phase].name: timeouts.get(phase) for phase in PHASES},
+    )
+    return {
+        phase: native(owner, TIMEOUT_PHASES[phase], value, allow_zero_underflow=False)
+        for phase, value in timeouts.items()
+    }

@@ -317,16 +317,19 @@ So the ceiling is always the user's guess. The controller's job is to back off b
 find out that the endpoint would happily serve 257.
 
 **Why that matters here specifically: self-hosted engines do not emit the signal it listens for.**
-vLLM's waiting queue is unbounded — it accepts requests and queues them rather than rejecting.
-The RFC to add `--max-waiting-queue-length` (returning 503) has been open since 2025-05-28 and is
-still open, last touched 2026-07-22.
+vLLM's waiting queue is unbounded by default — it accepts requests and queues them rather than
+rejecting. vLLM now supports opt-in queue caps via `--max-num-queued-reqs` and
+`--max-num-queued-tokens` (the default remains unbounded). The RFC to add
+`--max-waiting-queue-length` (returning 503) has been open since 2025-05-28 and is still open,
+last touched 2026-07-22.
 
 > Receipt: https://github.com/vllm-project/vllm/issues/18826 — state `open`, verified 2026-07-28
-> via GitHub API. `--max-num-seqs` caps the running batch, not admission.
+> via GitHub API. `--max-num-seqs` caps the running batch, not admission; the opt-in queue caps
+> are off by default.
 
-A 429-driven controller pointed at vLLM never receives a decrease signal, so it sits at its
-static cap forever. That cap is either too low (you leave throughput on the floor) or too high
-(you queue the engine toward OOM — the failure we actually hit; see §8).
+By default, a 429-driven controller pointed at vLLM never receives a decrease signal, so it sits
+at its static cap forever. That cap is either too low (you leave throughput on the floor) or too
+high (you queue the engine toward OOM — the failure we actually hit; see §8).
 
 **Honest counter, twice over.** Against hosted APIs that *do* 429, DataDesigner's design is
 correct and simpler than ours. And their architecture independently validates ours: they split

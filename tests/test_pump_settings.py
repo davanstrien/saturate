@@ -2,18 +2,21 @@
 output is written), and runs every setting that works: 0 and inf where they mean "no limit",
 and numbers of any kind (Decimal, Fraction, NumPy), converted to Python's own before use."""
 
+import asyncio
 import math
 import re
 from decimal import Decimal
 from fractions import Fraction
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pytest
 from stub_server import StubServer
 
 import saturate
-from saturate import Fixed, pump
+import saturate.core
+from saturate import AdaptiveClient, Fixed, pump, through
 from saturate.http import Timeouts
 
 
@@ -132,9 +135,115 @@ def test_infinite_retry_budget_with_no_read_timeout_retries_cleanly(tmp_path, mo
 def test_adaptive_client_requires_retry_budget_when_read_timeout_is_none():
     """AdaptiveClient matches pump(): read_timeout=None needs an explicit retry_budget_s
     instead of crashing with TypeError on 2 * None."""
-    from saturate import AdaptiveClient
-
     with pytest.raises(ValueError, match="retry_budget_s when read_timeout is None"):
         AdaptiveClient("http://localhost:8000/v1", read_timeout=None)
     client = AdaptiveClient("http://localhost:8000/v1", read_timeout=None, retry_budget_s=60.0)
     assert client.retry_budget_s == 60.0
+
+
+@pytest.mark.parametrize("n", [0, -1, True, 2.5, math.nan, math.inf, "3", None])
+def test_fixed_refuses_anything_but_a_whole_count_at_least_one(n):
+    with pytest.raises(ValueError, match=r"^Fixed requires n >= 1, a whole number, not "):
+        Fixed(n)
+
+
+def test_fixed_coerces_whole_counts_to_python_int():
+    n = Fixed(cast(Any, np.int64(3))).n
+    assert n == 3 and type(n) is int
+    assert Fixed(1).initial == 1
+
+
+@pytest.mark.parametrize(
+    "settings,words",
+    [
+        (dict(signal_source="typo"), "signal_source in ('auto', 'none'), not 'typo'"),
+        (dict(read_timeout=-1.0), "0 <= read_timeout < inf, a number or None, not -1.0"),
+        (dict(read_timeout=math.inf), "read_timeout"),
+        (dict(read_timeout=math.nan), "read_timeout"),
+        (dict(read_timeout="30"), "read_timeout"),
+        (dict(read_timeout=None), "retry_budget_s when read_timeout is None"),
+        (dict(retry_budget_s=-0.5), "retry_budget_s"),
+        (dict(retry_budget_s=math.nan), "retry_budget_s"),
+        (dict(timeouts={"write": math.inf}), "0 <= timeouts['write'] < inf"),
+        (dict(timeouts={"connect": -1}), "0 <= timeouts['connect'] < inf"),
+        (dict(timeouts={"pool": "5"}), "timeouts['pool']"),
+        (dict(timeouts={"read": 30}), "unknown phase"),
+        (dict(timeouts=[("connect", 5)]), "timeouts to be a dict or None"),
+        (dict(window=5), "window"),
+        (dict(window="auto"), "window"),
+    ],
+)
+def test_adaptive_client_refuses_settings_like_pump(settings, words):
+    with pytest.raises(ValueError, match=r"^AdaptiveClient.*" + re.escape(words)):
+        AdaptiveClient("http://127.0.0.1:9/v1", **settings)
+
+
+def test_an_invalid_signal_source_is_refused_before_any_network_work(monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("an HTTP client was built")
+
+    monkeypatch.setattr(saturate.core, "HttpClient", never)
+    with pytest.raises(
+        ValueError, match=r"^AdaptiveClient requires signal_source in \('auto', 'none'\), not 'typo'$"
+    ):
+        AdaptiveClient("http://127.0.0.1:9/v1", signal_source=cast(Any, "typo"))
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        dict(signal_source="none"),
+        dict(read_timeout=0),
+        dict(read_timeout=Decimal("30")),
+        dict(read_timeout=None, retry_budget_s=60),
+        dict(retry_budget_s=0),
+        dict(retry_budget_s=math.inf),
+        dict(retry_budget_s=Decimal("60")),
+        dict(timeouts={"connect": Decimal("5"), "write": Fraction(5), "pool": np.float64(5.0)}),
+        dict(timeouts={"connect": 0, "write": None}),
+        dict(timeouts=MappingProxyType({"connect": 5})),
+    ],
+)
+def test_adaptive_client_accepts_the_settings_pump_accepts(settings):
+    AdaptiveClient("http://127.0.0.1:9/v1", **settings)
+
+
+def test_adaptive_client_coerces_timeouts_and_keeps_omitted_defaults():
+    client = AdaptiveClient(
+        "http://127.0.0.1:9/v1",
+        signal_source="none",
+        read_timeout=Decimal("30"),
+        timeouts={"connect": Decimal("5")},
+    )
+    timeouts = client._client.timeouts
+    assert (timeouts.read, timeouts.connect, timeouts.write, timeouts.pool) == (30.0, 5.0, 30.0, 30.0)
+
+
+@pytest.mark.parametrize(
+    "settings,words",
+    [
+        (dict(prepare_workers=-1), "prepare_workers >= 0, a whole number, not -1"),
+        (dict(prepare_workers=4.0), "prepare_workers"),
+        (dict(prepare_workers=True), "prepare_workers"),
+        (dict(fail_fast=-1), "fail_fast >= 0, a whole number, not -1"),
+        (dict(fail_fast=2.5), "fail_fast"),
+        (dict(fail_fast=True), "fail_fast"),
+        (dict(backlog=0), "backlog >= 1, a whole number or None, not 0"),
+        (dict(backlog=-1), "backlog >= 1, a whole number or None, not -1"),
+        (dict(backlog=2.5), "backlog >= 1, a whole number or None"),
+        (dict(backlog=True), "backlog >= 1, a whole number or None"),
+    ],
+)
+def test_through_refuses_settings_outside_their_range(settings, words):
+    async def go():
+        class Limiter:
+            running = True
+
+        client = SimpleNamespace(limiter=Limiter())
+        async with through(
+            cast(Any, client), iter(()), lambda row: row, lambda row, body: {"ok": 1}, **settings
+        ):
+            pass
+
+    with pytest.raises(ValueError, match=r"^through\(\).*" + re.escape(words)):
+        asyncio.run(go())

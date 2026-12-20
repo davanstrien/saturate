@@ -53,7 +53,11 @@ _MAX_TOKEN_COUNT = 10**15  # bounds per-response accounting against int-str limi
 
 
 class FatalTransportError(RuntimeError):
-    """Run-level failure (breaker gave up): aborts the run — never a durable row error."""
+    """Run-level failure: aborts the run — never a durable row error. Raised when the circuit
+    breaker gives up (the shared outage outlives `max_open_s`), when a breaker-failing half-open
+    trial cannot resend a one-shot multipart request (its files are not held in memory as
+    bytes, e.g. an open file), and by `through()`/`pump()` when `fail_fast` trips or a
+    controller tick loop dies."""
 
 
 class _BudgetExpired(Exception):

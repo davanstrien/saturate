@@ -42,7 +42,8 @@ completed rows are kept.
    and writes a file when `flush_every` rows have built up, when estimated buffered payload bytes
    reach `ParquetSink`'s `flush_bytes` soft part threshold (128 MiB by default, checked after each
    append; `None` disables), or when the oldest buffered row reaches the output's flush interval
-   (10 s local, 60 s remote).
+   (10 s local, 60 s remote). All three triggers are checked inside `ParquetSink.append()`; when no
+   new row arrives, the writer calls `flush()` once the oldest buffered row's interval is up.
 
 ## What keeps memory and concurrency in check
 
@@ -60,11 +61,16 @@ Finished rows (step 6) are always written. What happens to the others depends on
 
 | what failed | rows in flight | finished rows | then |
 |---|---|---|---|
-| your input raised an error | finish normally | written | the input's error is raised |
-| the endpoint is gone (breaker gave up) | cancelled | written (except early error rows still held by `fail_fast`, which stay unwritten so a re-run retries them) | that error is raised |
+| your input raised an error | finish normally | written (including early error rows held by `fail_fast`) | the input's error is raised |
+| the endpoint is gone (breaker gave up, or another `FatalTransportError`) | cancelled | written (except early error rows still held by `fail_fast`, which stay unwritten so a re-run retries them) | that error is raised |
 | the first N rows all failed (`fail_fast`) | cancelled | nothing stored, so a re-run retries them | that error is raised |
 | writing the output failed | cancelled | as many as were written | the write error is raised |
-| you cancelled (Ctrl-C) | cancelled | written | the cancellation continues |
+| you cancelled (Ctrl-C) | cancelled | written (including early error rows held by `fail_fast`) | the cancellation continues |
+
+Early error rows held by `fail_fast` are released on a normal end, an input error, a sink error or a
+caller cancel (written unless the sink failed). A `FatalTransportError` (breaker gave up, a one-shot
+multipart trial failed, or the controller loop died) or a `fail_fast` trip leaves them unwritten so
+a re-run retries them.
 
 If two things fail, the first one is the error you see; later ones are logged. A second Ctrl-C
 stops waiting: `drain` raises at once while the hand-over and writes carry on in the background
@@ -113,8 +119,9 @@ away with it.
 **Fatal errors without cancelling drain.** The feeder runs in one task and the row tasks are
 its children; all of them run inside the run's own cancel scope. A stop or a fatal error cancels
 that scope only, and a stop that comes before the feeder has started holds too. A fatal error
-also closes the results queue and is recorded; drain keeps going until it has taken everything
-queued; `through()` raises the recorded error when the caller leaves the `async with`.
+also records the failure and puts the `_END` sentinel in the results queue (the queue is never
+closed); drain keeps going until it has taken everything queued; `through()` raises the recorded
+error when the caller leaves the `async with`.
 
 **Cancellation.** saturate runs under `asyncio.run`, so a Ctrl-C arrives as a native
 `CancelledError`, which anyio's shield does not stop. drain catches it and runs its cleanup as a
@@ -127,15 +134,16 @@ group.
 
 **The writer thread.** One `ThreadPoolExecutor(1)`: every call that touches the output's state
 (`probe`, `append`, `flush`) runs there, in order. Each time, it takes every row already waiting
-(so batches form on their own under load, and a lone row is not held back). `ParquetSink` flushes
-inside `append` on `flush_every`, `flush_bytes` (a soft per-part threshold, not a process RAM
-limit), or age; when no row arrives before the oldest buffered row reaches the output's flush
-interval, the writer calls `flush()` itself (mirroring `buffered_since()` after each batch so
-size- or byte-triggered flushes restart the quiet-buffer timer). The final stats and marker are
-written after the writer has finished, on a worker thread. The thread is never abandoned:
-abandoning a write could leave half a file, so shutdown waits for the call in progress. Outputs
-must bound their own I/O (fsspec and HfFileSystem have transport timeouts). Telemetry rewrites run
-separately, on their own worker thread (CONTRACT §6).
+(so batches form on their own under load, and a lone row is not held back). `ParquetSink` checks
+all three flush triggers inside `append`: `flush_every` rows, `flush_bytes` (a soft per-part
+threshold, not a process RAM limit), and `flush_interval_s` (the oldest buffered row's age); when
+no row arrives before the oldest buffered row reaches the output's flush interval, the writer
+calls `flush()` itself (mirroring `buffered_since()` after each batch so append-triggered flushes
+restart the quiet-buffer timer). The final stats and marker are written after the writer has
+finished, on a worker thread. The thread is never abandoned: abandoning a write could leave half
+a file, so shutdown waits for the call in progress. Outputs must bound their own I/O (fsspec and
+HfFileSystem have transport timeouts). Telemetry rewrites run separately, on their own worker
+thread (CONTRACT §6).
 
 **The reader thread.** It hands each row to the event loop as soon as `next()` returns it
 (`loop.call_soon_threadsafe`, a few microseconds), and a semaphore keeps it at most 64 rows ahead

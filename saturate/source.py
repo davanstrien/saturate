@@ -87,7 +87,8 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
     paths). So identical bytes give the same id, and a string that spells out a bytes hash
     never gives the id of the bytes. Any other object raises TypeError: its str() can change
     between runs (a PIL image's str() embeds its memory address), and a changed id breaks
-    resume."""
+    resume. A string with an unpaired UTF-16 surrogate cannot be encoded as UTF-8 and raises
+    UnicodeEncodeError."""
     src = {k: row[k] for k in keys} if keys is not None and len(keys) > 0 else row
     try:
         # a JSON-only row: one dump, no copy of the row
@@ -100,6 +101,17 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
     return hashlib.sha1(blob.encode()).hexdigest()[:16]
 
 
+def _string_id(id_: object, context: str = "") -> str:
+    """An id as a non-empty string, calling `str()` once: a stateful `__str__` cannot pass the
+    check and then yield a different id (or "")."""
+    if id_ is None:  # "None" for every such row would collapse them into one
+        raise ValueError(f"row id is {id_!r}{context}: every row needs a non-empty id")
+    text = str(id_)
+    if text == "":
+        raise ValueError(f"row id is {text!r}{context}: every row needs a non-empty id")
+    return text
+
+
 def normalize(
     rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     id_key: str | None = None,
@@ -108,7 +120,7 @@ def normalize(
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yield (id, row) lazily. Pass (id, dict) tuples or dict/Mapping rows; rows without an id
     get one from `id_fn(row)`, else `id_key`, else a content hash (over `id_keys`).
-    Ids are converted to strings; None and the empty string are refused."""
+    Ids are converted to strings once; None and the empty string are refused."""
     for item in rows:
         if isinstance(item, tuple) and len(item) == 2:
             if id_fn is not None or id_key is not None:
@@ -119,23 +131,13 @@ def normalize(
             id_, row = item
             if not isinstance(row, Mapping):
                 raise TypeError(f"row in (id, row) tuple must be dict, got {type(row).__name__}")
-            if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
-                raise ValueError(f"row id is {id_!r}: every row needs a non-empty id")
-            yield str(id_), (row if isinstance(row, dict) else dict(row))
+            yield _string_id(id_), (row if isinstance(row, dict) else dict(row))
         elif isinstance(item, Mapping):
             row = item if isinstance(item, dict) else dict(item)
             if id_fn is not None:
-                id_ = id_fn(row)
-                if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
-                    raise ValueError(f"row id is {id_!r} (from id_fn): every row needs a non-empty id")
-                yield str(id_), row
+                yield _string_id(id_fn(row), " (from id_fn)"), row
             elif id_key is not None:
-                id_ = row[id_key]
-                if id_ is None or str(id_) == "":  # "None" for every such row would collapse them into one
-                    raise ValueError(
-                        f"row id is {id_!r} (from id_key={id_key!r}): every row needs a non-empty id"
-                    )
-                yield str(id_), row
+                yield _string_id(row[id_key], f" (from id_key={id_key!r})"), row
             else:
                 yield content_id(row, id_keys), row
         else:

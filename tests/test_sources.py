@@ -3,12 +3,15 @@
 All in-memory (Dataset.from_dict / to_iterable_dataset) — no network.
 """
 
+import json
 from typing import Any
 
 import pytest
 from datasets import Dataset
+from hypothesis import given
+from hypothesis import strategies as st
 
-from saturate import content_id, dataset_rows
+from saturate import bucket_rows, content_id, dataset_rows, shard_of, stream
 
 
 def ds():
@@ -356,3 +359,108 @@ def test_dataset_rows_preserves_custom_mapping_in_ids_callback():
     got = list(dataset_rows(examples, ids=lambda ex: ex.get("id", "missing")))
     assert [rid for rid, _ in got] == ["first", "second"]
     assert all(type(row) is dict for _, row in got)
+
+
+class _StatefulId:
+    def __init__(self, first: str, later: str):
+        self.first, self.later, self.calls = first, later, 0
+
+    def __str__(self) -> str:
+        self.calls += 1
+        return self.first if self.calls == 1 else self.later
+
+
+def test_a_stateful_str_id_is_converted_exactly_once(tmp_path):
+    page = tmp_path / "page.bin"
+    page.write_bytes(b"x")
+
+    def check(make_rows):
+        obj = _StatefulId("row-a", "row-b")
+        ((rid, _),) = list(make_rows(obj))
+        assert (rid, obj.calls) == ("row-a", 1)
+
+    check(lambda obj: stream([(obj, {"x": 1})]))
+    check(lambda obj: stream([{"x": 1}], id_fn=lambda row: obj))
+    check(lambda obj: stream([{"k": obj}], id_key="k"))
+    check(lambda obj: dataset_rows([{"id": obj}], ids="id"))
+    check(lambda obj: dataset_rows([{"x": 1}], ids=lambda ex: obj))
+    check(lambda obj: bucket_rows(f"{page}", ids=lambda path: obj))
+    for make_rows in (
+        lambda obj: dataset_rows([{"x": 1}], ids=lambda ex: obj),
+        lambda obj: bucket_rows(f"{page}", ids=lambda path: obj),
+    ):
+        empty = _StatefulId("", "row-b")
+        with pytest.raises(ValueError, match="produced no id"):
+            list(make_rows(empty))
+        assert empty.calls == 1
+
+
+@given(st.text(), st.integers(1, 64))
+def test_shard_of_is_deterministic_and_in_range(row_id, world):
+    got = shard_of(row_id, world)
+    assert got == shard_of(row_id, world)
+    assert 0 <= got < world
+
+
+@given(st.lists(st.text(), min_size=1, max_size=20), st.integers(1, 16))
+def test_shard_of_assigns_each_id_regardless_of_order(ids, world):
+    forward = {i: shard_of(i, world) for i in ids}
+    backward = {i: shard_of(i, world) for i in reversed(ids)}
+    assert forward == backward
+    assert set(forward.values()) <= set(range(world))
+
+
+@given(st.integers(1, 32))
+def test_shard_of_spreads_ids_over_shards(world):
+    assert {shard_of(f"row-{i}", world) for i in range(world * 8)} == set(range(world))
+
+
+json_scalars = st.none() | st.booleans() | st.integers(-1000, 1000) | st.text()
+json_scalars = json_scalars | st.floats(allow_nan=True, allow_infinity=True)
+json_values = st.recursive(
+    json_scalars,
+    lambda children: st.lists(children, max_size=4) | st.dictionaries(st.text(), children, max_size=4),
+    max_leaves=8,
+)
+json_rows = st.dictionaries(st.text(), json_values, max_size=6)
+GOLDEN_IDS = [
+    ({"x": -0.0}, "7e5e8791c353c0a1"),
+    ({"x": 0.0}, "912c2febd32f92d9"),
+    ({"x": float("nan")}, "615c4d5a772767f8"),
+    ({"text": "row 7"}, "0e88386f40ff2287"),
+    ({"text": "café", "counts": {1: "v"}, "parts": ("a", ["b", {"z": 2.5, "n": None}])}, "88ce69600839bfa0"),
+]
+
+
+@given(json_rows)
+def test_content_id_is_deterministic_and_key_order_independent(row):
+    reordered = dict(reversed(list(row.items())))
+    assert content_id(row) == content_id(reordered) == content_id(row)
+
+
+def _canonical(row):
+    return json.dumps(row, sort_keys=True)
+
+
+@given(json_rows, json_rows)
+def test_content_id_distinguishes_distinct_json_values(left, right):
+    if _canonical(left) != _canonical(right):
+        assert content_id(left) != content_id(right)
+
+
+@given(st.dictionaries(st.text(), st.binary(max_size=8), min_size=1, max_size=3))
+def test_content_id_hashes_bytes_by_content_in_any_buffer_type(parts):
+    as_bytearray = {k: bytearray(v) for k, v in reversed(list(parts.items()))}
+    assert content_id(parts) == content_id(as_bytearray)
+
+
+@given(st.integers(0, len(GOLDEN_IDS) - 1))
+def test_content_id_preserves_golden_ids(index):
+    row, expected = GOLDEN_IDS[index]
+    assert content_id(row) == expected
+
+
+def test_content_id_refuses_unpaired_surrogates():
+    for row in ({"text": "\ud800"}, {"\udfff": 1}, {"text": "\ud800", "bytes": b"x"}):
+        with pytest.raises(UnicodeEncodeError):
+            content_id(row)

@@ -61,12 +61,18 @@ def _row_id(
         rid = content_id(content_row)
     else:
         rid = example[ids]
-    if rid is None or str(rid) == "":
+    if rid is None:
         raise ValueError(
             f"id strategy produced no id ({rid!r}) at row {i} — refusing to "
             'collide rows on "None"/""; fix the callable/column or use ids="index"'
         )
-    return str(rid)
+    rid = str(rid)  # once: a stateful __str__ cannot pass the check and then emit another id
+    if rid == "":
+        raise ValueError(
+            f"id strategy produced no id ({rid!r}) at row {i} — refusing to "
+            'collide rows on "None"/""; fix the callable/column or use ids="index"'
+        )
+    return rid
 
 
 @overload
@@ -339,12 +345,18 @@ def bucket_rows(
     def rid_of(path: str) -> str:
         if callable(ids):
             raw = ids(path)
-            if raw is None or str(raw) == "":
+            if raw is None:
                 raise ValueError(
                     f"id strategy produced no id ({raw!r}) for {path!r} — refusing to "
                     'collide rows on "None"/""; fix the callable or use ids="path"'
                 )
-            return str(raw)
+            rid = str(raw)  # once: a stateful __str__ cannot pass the check and then emit another id
+            if rid == "":
+                raise ValueError(
+                    f"id strategy produced no id ({rid!r}) for {path!r} — refusing to "
+                    'collide rows on "None"/""; fix the callable or use ids="path"'
+                )
+            return rid
         if not path.startswith(base_path):
             raise ValueError(f"{path!r} is not under root {base_path!r}")
         return path[len(base_path) :]

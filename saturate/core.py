@@ -20,11 +20,13 @@ import statistics
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Mapping
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any, Literal
 
 import anyio
 
-from saturate import transport
+from saturate import settings, transport
 from saturate.controller import TICK_S, Auto, Fixed, Obs
 from saturate.http import HttpClient, Timeouts
 from saturate.signals import REQUEST_UNITS, Capacity, Gauges, HttpScrape, Null, SignalSource, probe
@@ -481,6 +483,16 @@ class _EngineBudget:
             waiter.set_result(None)
 
 
+def _check_window(window: object) -> None:
+    """Refuse a non-controller window at construction; duck-typed controllers with decide() pass."""
+    if window is None or (not isinstance(window, type) and callable(getattr(window, "decide", None))):
+        return
+    raise ValueError(
+        "AdaptiveClient requires window to be Fixed, Auto, or a controller with decide() (or None), "
+        f"not {window!r}"
+    )
+
+
 class AdaptiveClient:
     """AdaptiveLimiter + HTTP transport. `await client.send(request)` acquires a
     slot, runs the retry ladder + breaker, feeds the controller, and returns
@@ -492,29 +504,28 @@ class AdaptiveClient:
         endpoint: str,
         window: Fixed | Auto | None = None,
         headers: Mapping[str, str] | None = None,
-        read_timeout: float | None = 1800.0,
+        read_timeout: float | Decimal | Fraction | None = 1800.0,
         signal_source: Literal["auto", "none"] = "auto",
         on_tick: Callable[[Tick], None] | None = None,
-        retry_budget_s: float | None = None,
-        timeouts: Mapping[str, float | None] | None = None,
+        retry_budget_s: float | Decimal | Fraction | None = None,
+        timeouts: Mapping[str, float | Decimal | Fraction | None] | None = None,
         proxy: str | bool | None = None,
     ):
         self.base = endpoint.rstrip("/")
+        _check_window(window)
+        read_timeout, retry_budget_s = settings.check_durations(
+            "AdaptiveClient", read_timeout, retry_budget_s
+        )
+        clean_timeouts = settings.check_timeouts("AdaptiveClient", timeouts)
+        settings.check_signal_source("AdaptiveClient", signal_source)
         # a row's attempts share one wall-clock budget; it must hold a retry of a long request,
         # so by default it grows with the read timeout (300 s floor: 3600 s at the default 1800)
         if retry_budget_s is not None:
             self.retry_budget_s = retry_budget_s
-        elif read_timeout is None:
-            raise ValueError("AdaptiveClient requires retry_budget_s when read_timeout is None")
         else:
+            assert read_timeout is not None  # check_durations refused None/None
             self.retry_budget_s = max(transport.RETRY_BUDGET_S, 2 * read_timeout)
-        unknown = set(timeouts or {}) - {"connect", "write", "pool"}
-        if unknown:
-            raise ValueError(
-                f"timeouts: unknown phase(s) {sorted(unknown)}; the read timeout is "
-                "read_timeout=, the others are 'connect', 'write' and 'pool'"
-            )
-        self._timeouts = Timeouts(read=read_timeout, **(timeouts or {}))
+        self._timeouts = Timeouts(read=read_timeout, **(clean_timeouts or {}))
         self._headers, self._proxy = headers or {}, proxy
         self._signal_source, self._window, self._on_tick = signal_source, window, on_tick
         self._client, self.limiter, self.breaker = self._build()

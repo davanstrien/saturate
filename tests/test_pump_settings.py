@@ -98,6 +98,22 @@ def test_a_setting_that_works_runs(tmp_path, settings):
     assert (stats.rows_processed, stats.rows_failed) == (6, 0)
 
 
+@pytest.mark.parametrize("window", [5, "auto"])
+def test_pump_refuses_an_invalid_window_before_creating_the_output(tmp_path, window):
+    """An invalid window is refused in pump() preflight, before as_sink() can create the output."""
+    out = tmp_path / "never_created"
+    with pytest.raises(ValueError, match=r"^pump\(\) requires window to be Fixed, Auto"):
+        pump(
+            [{"text": "row 0"}],
+            lambda row: {"messages": [{"role": "user", "content": row["text"]}]},
+            lambda row, body: {"ok": True},
+            endpoint="http://127.0.0.1:9/v1",
+            output=out,
+            window=cast(Any, window),
+        )
+    assert not out.exists()
+
+
 @pytest.mark.parametrize("phases", [dict(read=0), dict(read=None), dict(read=0, write=0), dict(pool=None)])
 def test_a_phase_of_0_or_none_leaves_no_total_limit(phases):
     """aiohttp reads 0 as no limit for a phase; the request's total limit (pool + write + read)
@@ -225,9 +241,10 @@ def test_adaptive_client_coerces_timeouts_and_keeps_omitted_defaults():
         (dict(prepare_workers=-1), "prepare_workers >= 0, a whole number, not -1"),
         (dict(prepare_workers=4.0), "prepare_workers"),
         (dict(prepare_workers=True), "prepare_workers"),
-        (dict(fail_fast=-1), "fail_fast >= 0, a whole number, not -1"),
-        (dict(fail_fast=2.5), "fail_fast"),
-        (dict(fail_fast=True), "fail_fast"),
+        (dict(fail_fast=2.5), "fail_fast, a whole number"),
+        (dict(fail_fast=True), "fail_fast, a whole number"),
+        (dict(fail_fast=math.nan), "fail_fast, a whole number"),
+        (dict(fail_fast="32"), "fail_fast, a whole number"),
         (dict(backlog=0), "backlog >= 1, a whole number or None, not 0"),
         (dict(backlog=-1), "backlog >= 1, a whole number or None, not -1"),
         (dict(backlog=2.5), "backlog >= 1, a whole number or None"),
@@ -247,3 +264,23 @@ def test_through_refuses_settings_outside_their_range(settings, words):
 
     with pytest.raises(ValueError, match=r"^through\(\).*" + re.escape(words)):
         asyncio.run(go())
+
+
+@pytest.mark.parametrize("fail_fast", [0, -1])
+def test_through_treats_non_positive_fail_fast_as_disabled(fail_fast):
+    """0.4.x compatibility: through(fail_fast <= 0) disables the check, as pump() does."""
+    with StubServer(status_for=lambda request: 400) as stub:
+
+        async def go():
+            async with AdaptiveClient(stub.endpoint, window=Fixed(1), signal_source="none") as client:
+                async with through(
+                    client,
+                    [("r0", {"text": "row 0"}), ("r1", {"text": "row 1"})],
+                    lambda row: {"messages": [{"role": "user", "content": row["text"]}]},
+                    lambda row, body: {"ok": True},
+                    fail_fast=fail_fast,
+                    backlog=8,
+                ) as results:
+                    return [done.id async for done in results]
+
+        assert asyncio.run(go()) == ["r0", "r1"]

@@ -45,6 +45,7 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.pipeline
+import saturate.sink
 import saturate.transport
 import saturate.writer
 from saturate import (
@@ -991,30 +992,32 @@ def test_a_flush_error_on_a_run_that_did_not_fail_is_raised(stub):
     assert len(sink.appended) == 20
 
 
-def test_a_later_row_does_not_restart_the_flush_interval(monkeypatch):
-    class TimedSink(RecordingSink):
-        flush_interval_s = 0.5
-
-    now = [100.0]
-    monkeypatch.setattr(saturate.writer, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    writer = saturate.writer._Writer(TimedSink(), saturate.Stats())
+def test_a_later_row_does_not_restart_the_flush_interval(tmp_path, monkeypatch):
+    """Actual ParquetSink clock: r1 joining r0's buffer does not reset the oldest-row age."""
+    now = [10.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+    monkeypatch.setattr(saturate.sink, "time", clock)
+    monkeypatch.setattr(saturate.writer, "time", clock)
+    sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.5)
+    buffered_since = sink_hooks(sink).buffered_since
+    assert buffered_since is not None
+    writer = saturate.writer._Writer(sink, saturate.Stats())
     writer._append([Done("r0", {}, {"reply": "x"}, None)])
-    now[0] = 100.4
+    assert buffered_since() == 10.0
+    now[0] = 10.45
     writer._append([Done("r1", {}, {"reply": "x"}, None)])
-    assert writer._flush_due_in() == pytest.approx(0.1)  # r1 did not restart r0's clock
-    now[0] = 100.5
+    assert buffered_since() == 10.0  # r1 did not restart r0's clock
+    assert writer._flush_due_in() == pytest.approx(0.05)  # anchored to r0, not reset to 0.5
+    now[0] = 10.5
     assert writer._flush_due_in() == 0.0
 
 
-def _flush_ids(tmp_path, trickle: bool):
+def _flush_ids(tmp_path):
     async def go():
         release = asyncio.Event()
 
         async def source():
             yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
-            if trickle:
-                await asyncio.sleep(0.01)  # short next arrival, before or around r0's deadline
-                yield Done("r1", {"text": "row 1"}, {"reply": "x"}, None)
             await release.wait()
 
         sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.05)
@@ -1028,12 +1031,47 @@ def _flush_ids(tmp_path, trickle: bool):
 
 
 def test_a_buffered_row_is_flushed_by_age_without_new_arrivals(tmp_path):
-    assert _flush_ids(tmp_path, trickle=False) == ["r0"]
+    assert _flush_ids(tmp_path) == ["r0"]
 
 
 def test_a_trickling_stream_cannot_hold_a_row_past_the_flush_interval(tmp_path):
-    """r1 before r0's deadline may share its part; r1 after it finds r0 already flushed."""
-    assert _flush_ids(tmp_path, trickle=True) == ["r0", "r1"]
+    """r0 is buffered; r1 joins 0.15 s later, before r0's 0.25 s deadline. The flush must fire on
+    r0's schedule (about 0.10 s after r1), not reset to 0.25 s after r1."""
+
+    async def go():
+        release = asyncio.Event()
+        flushed = asyncio.Event()
+        flush_times: list[float] = []
+        loop = asyncio.get_running_loop()
+        r1_at = 0.0
+
+        async def source():
+            nonlocal r1_at
+            yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
+            await until(lambda: sink.buffered_since() is not None, "r0 buffered")
+            await asyncio.sleep(0.15)
+            r1_at = time.monotonic()
+            yield Done("r1", {"text": "row 1"}, {"reply": "x"}, None)
+            await release.wait()
+
+        class TimingSink(ParquetSink):
+            def flush(self):
+                super().flush()
+                flush_times.append(time.monotonic())
+                loop.call_soon_threadsafe(flushed.set)
+
+        sink = TimingSink(str(tmp_path), flush_every=1000, flush_interval_s=0.25)
+        task = asyncio.ensure_future(drain(source(), sink))
+        try:
+            await asyncio.wait_for(flushed.wait(), timeout=1.0)
+            delay = flush_times[0] - r1_at
+            assert delay < 0.18, f"flush fired {delay:.3f}s after r1, not on r0's deadline"
+        finally:
+            release.set()
+            await task
+        return sorted(i for p in tmp_path.glob("part-*.parquet") for i in pq.read_table(p)["id"].to_pylist())
+
+    assert run_checked(go) == ["r0", "r1"]
 
 
 # --- retry budget, timeouts, resume reads ----------------------------------------------------

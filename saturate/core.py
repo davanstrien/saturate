@@ -483,13 +483,12 @@ class _EngineBudget:
             waiter.set_result(None)
 
 
-def _check_window(window: object) -> None:
+def _check_window(window: object, owner: str = "AdaptiveClient") -> None:
     """Refuse a non-controller window at construction; duck-typed controllers with decide() pass."""
     if window is None or (not isinstance(window, type) and callable(getattr(window, "decide", None))):
         return
     raise ValueError(
-        "AdaptiveClient requires window to be Fixed, Auto, or a controller with decide() (or None), "
-        f"not {window!r}"
+        f"{owner} requires window to be Fixed, Auto, or a controller with decide() (or None), not {window!r}"
     )
 
 

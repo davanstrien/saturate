@@ -57,20 +57,22 @@ completed rows are kept.
 
 ## When something goes wrong
 
-Finished rows (step 6) are always written. What happens to the others depends on what failed:
+Finished rows (step 6) are always handed to the sink. What happens to the others depends on what
+failed:
 
 | what failed | rows in flight | finished rows | then |
 |---|---|---|---|
-| your input raised an error | finish normally | written (including early error rows held by `fail_fast`) | the input's error is raised |
-| the endpoint is gone (breaker gave up, or another `FatalTransportError`) | cancelled | written (except early error rows still held by `fail_fast`, which stay unwritten so a re-run retries them) | that error is raised |
-| the first N rows all failed (`fail_fast`) | cancelled | nothing stored, so a re-run retries them | that error is raised |
+| your input raised an error | finish normally | handed to the sink (including early error rows held by `fail_fast`) | the input's error is raised |
+| the endpoint is gone (breaker gave up, or another `FatalTransportError`) | cancelled | handed to the sink (except early error rows still held by `fail_fast`, which are not handed over so a re-run retries them) | that error is raised |
+| the first N rows all failed (`fail_fast`) | cancelled | nothing handed to the sink, so a re-run retries them | that error is raised |
 | writing the output failed | cancelled | as many as were written | the write error is raised |
-| you cancelled (Ctrl-C) | cancelled | written (including early error rows held by `fail_fast`) | the cancellation continues |
+| you cancelled (Ctrl-C) | cancelled | handed to the sink (including early error rows held by `fail_fast`) | the cancellation continues |
 
 Early error rows held by `fail_fast` are released on a normal end, an input error, a sink error or a
-caller cancel (written unless the sink failed). A `FatalTransportError` (breaker gave up, a one-shot
-multipart trial failed, or the controller loop died) or a `fail_fast` trip leaves them unwritten so
-a re-run retries them.
+caller cancel: they are yielded to `drain()` and handed to the sink, unless it failed. `ParquetSink`
+writes them durably as error rows; `FileSink` ignores error rows and retries them by absence. A
+`FatalTransportError` (breaker gave up, a one-shot multipart trial failed, or the controller loop
+died) or a `fail_fast` trip does not hand them to the sink, so a re-run retries them.
 
 If two things fail, the first one is the error you see; later ones are logged. A second Ctrl-C
 stops waiting: `drain` raises at once while the hand-over and writes carry on in the background

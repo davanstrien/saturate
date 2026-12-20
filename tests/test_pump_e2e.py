@@ -514,22 +514,28 @@ def slow_to_request(row):
 
 
 class CountingOverlap:
-    """Wraps a to_request; records peak concurrency and threads; `overlap` waits for two at once."""
+    """Wraps a to_request; records peak concurrency and threads; `overlap` waits for two at once.
+    A timed-out barrier marks the wrapper failed so later calls return without waiting again."""
 
-    def __init__(self, fn, overlap: threading.Event | None = None):
-        self.fn, self.overlap, self.running, self.peak = fn, overlap, 0, 0
+    def __init__(self, fn, overlap: threading.Event | None = None, timeout: float = 0.5):
+        self.fn, self.overlap, self.timeout = fn, overlap, timeout
+        self.running = self.peak = 0
         self.threads: set[int] = set()
+        self.failed = False
         self._lock = threading.Lock()
 
     def __call__(self, row):
+        overlap = self.overlap
         with self._lock:
             self.running += 1
             self.peak = max(self.peak, self.running)
             self.threads.add(threading.get_ident())
-            if self.running >= 2 and self.overlap is not None:
-                self.overlap.set()
-        if self.overlap is not None:
-            self.overlap.wait(5.0)
+            if self.running >= 2 and overlap is not None:
+                overlap.set()
+            wait = overlap is not None and not self.failed
+        if overlap is not None and wait and not overlap.wait(self.timeout):
+            with self._lock:
+                self.failed = True
         try:
             return self.fn(row)
         finally:
@@ -551,7 +557,8 @@ def test_prepare_stage_offloads_to_request_and_the_verdict_names_it(stub, tmp_pa
         prepare = CountingOverlap(slow_to_request, overlap if workers else None)
 
         # on the loop a tick must span many 50 ms calls; threaded, the run is short: tick often
-        monkeypatch.setattr(saturate.core, "TICK_S", 0.25 if workers == 0 else 0.1)
+        # enough that a startup `prep` tick is a small share (no flaky PREP-BOUND verdict)
+        monkeypatch.setattr(saturate.core, "TICK_S", 0.25 if workers == 0 else 0.05)
         out = tmp_path / f"w{workers}"
         stats = pump(
             rows(60),

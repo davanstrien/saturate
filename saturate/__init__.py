@@ -27,7 +27,7 @@ import pyarrow as pa
 
 from saturate import _logs, settings
 from saturate.controller import Auto, Fixed, Obs
-from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
+from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
@@ -315,6 +315,7 @@ def pump(
     flush_every, read_timeout = checked["flush_every"], checked["read_timeout"]
     retry_budget_s, timeouts = checked["retry_budget_s"], checked["timeouts"]
     prepare_workers, fail_fast = checked["prepare_workers"], checked["fail_fast"]
+    _check_window(window, "pump()")
     shard = check_shard(shard)
     select_shard = shard[1] > 1
     if select_shard:

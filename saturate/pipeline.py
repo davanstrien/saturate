@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 READ_AHEAD = 64  # rows the reader may read before the feeder has taken them
 _PREPARE_WORKERS = Setting("prepare_workers", whole=True, low=0)
-_FAIL_FAST = Setting("fail_fast", whole=True, low=0)
+_FAIL_FAST = Setting("fail_fast", whole=True)
 _BACKLOG = Setting("backlog", whole=True, low=1, optional=True)
 
 
@@ -177,7 +177,8 @@ class _Run:
 
     def publish_held(self) -> None:
         """The run ended without a fatal transport error: the held errors are this run's results.
-        A fatal transport error or a fail_fast trip leaves them unwritten for a re-run to retry."""
+        A fatal transport error or a fail_fast trip never hands them to the sink, for a re-run to
+        retry."""
         for held in self.held:
             self.results.put_nowait(held)
         self.held.clear()
@@ -241,17 +242,19 @@ async def through(
     rows all failed, the run stops without storing them and raises. `backlog` caps rows started
     but not yet read from `results` (at least `fail_fast`: the held failures keep their
     places); by default room for the largest window, the fail_fast hold-back and 2048 rows for
-    the sink to buffer. `prepare_workers`, `fail_fast` and `backlog` outside their ranges
-    (`prepare_workers >= 0`, `fail_fast >= 0`, `backlog >= 1` or None) raise ValueError before
-    the run starts.
+    the sink to buffer. `prepare_workers` and `backlog` outside their ranges (`prepare_workers >=
+    0`, `backlog >= 1` or None) and a non-integer `fail_fast` (0 or less disables the check) raise
+    ValueError before the run starts.
 
     Leaving the `async with` early stops the run. When the run fails, finished rows can still
     be read before the failure is raised on leaving the `async with`. Early error rows held by
-    `fail_fast` are released on a normal end, an input error, a sink error or a caller cancel
-    (written unless the sink failed); a FatalTransportError (breaker gave up, a one-shot
-    multipart trial failed, or the controller loop died) or a fail_fast trip leaves them
-    unwritten so a re-run retries them."""
+    `fail_fast` are released on a normal end, an input error, a sink error or a caller cancel:
+    they are yielded to `drain()` and handed to the sink, unless it failed (`ParquetSink` writes
+    them durably as error rows; `FileSink` ignores them and retries them by absence). A
+    FatalTransportError (breaker gave up, a one-shot multipart trial failed, or the controller
+    loop died) or a fail_fast trip never hands them to the sink, so a re-run retries them."""
     fail_fast = settings.coerce("through()", (_FAIL_FAST,), {"fail_fast": fail_fast})["fail_fast"]
+    fail_fast = max(0, fail_fast)
     prepare_workers = settings.coerce("through()", (_PREPARE_WORKERS,), {"prepare_workers": prepare_workers})[
         "prepare_workers"
     ]

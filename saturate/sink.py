@@ -606,9 +606,10 @@ class ParquetSink:
     value constraints surface at probe/flush time. Flushes are triggered inside `append()` by
     `flush_every` rows (default 1000), `flush_bytes` estimated buffered payload bytes (default
     128 MiB, a soft per-part threshold checked after each append, not a process RAM bound;
-    `None` disables), or the oldest buffered row reaching `flush_interval_s` (default 10 s
-    locally, 60 s remotely; `0` disables). The writer also enforces the age trigger with no
-    new arrivals.
+    `None` disables), or the oldest buffered row reaching `flush_interval_s` (`None` uses the
+    local/remote default interval of 10 s / 60 s; `0` disables the writer's quiet-stream timer
+    while `_flush_due()` flushes on every append). The writer also enforces the age trigger with
+    no new arrivals.
     """
 
     def __init__(

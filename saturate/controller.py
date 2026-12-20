@@ -60,7 +60,7 @@ class Fixed:
     last_reason: Reason = "hold"
 
     def __init__(self, n: int):
-        self.n = settings.coerce("Fixed", (Setting("n", whole=True, low=1),), {"n": n})["n"]
+        self.n: int = int(settings.coerce("Fixed", (Setting("n", whole=True, low=1),), {"n": n})["n"])
 
     initial = property(lambda self: self.n)
 

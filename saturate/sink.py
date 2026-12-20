@@ -132,6 +132,15 @@ def _resolve_schema(schema: pa.Schema | ArrowSchemaLike | None) -> pa.Schema | N
             "Use nullable=True (the default in pa.field(name, type))."
         )
     validate_parquet_schema(declared, exc_type=ValueError, prefix="declared schema: ")
+    # Preflight error-row construction: catches extension/tensor schemas PyArrow cannot even
+    # materialize from_pylist for a null-payload error row (e.g. nested/permuted FixedShapeTensor).
+    try:
+        pa.Table.from_pylist(
+            [{n: ("" if n == "id" else "x" if n == "error" else None) for n in declared.names}],
+            schema=declared,
+        )
+    except (pa.ArrowException, NotImplementedError, TypeError, ValueError) as e:
+        raise ValueError(f"declared schema: cannot construct an error row for this schema: {e}") from e
     return declared
 
 
@@ -875,7 +884,7 @@ class ParquetSink:
                 [{n: record.get(n) for n in self._declared.names}], schema=self._declared
             )
             check_python_materializable(probed)
-        except pa.ArrowException as e:
+        except (pa.ArrowException, NotImplementedError) as e:
             raise ValueError(str(e)) from e
 
     def _stored_types(self, row: pa.StructArray) -> pa.Schema:

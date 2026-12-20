@@ -3180,6 +3180,21 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
             pa.struct([pa.field("t", tensor2, nullable=False)]),
             "non-nullable",
         ),
+        (
+            "struct_opt_tensor",
+            pa.struct([("v", tensor2)]),
+            "cannot construct an error row|<26",
+        ),
+        (
+            "perm_tensor",
+            pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=[1, 0]),
+            "cannot construct an error row|<26",
+        ),
+        (
+            "map_dup_names",
+            pa.map_(pa.field("x", pa.string(), nullable=False), pa.field("x", pa.int64())),
+            "repeated field name",
+        ),
         ("nested_dup", pa.list_(pa.struct([("a", pa.int64()), ("a", pa.string())])), "repeated field name"),
         ("empty_struct", pa.struct([]), "empty struct"),
         ("union_dense", pa.dense_union([pa.field("a", pa.int64())]), "union"),
@@ -3195,8 +3210,23 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
             ParquetSink(out, schema=schema)
         assert not out.exists(), f"{name}: directory must not be created on rejected schema"
 
-    # Simulated PyArrow <26 rejects top-level FixedSizeList and FixedShapeTensor (Arrow #35692).
-    monkeypatch.setattr(sat_schema, "pyarrow_version", lambda: (25, 0))
+    # Prerelease/dev/malformed version strings must be treated conservatively below their
+    # finalized floor (testing real pa.__version__ parsing, not just monkeypatched tuples).
+    for ver_str, expected in (
+        ("26.0.0", (26, 0)),
+        ("26.0.1", (26, 0)),
+        ("26.0.0.post1", (26, 0)),
+        ("26.0.0.dev0", (25, 999)),
+        ("26.0.0rc1", (25, 999)),
+        ("26.1.0.dev0", (26, 0)),
+        ("25.0.0.dev0", (24, 999)),
+        ("unknown", (0, 0)),
+    ):
+        monkeypatch.setattr(pa, "__version__", ver_str)
+        assert sat_schema.pyarrow_version() == expected
+
+    # PyArrow <26 (incl. 26.0.0.dev0 prerelease) rejects top-level FixedSizeList and FixedShapeTensor.
+    monkeypatch.setattr(pa, "__version__", "26.0.0.dev0")
     for name, dtype in (("fsl2", fsl2), ("tensor2", tensor2), ("dict_fsl2", pa.dictionary(pa.int32(), fsl2))):
         out = tmp_path / f"pa25-{name}"
         schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])
@@ -3204,8 +3234,8 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
             ParquetSink(out, schema=schema)
         assert not out.exists()
 
-    # Simulated PyArrow <25 rejects list_view / large_list_view.
-    monkeypatch.setattr(sat_schema, "pyarrow_version", lambda: (24, 0))
+    # PyArrow <25 (incl. 25.0.0rc1 prerelease) rejects list_view / large_list_view.
+    monkeypatch.setattr(pa, "__version__", "25.0.0rc1")
     for name, dtype in (("lv", pa.list_view(pa.int64())), ("llv", pa.large_list_view(pa.int64()))):
         out = tmp_path / f"pa24-{name}"
         schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])

@@ -79,11 +79,14 @@ ParquetSink(out, create=False, flush_bytes="128m")  # type: ignore[arg-type]
 bad_carrier: ArrowSchemaLike = object()  # type: ignore[assignment]
 
 req_j = make_json_request("/chat/completions", {"model": "m"})
+req_direct = Request("json", "/chat/completions", json=MappingProxyType({"model": "m"}))
 req_b = make_json_request("/audio/speech", {"model": "tts", "input": "hi"}, response="bytes")
 req_m = make_multipart_request(
     "/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", b"")}, response="text"
 )
 assert_type(req_j, Request)
+assert_type(req_direct, Request)
+assert_type(req_direct.json, dict[str, Any] | None)
 assert_type(req_b, Request)
 assert_type(req_m, Request)
 resp_parser = ResponseParser(

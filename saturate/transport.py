@@ -60,7 +60,7 @@ class _BudgetExpired(Exception):
     """Internal control signal: finite row retry budget elapsed before a scheduled resend ran."""
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(init=False)
 class Request:
     """Typed request union: json XOR multipart, discriminated by `kind`, with `response`
     selecting how a 2xx reply body is decoded (`"json"`, `"text"`, or `"bytes"`)."""
@@ -72,35 +72,46 @@ class Request:
     files: dict[str, Any] | None = None
     response: ResponseMode = "json"
 
-    def __post_init__(self) -> None:
-        if self.kind not in ("json", "multipart"):
-            raise ValueError(f"Request.kind must be 'json' or 'multipart', got {self.kind!r}")
-        if self.response not in _RESPONSE_MODES:
-            raise ValueError(f"Request.response must be one of {_RESPONSE_MODES}, got {self.response!r}")
-        if self.kind == "json":
-            if self.data is not None or self.files is not None:
+    def __init__(
+        self,
+        kind: Literal["json", "multipart"],
+        route: str,
+        json: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | None = None,
+        files: Mapping[str, Any] | None = None,
+        response: ResponseMode = "json",
+    ) -> None:
+        if kind not in ("json", "multipart"):
+            raise ValueError(f"Request.kind must be 'json' or 'multipart', got {kind!r}")
+        if response not in _RESPONSE_MODES:
+            raise ValueError(f"Request.response must be one of {_RESPONSE_MODES}, got {response!r}")
+        if kind == "json":
+            if data is not None or files is not None:
                 raise ValueError("Request(kind='json') cannot set data or files")
-            if self.json is None:
+            if json is None:
                 raise ValueError("Request(kind='json') requires json")
-            if not isinstance(self.json, Mapping):
-                raise TypeError(f"Request.json must be a mapping, got {type(self.json).__name__}")
-            if not isinstance(self.json, dict):
-                self.json = dict(self.json)
+            if not isinstance(json, Mapping):
+                raise TypeError(f"Request.json must be a mapping, got {type(json).__name__}")
+            self.json = json if isinstance(json, dict) else dict(json)
+            self.data = None
+            self.files = None
         else:
-            if self.json is not None:
+            if json is not None:
                 raise ValueError("Request(kind='multipart') cannot set json")
-            if self.data is not None and not isinstance(self.data, Mapping):
-                raise TypeError(f"Request.data must be a mapping or None, got {type(self.data).__name__}")
-            if self.files is None:
+            if data is not None and not isinstance(data, Mapping):
+                raise TypeError(f"Request.data must be a mapping or None, got {type(data).__name__}")
+            if files is None:
                 raise ValueError("Request(kind='multipart') requires files")
-            if not isinstance(self.files, Mapping):
-                raise TypeError(f"Request.files must be a mapping, got {type(self.files).__name__}")
-            if not self.files:
+            if not isinstance(files, Mapping):
+                raise TypeError(f"Request.files must be a mapping, got {type(files).__name__}")
+            if not files:
                 raise ValueError("Request(kind='multipart') requires a non-empty files mapping")
-            if self.data is not None and not isinstance(self.data, dict):
-                self.data = dict(self.data)
-            if not isinstance(self.files, dict):
-                self.files = dict(self.files)
+            self.json = None
+            self.data = None if data is None else (data if isinstance(data, dict) else dict(data))
+            self.files = files if isinstance(files, dict) else dict(files)
+        self.kind = kind
+        self.route = route
+        self.response = response
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -746,6 +757,7 @@ async def call_endpoint(
                         return fail_out()
                     if first_error is None and not errors:
                         first_error = result.error
+                    last_kind = result.kind
                     if breaker.probe_interval == 0:
                         await asyncio.sleep(0)  # yield point so synchronous stubs cannot starve others
                     continue
@@ -815,7 +827,8 @@ async def _send(
 
         task = loop.create_task(_post())
         task.add_done_callback(lambda _t: None if done.done() else done.set_result(True))
-        handle = loop.call_later(cap_s, lambda: None if done.done() else done.set_result(False))
+        if handle is None and not task.done():
+            handle = loop.call_later(cap_s, lambda: None if done.done() else done.set_result(False))
         cancel_sent = False
 
         async def _cancel_and_drain() -> asyncio.CancelledError | None:

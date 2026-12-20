@@ -11,13 +11,28 @@ import re
 
 import pyarrow as pa
 
-_PA_VER_RE = re.compile(r"^(\d+)\.(\d+)")
+_PA_VER_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$")
+_FINAL_SUFFIX_RE = re.compile(r"^(?:\.post\d+)?(?:\+.*)?$")
 
 
 def pyarrow_version() -> tuple[int, int]:
-    """Numeric `(major, minor)` of installed PyArrow, or `(0, 0)` when unparseable."""
-    match = _PA_VER_RE.match(pa.__version__ or "")
-    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+    """Numeric `(major, minor)` of installed PyArrow, treating prerelease/dev builds
+    (e.g. `26.0.0.dev0`, `26.0.0rc1`) conservatively as preceding their target release,
+    and returning `(0, 0)` when unparseable."""
+    match = _PA_VER_RE.match((pa.__version__ or "").strip())
+    if not match:
+        return (0, 0)
+    major, minor = int(match.group(1)), int(match.group(2))
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    suffix = match.group(4)
+    if suffix and not _FINAL_SUFFIX_RE.match(suffix):
+        # Prerelease/dev build precedes major.minor.patch: only count the prior finalized series.
+        if patch > 0:
+            return (major, minor)
+        if minor > 0:
+            return (major, minor - 1)
+        return (major - 1, 999) if major > 0 else (0, 0)
+    return (major, minor)
 
 
 def is_list(arrow_type: pa.DataType) -> bool:
@@ -171,6 +186,11 @@ def parquet_type_issue(
 
     if pa.types.is_map(arrow_type):
         entries = arrow_type.field(0)
+        if arrow_type.key_field.name == arrow_type.item_field.name:
+            return (
+                f"{path}: {arrow_type} has a map entry struct with a repeated field name "
+                f"([{arrow_type.key_field.name!r}]), which cannot be read back as Python dicts"
+            )
         map_ancestor = child_ancestor or entries.nullable
         for field in (arrow_type.key_field, arrow_type.item_field):
             issue = parquet_type_issue(

@@ -474,6 +474,86 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
         assert fail_sh is None and resp_sh is not None and len(shrink_posts) == 2
         assert shrink_posts[1][1] is not None and shrink_posts[1][1].read == pytest.approx(0.3)
 
+        # A2c: Half-open scheduling-gap row-budget expiry after a failed first trial must preserve
+        # the trial's failure kind ("http 503", not "retry budget exhausted") and release the lease.
+        now = 0.0
+        ho_posts = 0
+        ho_attempts: list[Attempt] = []
+
+        class _HalfOpenBudgetGap:
+            timeouts = Timeouts()
+
+            async def post(self, url, json=None, **kw):
+                nonlocal ho_posts
+                ho_posts += 1
+                if ho_posts == 1:
+                    return Reply(503, {}, b"down")
+                return Reply(200, {}, b'{"ok": true}')
+
+        b_ho = Breaker(threshold=1, probe_interval=0.0, max_open_s=10.0)
+        b_ho.fail()
+        first_owner: object | None = None
+        t_ho = asyncio.create_task(
+            call_endpoint(
+                cast(HttpClient, _HalfOpenBudgetGap()),
+                "http://x",
+                make_json_request("/r", {}),
+                b_ho,
+                ho_attempts.append,
+                budget_s=1.0,
+            )
+        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+            cur_owner = b_ho._outage.owner if b_ho._outage is not None else None
+            if first_owner is None and cur_owner is not None:
+                first_owner = cur_owner
+            elif ho_posts == 1 and cur_owner is not None and cur_owner is not first_owner:
+                break
+        assert ho_posts == 1 and b_ho._outage is not None
+        assert b_ho._outage.owner is not None and b_ho._outage.owner is not first_owner
+        now = 5.0  # past finite row budget_s=1.0, still before outage max_open_s=10.0
+        resp_ho, fail_ho = await t_ho
+        assert resp_ho is None and fail_ho is not None
+        assert fail_ho.kind == "http 503" and "503" in fail_ho.message
+        assert ho_posts == 1 and sum(a.retry for a in ho_attempts) == 0
+        assert b_ho.is_open and b_ho._outage is not None and b_ho._outage.owner is None
+
+        # A2d: Under Python 3.12+ eager_task_factory, shrinking cap inside before_send must not
+        # leave an abandoned retry timer scheduled after _send() returns.
+        if hasattr(asyncio, "eager_task_factory"):
+            created_handles: list[asyncio.TimerHandle] = []
+            real_cl = loop.call_later
+
+            def track_call_later(delay, cb, *args):
+                h = real_cl(delay, cb, *args)
+                created_handles.append(h)
+                return h
+
+            class _SlowReplyClient:
+                timeouts = Timeouts()
+
+                async def post(self, *a, **kw):
+                    await asyncio.sleep(0)
+                    return Reply(200, {}, b"{}")
+
+            prev_factory = loop.get_task_factory()
+            loop.set_task_factory(asyncio.eager_task_factory)
+            monkeypatch.setattr(loop, "call_later", track_call_later)
+            try:
+                reply = await transport._send(
+                    cast(HttpClient, _SlowReplyClient()),
+                    "http://x/r",
+                    make_json_request("/r", {}),
+                    cap_s=5.0,
+                    before_send=lambda: 0.5,
+                )
+                assert reply.status_code == 200
+                assert len(created_handles) == 1 and created_handles[0].cancelled()
+            finally:
+                monkeypatch.setattr(loop, "call_later", real_cl)
+                loop.set_task_factory(prev_factory)
+
         # A3: on_admit() raising TimeoutError propagates directly (never caught as transport failure),
         # and on_admit() advancing the clock past the outage deadline aborts before posting.
         now = 0.0

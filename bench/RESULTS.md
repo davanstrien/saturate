@@ -1,4 +1,7 @@
-# spikes/ — live-run receipts ledger (newest first; "pumpjack" = the pre-rename codename)
+# bench/RESULTS.md — historical live-run receipts ledger (newest first; "pumpjack" = the pre-rename codename)
+
+> Historical live-run ledger moved from `spikes/RESULTS.md`; the spike driver scripts named
+> below are archived at tag `v0.4.0`.
 
 Drivers: `endpoints_qwen.py` (Inference Endpoints arms, current) · `verify.py` (CONTRACT
 checker for any output dir, active utility) · `tei_local.py`/`tei_jobs.py` (TEI third

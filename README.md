@@ -161,7 +161,7 @@ owns the parts that break at 10k–1M rows, so every task script stays short and
 
 **Measured on live runs** (numbers and job ids in
 [bench/](https://github.com/davanstrien/saturate/blob/main/bench/README.md) and
-[spikes/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/spikes/RESULTS.md)):
+[bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md)):
 
 - **Auto vs best fixed window:** across 14 engine/workload cells on HF Jobs (vLLM, SGLang,
   llama.cpp, TEI), `Auto` reached **83–100% (97% median)** of the best `Fixed` window's rows/s
@@ -491,7 +491,7 @@ Deep dives live in [docs/guide.md](https://github.com/davanstrien/saturate/blob/
 ## Status
 
 Experimental (see the note at the top). Every row has a live receipt — numbers plus
-job/endpoint ids — in [spikes/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/spikes/RESULTS.md)
+job/endpoint ids — in [bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md)
 or [bench/](https://github.com/davanstrien/saturate/blob/main/bench/README.md):
 
 | surface | live receipt |
@@ -499,7 +499,7 @@ or [bench/](https://github.com/davanstrien/saturate/blob/main/bench/README.md):
 | engines | vLLM, SGLang, llama.cpp boot templates + gauge scrapes (plus TensorRT-LLM `/prometheus/metrics` scrapes); TEI: concurrency limit, metric names the engine only |
 | compile cache (lab) | cuts cold → warm server boot 27–67% across vLLM and SGLang (e.g. 449 → 150 s on H200, 221 → 122 s on A10G); 1–3 s restore ([job ids](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#measured-startup-savings)) |
 | serving arrangements | in-process `Engine` · exposed-Job proxy · laptop→Job · Inference Endpoints **including scale-to-zero cold start** (retry ladder + breaker ride the managed-wake 5xx/409s; 100/100 after one healing re-run) |
-| routes | `/chat/completions` · `/embeddings` (micro-batch rows, `spikes/RESULTS.md`) · `/audio/transcriptions` (multipart), `/rerank`, `/classify` ([bench/results/routes-*](https://github.com/davanstrien/saturate/tree/main/bench/results)) |
+| routes | `/chat/completions` · `/embeddings` (micro-batch rows, `bench/RESULTS.md`) · `/audio/transcriptions` (multipart), `/rerank`, `/classify` ([bench/results/routes-*](https://github.com/davanstrien/saturate/tree/main/bench/results)) |
 | defaults | Auto vs best Fixed window across 14 engine/workload cells on HF Jobs: **83–100% of rows/s, 97% median** ([bench/results](https://github.com/davanstrien/saturate/tree/main/bench/results)) |
 | adaptivity | window self-ranged 8→376 with zero config; 1.2× delivered tok/s of a fixed-64 bare-httpx client on 10k rows (discovered 272 > 64) |
 | resume | cross-job kill/resume ×4, including unplanned SIGTERM at 4,450/5,000; 0 duplicates at 22k pages across 4 concurrent writers |
@@ -524,5 +524,5 @@ an upstream PyArrow shutdown bug — see the
 - [docs/pipeline.md](https://github.com/davanstrien/saturate/blob/main/docs/pipeline.md) — how a row moves through `through()` and `drain()`
 - [docs/why.md](https://github.com/davanstrien/saturate/blob/main/docs/why.md) — "why not just use X", with receipts
 - [CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md) — on-disk output format and stdout JSON schema
-- [spikes/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/spikes/RESULTS.md) and [bench/README.md](https://github.com/davanstrien/saturate/blob/main/bench/README.md) — benchmark numbers with job ids
+- [bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md) and [bench/README.md](https://github.com/davanstrien/saturate/blob/main/bench/README.md) — benchmark numbers with job ids
 - [docs/decisions.md](https://github.com/davanstrien/saturate/blob/main/docs/decisions.md) — the decision log

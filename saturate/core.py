@@ -19,7 +19,7 @@ import logging
 import statistics
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any, Literal
@@ -158,8 +158,11 @@ class AdaptiveLimiter:
         signals: SignalSource | None = None,
         on_tick: Callable[[Tick], None] | None = None,
         _breaker: Breaker | None = None,
+        _track_active: bool = False,
     ):
         self.controller = window or Auto()
+        self._track_active = _track_active
+        self._active: dict[object, tuple[float, bool]] = {}  # attempt token -> (start monotonic, is_retry)
         self.signals: SignalSource = signals or Null()
         self.on_tick = on_tick
         self._breaker = _breaker
@@ -205,6 +208,31 @@ class AdaptiveLimiter:
     def inflight(self) -> int:
         """Requests holding a slot now."""
         return self._capacity.borrowed_tokens
+
+    @property
+    def active(self) -> int:
+        """Requests currently on the wire (tracked by AdaptiveClient's transport)."""
+        return len(self._active)
+
+    @property
+    def active_retries(self) -> int:
+        """Currently active on-wire requests that are retry attempts."""
+        return sum(1 for _, is_retry in self._active.values() if is_retry)
+
+    @property
+    def oldest_active_s(self) -> float | None:
+        """Age of the oldest request on the wire (None when none is active)."""
+        return time.monotonic() - min(t for t, _ in self._active.values()) if self._active else None
+
+    @contextlib.contextmanager
+    def _active_attempt(self, retry: bool = False) -> Generator[None, None, None]:
+        """Mark one wire POST as active. Synchronous enter/exit: no await point can leak a token."""
+        token = object()
+        self._active[token] = (time.monotonic(), retry)
+        try:
+            yield
+        finally:
+            self._active.pop(token, None)
 
     def observe(self, attempt: Attempt) -> None:
         """The one way outcomes reach the controller: AdaptiveClient's transport calls it after
@@ -353,12 +381,13 @@ class AdaptiveLimiter:
         # A tick whose completions reported tokens sets _reports_tokens=True and feeds tok_s
         # (including explicit 0-token reports); a tick whose completions were all tokenless
         # clears _reports_tokens so mixed workloads fall back cleanly to rows/s instead of
-        # freezing at tok_s=0.0. Zero completions while requests sit in flight on a
-        # token-reporting endpoint reads 0.0 (stall signal).
+        # freezing at tok_s=0.0. Zero completions while requests sit on the wire on a
+        # token-reporting endpoint reads 0.0 (stall signal); when tracked, rows parked off the
+        # wire in retry/quota sleeps read None.
         if counts.successes > 0:
             self._reports_tokens = counts.token_successes > 0
             obs_tok_s: float | None = tok_s if self._reports_tokens else None
-        elif self.inflight > 0 and self._reports_tokens:
+        elif (self.active > 0 if self._track_active else self.inflight > 0) and self._reports_tokens:
             obs_tok_s = 0.0
         else:
             obs_tok_s = None
@@ -377,6 +406,9 @@ class AdaptiveLimiter:
             latency_s=latency_s,
             oldest_s=self.oldest_s,
             tick_s=dt if dt > 0 else None,
+            active=self.active if self._track_active else None,
+            oldest_active_s=self.oldest_active_s if self._track_active else None,
+            active_retries=self.active_retries if self._track_active else 0,
         )
         breaker = self._breaker
         breaker_paused = False
@@ -537,7 +569,13 @@ class AdaptiveClient:
         client = HttpClient(headers=self._headers, timeouts=self._timeouts, proxy=self._proxy)
         signals = Null() if self._signal_source == "none" else HttpScrape(client, self.base)
         breaker = Breaker()
-        limiter = AdaptiveLimiter(self._window, signals=signals, on_tick=self._on_tick, _breaker=breaker)
+        limiter = AdaptiveLimiter(
+            self._window,
+            signals=signals,
+            on_tick=self._on_tick,
+            _breaker=breaker,
+            _track_active=True,
+        )
         return client, limiter, breaker
 
     async def __aenter__(self) -> AdaptiveClient:
@@ -598,9 +636,12 @@ class AdaptiveClient:
         `on_admit` fires right before the first wire send (once the request holds its window
         slot, engine units, and breaker permission — keeping `through()`'s prepared-body bound
         intact while paused on an open breaker)."""
-        req = coerce_request(request, route)
-        self.breaker.check_alive()
+        limiter = self.limiter
+        http_client = self._client
+        breaker = self.breaker
         budget = self._budget
+        req = coerce_request(request, route)
+        breaker.check_alive()
         units = budget.units(req) if budget is not None else 0
         if budget is not None and units > budget.total:  # the engine can never admit it: not sent
             return None, Failure(
@@ -608,26 +649,28 @@ class AdaptiveClient:
                 f"request has {units} inputs, more than {budget.engine} admits at once "
                 f"({budget.total}): send fewer inputs per row, or raise the engine's limit",
             )
-        async with self.limiter.slot():
+        async with limiter.slot():
             if budget is None:
                 return await call_endpoint(
-                    self._client,
+                    http_client,
                     self.base,
                     req,
-                    self.breaker,
-                    self.limiter.observe,
+                    breaker,
+                    limiter.observe,
                     self.retry_budget_s,
                     on_admit=on_admit,
+                    on_attempt=limiter._active_attempt,
                 )
             async with budget.hold(units):  # for the whole row, its retries and their backoff included
                 return await call_endpoint(
-                    self._client,
+                    http_client,
                     self.base,
                     req,
-                    self.breaker,
-                    self.limiter.observe,
+                    breaker,
+                    limiter.observe,
                     self.retry_budget_s,
                     on_admit=on_admit,
+                    on_attempt=limiter._active_attempt,
                 )
 
     async def post(

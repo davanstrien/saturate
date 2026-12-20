@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextlib
 import dataclasses
 import logging
 import math
@@ -594,6 +595,8 @@ async def call_endpoint(
     observe: Callable[[Attempt], None],
     budget_s: float | None = None,
     on_admit: Callable[[], None] | None = None,
+    *,
+    on_attempt: Callable[[bool], contextlib.AbstractContextManager[None]] | None = None,
 ) -> tuple[Response | None, Failure | None]:
     """Returns `(Response, None)` on 2xx or `(None, Failure)` on row failure, handing `observe`
     an `Attempt` as each attempt ends. `classify` decides what a failed attempt means and
@@ -712,9 +715,16 @@ async def call_endpoint(
                 a0 = time.monotonic()
                 return trial_left
 
+            attempt_is_retry = sent_once
+            attempt_cm = (
+                (lambda _r=attempt_is_retry, _fn=on_attempt: _fn(_r)) if on_attempt is not None else None
+            )
             try:
                 result = _read(
-                    await _send(client, url, req, cap_s=cap_s, before_send=_before_post), req.response
+                    await _send(
+                        client, url, req, cap_s=cap_s, before_send=_before_post, on_attempt=attempt_cm
+                    ),
+                    req.response,
                 )
             except _BudgetExpired:
                 return fail_out()  # __aexit__ auto-releases unsettled trial lease without failing breaker
@@ -806,6 +816,7 @@ async def _send(
     req: Request,
     cap_s: float | None = None,
     before_send: Callable[[], float | None] | None = None,
+    on_attempt: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
 ) -> Reply:
     """One attempt on the wire. A multipart body is built anew for each attempt; when `cap_s`
     is finite (retries and half-open trials), phase timeouts and wall-clock are capped to it
@@ -832,7 +843,8 @@ async def _send(
                         effective_cap, lambda: None if done.done() else done.set_result(False)
                     )
             capped = client.timeouts.capped(effective_cap)
-            return await client.post(url, json=req.json, form=form, timeouts=capped)
+            with on_attempt() if on_attempt is not None else contextlib.nullcontext():
+                return await client.post(url, json=req.json, form=form, timeouts=capped)
 
         task = loop.create_task(_post())
         task.add_done_callback(lambda _t: None if done.done() else done.set_result(True))
@@ -877,7 +889,8 @@ async def _send(
                 raise caller_cancel
     if before_send is not None:
         before_send()
-    return await client.post(url, json=req.json, form=form)
+    with on_attempt() if on_attempt is not None else contextlib.nullcontext():
+        return await client.post(url, json=req.json, form=form)
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:

@@ -28,9 +28,18 @@ TEXTS = ["a", "b", "c"]
         ("/embeddings", {"input": []}, 1),
         ("/embed", {"inputs": TEXTS}, 3),
         ("/embed", {"inputs": ["two", "texts"]}, 2),
+        ("/embed?x=1", {"inputs": ["two", "texts"]}, 2),  # only /predict pairs count as one
         ("/predict", {"inputs": ["query", "text"]}, 1),  # one pair is one input to TEI
         ("/predict", {"inputs": [["query", "text"], ["query", "other"]]}, 2),
         ("/predict", {"inputs": ["a", "b", "c"]}, 3),
+        # query strings and fragments do not change the route
+        ("/predict?truncate=true", {"inputs": ["query", "doc"]}, 1),
+        ("/predict/?raw_scores=true", {"inputs": ["query", "doc"]}, 1),
+        ("/predict?truncate=true#frag", {"inputs": ["query", "doc"]}, 1),
+        # transport appends routes literally, so a double slash is the same TEI route
+        ("//predict", {"inputs": ["query", "doc"]}, 1),
+        ("//predict?truncate=true", {"inputs": ["query", "doc"]}, 1),
+        ("/predict?truncate=true", {"inputs": [["q1", "d1"], ["q2", "d2"]]}, 2),
         ("/rerank", {"query": "q", "texts": TEXTS}, 3),
         ("/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, 1),
         ("/embeddings", None, 1),  # not a JSON body

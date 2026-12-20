@@ -91,15 +91,17 @@ class Reading:
     rows_s: float
 
     def ratio(self, other: Reading) -> float:
-        """self / other, in tokens when both have them, else in completions (like with like)."""
-        if self.tok_s is not None and other.tok_s is not None:
-            return self.tok_s / other.tok_s if other.tok_s else float("inf")
+        """self / other, in tokens when both have positive token throughput, else in completions
+        (like with like: zero-token successes are compared by rows/s)."""
+        if self.tok_s is not None and other.tok_s is not None and self.tok_s > 0 and other.tok_s > 0:
+            return self.tok_s / other.tok_s
         return self.rows_s / other.rows_s if other.rows_s else float("inf")
 
     @property
     def nothing(self) -> bool:
-        """Nothing delivered, by either measure: no basis to compare a trial with."""
-        return self.rows_s == 0 or self.tok_s == 0
+        """Nothing delivered: no completed rows, so no basis to compare a trial with. Explicit
+        zero tokens on successful rows is not nothing: throughput then falls back to rows/s."""
+        return self.rows_s == 0
 
 
 @dataclass(frozen=True)
@@ -234,7 +236,8 @@ class Auto:
     """Find the window with the most throughput by trial and error; cut on overload.
 
     The search is a hill climber. Holding a window, Auto measures its throughput (tokens/s, or
-    completions/s when tokens are not reported). Then it tries one move, a *trial*: the window
+    rows/s when tokens are absent or explicit 0; `tok_s` is compared only when both readings
+    have positive token throughput). Then it tries one move, a *trial*: the window
     times the next factor of MOVES (x2, x4, x1.5, x1.25, x7/8, then over again). Once the trial
     window's own readings have arrived, its throughput is compared with the reading just before
     the move:

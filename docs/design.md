@@ -112,7 +112,8 @@ Terms used below:
   signal. Gauges speed decisions up; throughput decides them.
 
 **The search is a hill climber.** Holding a window, `Auto` measures its throughput (tokens/s,
-or completions/s when tokens are not reported). Then it tries one move, a *trial*: the window
+or rows/s when tokens are absent or explicit 0; `tok_s` is compared only when both readings
+have positive token throughput). Then it tries one move, a *trial*: the window
 times the next factor of `MOVES` (×2, ×4, ×1.5, ×1.25, ×⅞, then over again). Once the trial
 window's own readings have arrived (two latencies at that window, by Little's law, and three
 ticks — a wider trial that already shows a gain of `improve` is kept as soon as its evidence

@@ -37,14 +37,18 @@ from saturate.http import HttpClient, Timeouts, TransportError, server_root
 log = logging.getLogger(__name__)
 
 # the gauges' fields, and how the values of a field's series (one per engine or label set)
-# combine. "sum": a count, summed as an int. "last": a ratio gauge, where the last line wins
-# if several label sets publish it. "series": kept per label set under the metric's `key`, for
-# HttpScrape to difference series by series.
+# combine. "sum": a count, summed as an int. "max": the hottest finite series (a multi-rank
+# or data-parallel exporter publishes one per rank; the last line would hide a saturated
+# rank); `kv` is the max. "last": a ratio gauge, where the last line wins if several label
+# sets publish it; `hits` is last when its label sets share none with `kv` (a global gauge),
+# but when kv and hits are published per rank (their label sets overlap), hits is read only
+# from the hottest rank(s) — never borrowed from a cooler rank. "series": kept per label set
+# under the metric's `key`, for HttpScrape to difference series by series.
 FIELDS: dict[str, str] = {
     "waiting": "sum",
     "running": "sum",
     "preempts": "sum",
-    "kv": "last",
+    "kv": "max",
     "hits": "last",
     "prefix_counts": "series",
 }
@@ -53,13 +57,14 @@ FIELDS: dict[str, str] = {
 class Gauges(TypedDict, total=False):
     """One reading of an engine's gauges. A key that is absent or None is a gauge the engine
     does not publish (TEI has none the controller reads); FIELDS says how the series of
-    each one combine."""
+    each one combine (`kv` is the hottest finite series reported: max over ranks; `hits` is
+    correlated to that rank when the two share label sets)."""
 
     waiting: int | None  # requests queued in the engine
     running: int | None  # requests the engine is working on
     preempts: int | None  # cumulative preemptions (SGLang: retractions)
-    kv: float | None  # KV-cache use, 0 to 1
-    hits: float | None  # prefix-cache hit rate, 0 to 1
+    kv: float | None  # KV-cache use, 0 to 1: the hottest reported rank (max over finite series)
+    hits: float | None  # prefix-cache hit rate, 0 to 1: hottest rank's when shared with kv labels
     prefix_counts: dict[str, dict[str, float]] | None  # vLLM's counters: label set -> {queries, hits}
     dialect: str | None  # the engine whose metric names matched
 
@@ -191,14 +196,72 @@ METRICS_FLAG = {
 }
 
 
+def _canonical_labels(labels: str) -> tuple[tuple[str, str], ...]:
+    """Parse a Prometheus label block (`{k="v", ...}` or `""`) into sorted `(key, raw_value)`
+    pairs so equivalent label sets match regardless of label order, spacing, or trailing commas.
+    Falls back to a raw sentinel tuple if the block is malformed."""
+    inner = labels[1:-1].strip() if labels.startswith("{") and labels.endswith("}") else labels.strip()
+    if not inner:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    i, n = 0, len(inner)
+    while i < n:
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        eq = inner.find("=", i)
+        if eq == -1:
+            return ((labels, ""),)
+        key = inner[i:eq].strip(" \t")
+        if not key:
+            return ((labels, ""),)
+        i = eq + 1
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i >= n or inner[i] != '"':
+            return ((labels, ""),)
+        start = i
+        i += 1
+        escaped = False
+        while i < n:
+            ch = inner[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                break
+            i += 1
+        if i >= n or inner[i] != '"':
+            return ((labels, ""),)
+        pairs.append((key, inner[start : i + 1]))
+        i += 1
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i < n:
+            if inner[i] != ",":
+                return ((labels, ""),)
+            i += 1
+    return tuple(sorted(pairs))
+
+
 def parse_gauges(text: str) -> Gauges | None:
     """Extract waiting/running/kv/hits/preempts + dialect from a /metrics body, as METRICS
     says. `preempts` is the engine's cumulative preemption count (SGLang: retractions), summed
-    over its series. `prefix_counts` is vLLM's cumulative prefix-cache token counts per series
-    (label set -> {"queries": n, "hits": n}): vLLM publishes no hit-rate gauge, so HttpScrape
-    derives `hits` from two readings, series by series, so that one engine's reset is not
-    hidden in a sum. None when no line is a known metric."""
+    over its series. `kv` is the hottest finite series (`_samples` drops NaN and Inf, so they
+    never poison the max). `hits` is correlated to `kv` when their canonical label sets overlap
+    (both published per rank, regardless of label ordering): it is the minimum over the hottest
+    rank(s), tied ranks included, and None when any hottest rank lacks a hits sample — a cooler
+    rank's hit rate is never borrowed. When their label sets are disjoint (per-rank kv plus an
+    unlabeled global hit rate), `hits` is the last sample. `prefix_counts` is vLLM's cumulative
+    prefix-cache token counts per series (label set -> {"queries": n, "hits": n}): vLLM
+    publishes no hit-rate gauge, so HttpScrape derives `hits` from two readings, series by
+    series, so that one engine's reset is not hidden in a sum. None when no line is a known
+    metric."""
     out: dict[str, Any] = {field: None for field in FIELDS} | {"dialect": None}
+    kv_by_label: dict[tuple[tuple[str, str], ...], float] = {}
+    hits_by_label: dict[tuple[tuple[str, str], ...], float] = {}
     seen = False
     for name, labels, value in _samples(text):
         metric = _BY_NAME.get(name)
@@ -211,11 +274,23 @@ def parse_gauges(text: str) -> Gauges | None:
         combine = FIELDS[metric.field]
         if combine == "sum":
             out[metric.field] = (out[metric.field] or 0) + int(value)
+        elif combine == "max":
+            kv_by_label[_canonical_labels(labels)] = value  # last finite sample per label set
         elif combine == "last":
+            hits_by_label[_canonical_labels(labels)] = value  # last finite sample per label set
             out[metric.field] = value
         else:
             series = out[metric.field] = out[metric.field] or {}
             series.setdefault(labels, {})[metric.key] = value
+    if kv_by_label:
+        max_kv = max(kv_by_label.values())
+        out["kv"] = max_kv
+        hottest = [label for label, value in kv_by_label.items() if value == max_kv]
+        if hits_by_label and any(label in hits_by_label for label in kv_by_label):
+            if any(label not in hits_by_label for label in hottest):
+                out["hits"] = None  # unknown reuse on a hottest rank: do not borrow a cooler one
+            else:
+                out["hits"] = min(hits_by_label[label] for label in hottest)
     return cast(Gauges, out) if seen else None  # the keys are FIELDS' and `dialect`: Gauges' own
 
 
@@ -420,8 +495,9 @@ def tei_inputs(route: str, body: object) -> int:
     one per request, and TEI rejects the whole request with a 429 when one is missing
     (router/src/http/server.rs; seen on a live 1.9.4). An input list is under `input`
     (/embeddings), `inputs` (/embed, /predict) or `texts` (/rerank); a list of token ids is one
-    text, and so is one /predict pair `["query", "text"]`. Not covered: /similarity and the
-    Vertex route, which count as one."""
+    text, and so is one /predict pair `["query", "text"]` (the route may carry a query string
+    or fragment, as in `/predict?truncate=true`). Not covered: /similarity and the Vertex
+    route, which count as one."""
     if not isinstance(body, dict):
         return 1
     for key in ("input", "inputs", "texts"):
@@ -430,11 +506,10 @@ def tei_inputs(route: str, body: object) -> int:
             continue
         if all(type(item) is int for item in value):
             return 1  # token ids
-        if (
-            route.rstrip("/").endswith("/predict")
-            and len(value) == 2
-            and all(isinstance(v, str) for v in value)
-        ):
+        # transport appends routes literally to the base URL, so `//predict` is valid too;
+        # strip fragment and query (and one trailing slash) rather than URL-parsing the path
+        path = route.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+        if path.endswith("/predict") and len(value) == 2 and all(isinstance(v, str) for v in value):
             return 1  # one pair
         return len(value)
     return 1

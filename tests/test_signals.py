@@ -73,6 +73,125 @@ def test_vllm_still_parses():
     assert (g["waiting"], g["running"], g["kv"], g["hits"]) == (5, 12, 0.42, 0.9)
 
 
+def test_multi_series_kv_is_the_hottest_finite_rank_in_any_order():
+    """A multi-rank or data-parallel exporter publishes one kv series per rank: the hottest
+    finite rank wins whichever line comes last, so a saturated rank is not hidden; NaN and
+    Inf series are ignored, and a single series is unchanged."""
+    from saturate.signals import FIELDS
+
+    assert FIELDS["kv"] == "max" and FIELDS["hits"] == "last"
+    cases = [
+        (
+            'vllm:kv_cache_usage_perc{engine="0"} 0.99\nvllm:kv_cache_usage_perc{engine="1"} 0.10\n',
+            0.99,
+        ),
+        (
+            'vllm:kv_cache_usage_perc{engine="0"} 0.10\nvllm:kv_cache_usage_perc{engine="1"} 0.99\n',
+            0.99,
+        ),
+        ('sglang:token_usage{rank="0"} 0.99\nsglang:token_usage{rank="1"} 0.10\n', 0.99),
+        ('sglang:token_usage{rank="0"} 0.10\nsglang:token_usage{rank="1"} 0.99\n', 0.99),
+        ('sglang:token_usage{rank="0"} 0.42\n', 0.42),
+    ]
+    for text, kv in cases:
+        g = parse_gauges(text)
+        assert g is not None and g["kv"] == kv, text
+    g = parse_gauges('vllm:kv_cache_usage_perc{engine="0"} NaN\nvllm:kv_cache_usage_perc{engine="1"} 0.42\n')
+    assert g is not None and g["kv"] == 0.42
+    g = parse_gauges('sglang:token_usage{rank="0"} 0.2\nsglang:token_usage{rank="1"} +Inf\n')
+    assert g is not None and g["kv"] == 0.2
+    g = parse_gauges('vllm:kv_cache_usage_perc{engine="0"} NaN\nvllm:num_requests_running 1\n')
+    assert g is not None and g["kv"] is None  # no finite kv sample: stays None
+    g = parse_gauges('vllm:kv_cache_usage_perc{engine="0"} NaN\nvllm:kv_cache_usage_perc{engine="1"} +Inf\n')
+    assert g is None  # only non-finite samples: no reading at all
+
+
+def test_hits_correlates_with_the_hottest_kv_rank_in_any_line_order():
+    """kv and hits published per rank are read from the same rank: a cooler rank's low hit rate
+    must not fabricate a cut:kv, and a tie takes the lowest hit rate over the tied hottest
+    ranks, in any line order."""
+    import itertools
+
+    hottest_only = [
+        'sglang:token_usage{rank="0"} 0.99',
+        'sglang:cache_hit_rate{rank="0"} 0.90',
+        'sglang:token_usage{rank="1"} 0.10',
+        'sglang:cache_hit_rate{rank="1"} 0.10',
+    ]
+    tied = [
+        'sglang:token_usage{rank="0"} 0.99',
+        'sglang:cache_hit_rate{rank="0"} 0.90',
+        'sglang:token_usage{rank="1"} 0.99',
+        'sglang:cache_hit_rate{rank="1"} 0.10',
+    ]
+    for lines, expected in [(hottest_only, (0.99, 0.90)), (tied, (0.99, 0.10))]:
+        for order in itertools.permutations(lines):
+            g = parse_gauges("\n".join(order))
+            assert g is not None and (g["kv"], g["hits"]) == expected, order
+
+
+def test_hits_is_none_when_the_hottest_rank_has_no_hits_sample():
+    """A cooler rank's hit rate is never borrowed for a hottest rank whose reuse is unknown."""
+    g = parse_gauges(
+        'sglang:token_usage{rank="0"} 0.99\n'
+        'sglang:token_usage{rank="1"} 0.10\n'
+        'sglang:cache_hit_rate{rank="1"} 0.90\n'
+    )
+    assert g is not None and (g["kv"], g["hits"]) == (0.99, None)
+
+
+def test_unlabeled_global_hits_is_kept_with_labeled_kv():
+    """Labeled kv series with disjoint (unlabeled) global hits keep the last hits value."""
+    g = parse_gauges(
+        'sglang:token_usage{rank="0"} 0.99\nsglang:token_usage{rank="1"} 0.10\nsglang:cache_hit_rate 0.80\n'
+    )
+    assert g is not None and (g["kv"], g["hits"]) == (0.99, 0.80)
+
+
+def test_hits_kv_correlation_ignores_label_order_spacing_and_escaping():
+    """Equivalent Prometheus label sets correlate even when label keys are reordered, spaced
+    differently, have trailing commas, or hold commas/quotes inside values."""
+    body = (
+        'sglang:token_usage{rank="0",model="a,b\\"c"} 0.99\n'
+        'sglang:token_usage{rank="1",model="a,b\\"c"} 0.10\n'
+        'sglang:cache_hit_rate{model="a,b\\"c", rank="0",} 0.90\n'
+        'sglang:cache_hit_rate{model="a,b\\"c", rank="1"} 0.10\n'
+    )
+    g = parse_gauges(body)
+    assert g is not None and (g["kv"], g["hits"]) == (0.99, 0.90)
+
+
+def _live_checks():
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parent.parent / "bench" / "live_checks.py"
+    spec = importlib.util.spec_from_file_location("live_checks", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_tei_signals_oracle_expects_no_gauges_and_checks_tick_work_instead():
+    """TEI's queue gauge is not read and it publishes no waiting/running gauge: EXPECT expects
+    no gauges, and the signals oracle accepts ticks carrying inflight or ok above zero rather
+    than requiring peak waiting/running. Gauge-bearing engines keep the peak check."""
+    live = _live_checks()
+    assert live.EXPECT["tei"]["gauges"] == ()
+    seen, peak, failures = live.tick_failures("tei", [{"inflight": 4, "ok": 0}, {"inflight": 0, "ok": 12}])
+    assert failures == []
+    assert not any(seen.values()) and peak == {"waiting": None, "running": None}
+    _, _, failures = live.tick_failures("tei", [{"inflight": 0, "ok": 0, "waiting": None}])
+    assert failures == ["no tick saw load (no tick with inflight or ok above zero)"]
+    _, _, failures = live.tick_failures(
+        "sglang", [{"waiting": 0, "running": 0, "kv": 0.1, "inflight": 8, "ok": 4}]
+    )
+    assert failures == ["no tick saw load (peak waiting and running: {'waiting': 0, 'running': 0})"]
+    _, _, failures = live.tick_failures("sglang", [{"waiting": 2, "running": 1}])
+    assert failures == ["no tick carried kv"]
+
+
 class _FlakyClient:
     """GET raises `fail_first` times, then serves vLLM gauges. It stands in for HttpClient with
     only the `get` that HttpScrape uses, so the test casts it to HttpClient."""

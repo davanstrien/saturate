@@ -7,7 +7,32 @@ check each row against it. Nothing here does I/O or holds state.
 
 from __future__ import annotations
 
+import re
+
 import pyarrow as pa
+
+_PA_VER_RE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$")
+_FINAL_SUFFIX_RE = re.compile(r"^(?:\.post\d+)?(?:\+.*)?$")
+
+
+def pyarrow_version() -> tuple[int, int]:
+    """Numeric `(major, minor)` of installed PyArrow, treating prerelease/dev builds
+    (e.g. `26.0.0.dev0`, `26.0.0rc1`) conservatively as preceding their target release,
+    and returning `(0, 0)` when unparseable."""
+    match = _PA_VER_RE.match((pa.__version__ or "").strip())
+    if not match:
+        return (0, 0)
+    major, minor = int(match.group(1)), int(match.group(2))
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    suffix = match.group(4)
+    if suffix and not _FINAL_SUFFIX_RE.match(suffix):
+        # Prerelease/dev build precedes major.minor.patch: only count the prior finalized series.
+        if patch > 0:
+            return (major, minor)
+        if minor > 0:
+            return (major, minor - 1)
+        return (major - 1, 999) if major > 0 else (0, 0)
+    return (major, minor)
 
 
 def is_list(arrow_type: pa.DataType) -> bool:
@@ -64,38 +89,202 @@ def without_untyped_schema(schema: pa.Schema) -> pa.Schema:
     return pa.schema(fields)
 
 
-def _has_empty_nested_struct(arrow_type: pa.DataType, top: bool = True) -> bool:
-    """Parquet cannot write a struct with no fields below the top level (a nested `{}`); a
-    top-level one is an untyped column and is simply dropped."""
-    if pa.types.is_struct(arrow_type):
-        if not top and len(arrow_type) == 0:
-            return True
-        return any(_has_empty_nested_struct(field.type, False) for field in arrow_type)
-    if is_list(arrow_type):
-        return _has_empty_nested_struct(arrow_type.value_type, False)
-    return False
+def parquet_type_issue(
+    path: str,
+    arrow_type: pa.DataType,
+    *,
+    nullable: bool = True,
+    nullable_ancestor: bool = False,
+    allow_top_empty_struct: bool = False,
+    pa_ver: tuple[int, int] | None = None,
+) -> str | None:
+    """Return an actionable diagnostic if `arrow_type` cannot be written to Parquet and read
+    back cleanly via PyArrow on this runtime, else None."""
+    ver = pyarrow_version() if pa_ver is None else pa_ver
 
+    # Unwrap extension types (including C++ FixedShapeTensorType, which subclasses
+    # BaseExtensionType rather than ExtensionType) while preserving the field's nullability flags.
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return parquet_type_issue(
+            path,
+            arrow_type.storage_type,
+            nullable=nullable,
+            nullable_ancestor=nullable_ancestor,
+            allow_top_empty_struct=False,
+            pa_ver=ver,
+        )
 
-def _has_repeated_field_name(arrow_type: pa.DataType) -> bool:
-    """A struct with two fields of one name, at any depth. A dict cannot make one, but an Arrow
-    StructScalar in a record can; a cast would keep only one of the two values."""
+    if pa.types.is_dictionary(arrow_type):
+        return parquet_type_issue(
+            path,
+            arrow_type.value_type,
+            nullable=nullable,
+            nullable_ancestor=nullable_ancestor,
+            allow_top_empty_struct=False,
+            pa_ver=ver,
+        )
+
+    if pa.types.is_fixed_size_list(arrow_type):
+        if arrow_type.list_size == 0:
+            return (
+                f"{path}: {arrow_type} (list_size=0) cannot be read back from Parquet in "
+                f"PyArrow {pa.__version__}; use variable-length pa.list_(T) "
+                "(or datasets.List without length)"
+            )
+        if not nullable and nullable_ancestor:
+            return (
+                f"{path}: non-nullable {arrow_type} inside a nullable container cannot be read "
+                f"back from Parquet on PyArrow {pa.__version__}; make the field nullable "
+                "(nullable=True) or use variable-length pa.list_(T)"
+            )
+        if ver < (26, 0):
+            return (
+                f"{path}: {arrow_type} cannot be read back from Parquet with null/error rows "
+                f"on PyArrow {pa.__version__} (<26); use variable-length pa.list_(T) "
+                "(or datasets.List without length) or upgrade to PyArrow >=26"
+            )
+
+    if pa.types.is_union(arrow_type):
+        return f"{path}: {arrow_type} (Arrow union) cannot be written to Parquet"
+    if pa.types.is_run_end_encoded(arrow_type):
+        return f"{path}: {arrow_type} (run-end encoded) cannot be written to Parquet"
+    if pa.types.is_interval(arrow_type):
+        return f"{path}: {arrow_type} (interval) cannot be written to Parquet"
+    if pa.types.is_fixed_size_binary(arrow_type) and arrow_type.byte_width == 0:
+        return f"{path}: {arrow_type} (zero-width fixed-size binary) cannot be written to Parquet"
+    if (pa.types.is_list_view(arrow_type) or pa.types.is_large_list_view(arrow_type)) and ver < (25, 0):
+        return (
+            f"{path}: {arrow_type} cannot be written to Parquet on PyArrow {pa.__version__} "
+            "(<25); use pa.list_(T) or upgrade to PyArrow >=25"
+        )
+
+    child_ancestor = nullable_ancestor or nullable
     if pa.types.is_struct(arrow_type):
+        if len(arrow_type) == 0:
+            if not allow_top_empty_struct:
+                return f"{path}: {arrow_type} has an empty struct, which parquet cannot store"
+            return None
         names = [field.name for field in arrow_type]
         if len(names) != len(set(names)):
-            return True
-        return any(_has_repeated_field_name(field.type) for field in arrow_type)
-    if is_list(arrow_type):
-        return _has_repeated_field_name(arrow_type.value_type)
-    return False
+            dups = sorted({name for name in names if names.count(name) > 1})
+            return (
+                f"{path}: {arrow_type} has a struct with a repeated field name ({dups}), "
+                "which cannot be read back as Python dicts"
+            )
+        for field in arrow_type:
+            issue = parquet_type_issue(
+                f"{path}.{field.name}",
+                field.type,
+                nullable=field.nullable,
+                nullable_ancestor=child_ancestor,
+                allow_top_empty_struct=False,
+                pa_ver=ver,
+            )
+            if issue is not None:
+                return issue
+        return None
+
+    if pa.types.is_map(arrow_type):
+        entries = arrow_type.field(0)
+        if arrow_type.key_field.name == arrow_type.item_field.name:
+            return (
+                f"{path}: {arrow_type} has a map entry struct with a repeated field name "
+                f"([{arrow_type.key_field.name!r}]), which cannot be read back as Python dicts"
+            )
+        map_ancestor = child_ancestor or entries.nullable
+        for field in (arrow_type.key_field, arrow_type.item_field):
+            issue = parquet_type_issue(
+                f"{path}[].{field.name}",
+                field.type,
+                nullable=field.nullable,
+                nullable_ancestor=map_ancestor,
+                allow_top_empty_struct=False,
+                pa_ver=ver,
+            )
+            if issue is not None:
+                return issue
+        return None
+
+    for i in range(arrow_type.num_fields):
+        child = arrow_type.field(i)
+        child_path = f"{path}[]" if arrow_type.num_fields == 1 else f"{path}.{child.name}"
+        issue = parquet_type_issue(
+            child_path,
+            child.type,
+            nullable=child.nullable,
+            nullable_ancestor=child_ancestor,
+            allow_top_empty_struct=False,
+            pa_ver=ver,
+        )
+        if issue is not None:
+            return issue
+    return None
+
+
+def validate_parquet_schema(
+    schema: pa.Schema,
+    *,
+    exc_type: type[Exception] = ValueError,
+    prefix: str = "",
+) -> None:
+    """Validate every field of `schema` for Parquet write + PyArrow read-back safety."""
+    for field in schema:
+        issue = parquet_type_issue(
+            field.name,
+            field.type,
+            nullable=field.nullable,
+            nullable_ancestor=False,
+            allow_top_empty_struct=False,
+        )
+        if issue is not None:
+            raise exc_type(f"{prefix}{issue}")
+
+
+def has_temporal_leaf(arrow_type: pa.DataType) -> bool:
+    """Whether `arrow_type` contains a date/time/timestamp/duration leaf whose Python
+    materialization (`to_pylist()`) can fail on out-of-range values or missing pandas."""
+    if isinstance(arrow_type, pa.BaseExtensionType):
+        return has_temporal_leaf(arrow_type.storage_type)
+    if pa.types.is_dictionary(arrow_type):
+        return has_temporal_leaf(arrow_type.value_type)
+    if (
+        pa.types.is_timestamp(arrow_type)
+        or pa.types.is_date(arrow_type)
+        or pa.types.is_time(arrow_type)
+        or pa.types.is_duration(arrow_type)
+    ):
+        return True
+    return any(has_temporal_leaf(arrow_type.field(i).type) for i in range(arrow_type.num_fields))
+
+
+def check_temporal_array(column: str, values: pa.Array | pa.ChunkedArray) -> None:
+    """Verify temporal values materialize cleanly to Python objects (`to_pylist()`)."""
+    if not has_temporal_leaf(values.type):
+        return
+    try:
+        values.to_pylist()
+    except Exception as e:
+        raise ValueError(f"{column}: temporal value cannot be read back as a Python object: {e}") from e
+
+
+def check_python_materializable(table: pa.Table) -> None:
+    """Verify any temporal column in `table` can round-trip through `to_pylist()`."""
+    for i, field in enumerate(table.schema):
+        if has_temporal_leaf(field.type):
+            check_temporal_array(field.name, table.column(i))
 
 
 def check_storable(column: str, arrow_type: pa.DataType) -> None:
-    """Raise TypeError when Parquet cannot store values of `arrow_type` as they are: a nested
-    empty object, or a struct with a repeated field name."""
-    if _has_empty_nested_struct(arrow_type):
-        raise TypeError(f"{column}: {arrow_type} has a nested empty object, which parquet cannot store")
-    if _has_repeated_field_name(arrow_type):
-        raise TypeError(f"{column}: {arrow_type} has a struct with a repeated field name")
+    """Raise TypeError when Parquet cannot store and read back values of `arrow_type`."""
+    issue = parquet_type_issue(
+        column,
+        arrow_type,
+        nullable=True,
+        nullable_ancestor=False,
+        allow_top_empty_struct=True,
+    )
+    if issue is not None:
+        raise TypeError(issue)
 
 
 def _is_number(arrow_type: pa.DataType) -> bool:

@@ -56,7 +56,11 @@ class FatalTransportError(RuntimeError):
     """Run-level failure (breaker gave up): aborts the run — never a durable row error."""
 
 
-@dataclasses.dataclass
+class _BudgetExpired(Exception):
+    """Internal control signal: finite row retry budget elapsed before a scheduled resend ran."""
+
+
+@dataclasses.dataclass(init=False)
 class Request:
     """Typed request union: json XOR multipart, discriminated by `kind`, with `response`
     selecting how a 2xx reply body is decoded (`"json"`, `"text"`, or `"bytes"`)."""
@@ -68,29 +72,46 @@ class Request:
     files: dict[str, Any] | None = None
     response: ResponseMode = "json"
 
-    def __post_init__(self) -> None:
-        if self.kind not in ("json", "multipart"):
-            raise ValueError(f"Request.kind must be 'json' or 'multipart', got {self.kind!r}")
-        if self.response not in _RESPONSE_MODES:
-            raise ValueError(f"Request.response must be one of {_RESPONSE_MODES}, got {self.response!r}")
-        if self.kind == "json":
-            if self.data is not None or self.files is not None:
+    def __init__(
+        self,
+        kind: Literal["json", "multipart"],
+        route: str,
+        json: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | None = None,
+        files: Mapping[str, Any] | None = None,
+        response: ResponseMode = "json",
+    ) -> None:
+        if kind not in ("json", "multipart"):
+            raise ValueError(f"Request.kind must be 'json' or 'multipart', got {kind!r}")
+        if response not in _RESPONSE_MODES:
+            raise ValueError(f"Request.response must be one of {_RESPONSE_MODES}, got {response!r}")
+        if kind == "json":
+            if data is not None or files is not None:
                 raise ValueError("Request(kind='json') cannot set data or files")
-            if self.json is None:
+            if json is None:
                 raise ValueError("Request(kind='json') requires json")
-            if not isinstance(self.json, Mapping):
-                raise TypeError(f"Request.json must be a mapping, got {type(self.json).__name__}")
+            if not isinstance(json, Mapping):
+                raise TypeError(f"Request.json must be a mapping, got {type(json).__name__}")
+            self.json = json if isinstance(json, dict) else dict(json)
+            self.data = None
+            self.files = None
         else:
-            if self.json is not None:
+            if json is not None:
                 raise ValueError("Request(kind='multipart') cannot set json")
-            if self.data is not None and not isinstance(self.data, Mapping):
-                raise TypeError(f"Request.data must be a mapping or None, got {type(self.data).__name__}")
-            if self.files is None:
+            if data is not None and not isinstance(data, Mapping):
+                raise TypeError(f"Request.data must be a mapping or None, got {type(data).__name__}")
+            if files is None:
                 raise ValueError("Request(kind='multipart') requires files")
-            if not isinstance(self.files, Mapping):
-                raise TypeError(f"Request.files must be a mapping, got {type(self.files).__name__}")
-            if not self.files:
+            if not isinstance(files, Mapping):
+                raise TypeError(f"Request.files must be a mapping, got {type(files).__name__}")
+            if not files:
                 raise ValueError("Request(kind='multipart') requires a non-empty files mapping")
+            self.json = None
+            self.data = None if data is None else (data if isinstance(data, dict) else dict(data))
+            self.files = files if isinstance(files, dict) else dict(files)
+        self.kind = kind
+        self.route = route
+        self.response = response
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -598,6 +619,7 @@ async def call_endpoint(
     pressured = False
     sent_once = False
     first_error: str | None = None
+    last_trial_error: str | None = None
     errors: list[str] = []
     last_kind = "retry budget exhausted"
 
@@ -606,11 +628,11 @@ async def call_endpoint(
 
     def fail_out() -> tuple[None, Failure]:
         breaker.check_alive()  # terminal breaker death dominates every row-failure exit
-        chain = (
-            [first_error, *errors]
-            if first_error is not None and (not errors or errors[0] != first_error)
-            else errors
-        )
+        chain = list(errors)
+        if first_error is not None and (not chain or chain[0] != first_error):
+            chain.insert(0, first_error)
+        if last_trial_error is not None and (not chain or chain[-1] != last_trial_error):
+            chain.append(last_trial_error)
         return None, Failure(last_kind if chain else "retry budget exhausted", _row_error(chain))
 
     def excessive_retry_after(result: Outcome, *, is_trial: bool = False) -> str | None:
@@ -665,22 +687,33 @@ async def call_endpoint(
 
             a0 = time.monotonic()
 
-            def _before_post() -> None:
+            def _before_post() -> float | None:
                 nonlocal sent_once, a0
+                trial_left: float | None = None
                 if slot.is_trial:
-                    slot.trial_timeout_s()
+                    trial_left = slot.trial_timeout_s()  # dies & raises FatalTransportError if expired
+                    assert trial_left is not None
                 else:
                     breaker.check_alive()
-                if not sent_once:
-                    sent_once = True
-                else:
+                if sent_once:
+                    rem_now = left()
+                    if not RETRY_ACTIVE or rem_now <= 0:
+                        raise _BudgetExpired
                     observe(Attempt(retry=True))  # CONTRACT §6: every wire resend, in the tick it starts
+                    a0 = time.monotonic()
+                    if trial_left is not None:
+                        return min(rem_now, trial_left) if not math.isinf(rem_now) else trial_left
+                    return rem_now if not math.isinf(rem_now) else None
+                sent_once = True
                 a0 = time.monotonic()
+                return trial_left
 
             try:
                 result = _read(
                     await _send(client, url, req, cap_s=cap_s, before_send=_before_post), req.response
                 )
+            except _BudgetExpired:
+                return fail_out()  # __aexit__ auto-releases unsettled trial lease without failing breaker
             except (TransportError, TimeoutError, asyncio.TimeoutError) as e:
                 result = transport_failure(e)
 
@@ -717,14 +750,18 @@ async def call_endpoint(
                         )
                     if bad_ra is not None:
                         errors.append(bad_ra)
+                        last_trial_error = None
                         last_kind = result.kind
                         return fail_out()
                     if not RETRY_ACTIVE or budget <= 0:
                         errors.append(result.error)
+                        last_trial_error = None
                         last_kind = result.kind
                         return fail_out()
                     if first_error is None and not errors:
                         first_error = result.error
+                    last_trial_error = result.error
+                    last_kind = result.kind
                     if breaker.probe_interval == 0:
                         await asyncio.sleep(0)  # yield point so synchronous stubs cannot starve others
                     continue
@@ -732,6 +769,7 @@ async def call_endpoint(
                 slot.succeeded()  # non-breaker 3xx/4xx/429 confirms server is alive -> closes circuit
 
         errors.append(result.error)
+        last_trial_error = None
         last_kind = result.kind
         attempt += 1
         if not result.retry or attempt == 5 or not _resendable(req) or not RETRY_ACTIVE:
@@ -763,7 +801,7 @@ async def _send(
     url: str,
     req: Request,
     cap_s: float | None = None,
-    before_send: Callable[[], None] | None = None,
+    before_send: Callable[[], float | None] | None = None,
 ) -> Reply:
     """One attempt on the wire. A multipart body is built anew for each attempt; when `cap_s`
     is finite (retries and half-open trials), phase timeouts and wall-clock are capped to it
@@ -773,41 +811,66 @@ async def _send(
     legitimate)."""
     form = multipart(req.data, req.files or {}) if req.kind == "multipart" else None
     if cap_s is not None and math.isfinite(cap_s):
-        capped = client.timeouts.capped(cap_s)
         loop = asyncio.get_running_loop()
+        effective_cap = cap_s
+        done: asyncio.Future[bool] = loop.create_future()
+        handle: asyncio.TimerHandle | None = None
 
         async def _post() -> Reply:
+            nonlocal effective_cap, handle
             if before_send is not None:
-                before_send()
+                live_cap = before_send()
+                if live_cap is not None and math.isfinite(live_cap) and live_cap < effective_cap:
+                    effective_cap = live_cap
+                    if handle is not None:
+                        handle.cancel()
+                    handle = loop.call_later(
+                        effective_cap, lambda: None if done.done() else done.set_result(False)
+                    )
+            capped = client.timeouts.capped(effective_cap)
             return await client.post(url, json=req.json, form=form, timeouts=capped)
 
         task = loop.create_task(_post())
-        done: asyncio.Future[bool] = loop.create_future()
         task.add_done_callback(lambda _t: None if done.done() else done.set_result(True))
-        handle = loop.call_later(cap_s, lambda: None if done.done() else done.set_result(False))
+        if handle is None and not task.done():
+            handle = loop.call_later(cap_s, lambda: None if done.done() else done.set_result(False))
+        cancel_sent = False
+
+        async def _cancel_and_drain() -> asyncio.CancelledError | None:
+            nonlocal cancel_sent
+            if not task.done() and not cancel_sent:
+                cancel_sent = True
+                task.cancel()
+            caller_cancel: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError as e:
+                    caller_cancel = caller_cancel or e
+            return caller_cancel
+
         try:
             finished = await done
             if not finished:
-                task.cancel()
-                await asyncio.wait({task})
-                if not task.cancelled() and task.exception() is None:
-                    return task.result()
-                raise TimeoutError(f"attempt timed out after {cap_s:g}s")
-            return task.result()
-        finally:
-            handle.cancel()
-            if not task.done():
-                task.cancel()
-                caller_cancel: asyncio.CancelledError | None = None
-                while not task.done():
-                    try:
-                        await asyncio.wait({task})
-                    except asyncio.CancelledError as e:
-                        caller_cancel = caller_cancel or e
-                if not task.cancelled():
-                    task.exception()  # mark retrieved; never warn on unretrieved child exception
+                caller_cancel = await _cancel_and_drain()
                 if caller_cancel is not None:
                     raise caller_cancel
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is None:
+                        return task.result()
+                    if isinstance(exc, (FatalTransportError, _BudgetExpired)):
+                        raise exc
+                raise TimeoutError(f"attempt timed out after {effective_cap:g}s")
+            return task.result()
+        finally:
+            if handle is not None:
+                handle.cancel()
+            caller_cancel = await _cancel_and_drain() if not task.done() else None
+            if task.done() and not task.cancelled():
+                task.exception()  # mark retrieved on every exit (incl. simultaneous finish + outer cancel)
+            if caller_cancel is not None:
+                raise caller_cancel
     if before_send is not None:
         before_send()
     return await client.post(url, json=req.json, form=form)

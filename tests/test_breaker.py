@@ -5,6 +5,7 @@ interruptible backoff, admission/Auto pause integration, and non-chat/one-shot m
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import math
 import threading
@@ -39,7 +40,7 @@ from saturate import (
     make_multipart_request,
     pump,
 )
-from saturate.http import HttpClient, Reply, Timeouts
+from saturate.http import HttpClient, Reply, Timeouts, TransportError
 from saturate.transport import Attempt, Breaker, _BreakerAttempt, call_endpoint
 
 # --- Constructor & ownership boundary ---------------------------------------------------------
@@ -156,8 +157,86 @@ def test_seam_1_cancel_during_wait_and_mid_send_trial_handoff(monkeypatch):
             t_send_ok.cancel()  # outer cancel lands before t_send_ok resumes
             with pytest.raises(asyncio.CancelledError):
                 await t_send_ok
+
+            # 4) _send: child POST raises TransportError + outer cancel in same turn ->
+            # CancelledError propagates with zero unretrieved task exceptions.
+            err_gate = asyncio.Event()
+            loop_errors: list[dict[str, Any]] = []
+            prev_handler = loop.get_exception_handler()
+            loop.set_exception_handler(lambda _l, ctx: loop_errors.append(ctx))
+            try:
+
+                class _FailPost:
+                    timeouts = Timeouts()
+
+                    async def post(self, *a, **kw):
+                        await err_gate.wait()
+                        raise TransportError("boom")
+
+                t_send_err = asyncio.create_task(
+                    transport._send(
+                        cast(HttpClient, _FailPost()), "http://x/r", make_json_request("/r", {}), cap_s=5.0
+                    )
+                )
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                err_gate.set()
+                await asyncio.sleep(0)  # child fails & resolves `done`
+                t_send_err.cancel()  # outer cancel lands before t_send_err resumes
+                with pytest.raises(asyncio.CancelledError):
+                    await t_send_err
+                del t_send_err
+                gc.collect()
+                await asyncio.sleep(0)
+                gc.collect()
+                assert loop_errors == []
+            finally:
+                loop.set_exception_handler(prev_handler)
         finally:
             monkeypatch.setattr(loop, "call_later", real_call_later)
+
+        # Subcase B0: attempt timeout initiates child async cleanup, then outer caller cancels
+        # _send() during the cleanup wait -> child must NOT be cancelled a second time; outer
+        # cancellation propagates only after cleanup finishes.
+        to_cleanup_started = asyncio.Event()
+        to_cleanup_release = asyncio.Event()
+        to_cleanup_interrupted = False
+        to_cleanup_finished = False
+
+        class _TimeoutCleanupPost:
+            timeouts = Timeouts()
+
+            async def post(self, *a, **kw):
+                nonlocal to_cleanup_interrupted, to_cleanup_finished
+                try:
+                    await asyncio.sleep(60.0)
+                    return Reply(200, {}, b"{}")
+                finally:
+                    to_cleanup_started.set()
+                    try:
+                        await to_cleanup_release.wait()
+                        to_cleanup_finished = True
+                    except asyncio.CancelledError:
+                        to_cleanup_interrupted = True
+                        raise
+
+        t_to_cleanup = asyncio.create_task(
+            transport._send(
+                cast(HttpClient, _TimeoutCleanupPost()),
+                "http://x/r",
+                make_json_request("/r", {}),
+                cap_s=0.01,
+            )
+        )
+        await asyncio.wait_for(to_cleanup_started.wait(), timeout=2.0)
+        t_to_cleanup.cancel()
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert not t_to_cleanup.done() and not to_cleanup_interrupted and not to_cleanup_finished
+        to_cleanup_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await t_to_cleanup
+        assert to_cleanup_finished and not to_cleanup_interrupted
 
         # Subcase B: active trial cancelled mid-_send() with async cleanup MUST finish cleanup
         # BEFORE __aexit__ releases the lease to its successor (zero overlap, kills M18).
@@ -331,6 +410,196 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
         with pytest.raises(FatalTransportError):
             await t_gap
         assert gap_posts == 1 and sum(a.retry for a in gap_attempts) == 0 and b_gap.dead
+
+        # A2b: Finite row budget_s expires inside _send()'s create_task scheduling gap on a retry
+        # -> 0 extra posts, 0 phantom retry telemetry, 0 extra breaker failure, returns existing error;
+        # and partial clock advance shrinks the retry's wire timeout to remaining budget.
+        monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.0)
+        loop = asyncio.get_running_loop()
+
+        now = 0.0
+        rb_posts: list[tuple[float, Any]] = []
+        rb_attempts: list[Attempt] = []
+
+        class _RowBudgetExpiredGap:
+            timeouts = Timeouts()
+
+            async def post(self, url, json=None, **kw):
+                rb_posts.append((now, kw.get("timeouts")))
+                if len(rb_posts) == 1:
+                    loop.call_soon(lambda: _set_now(5.0))
+                    return Reply(503, {}, b"busy")
+                return Reply(200, {}, b'{"ok": true}')
+
+        def _set_now(v: float) -> None:
+            nonlocal now
+            now = v
+
+        b_rb = Breaker(threshold=2, probe_interval=0.0, max_open_s=10.0)
+        resp_rb, fail_rb = await call_endpoint(
+            cast(HttpClient, _RowBudgetExpiredGap()),
+            "http://x",
+            make_json_request("/r", {}),
+            b_rb,
+            rb_attempts.append,
+            budget_s=1.0,
+        )
+        assert resp_rb is None and fail_rb is not None and fail_rb.kind == "http 503"
+        assert len(rb_posts) == 1 and sum(a.retry for a in rb_attempts) == 0
+        assert not b_rb.is_open and b_rb.opens == 0  # threshold=2: phantom 2nd fail would trip breaker
+
+        # Partial advance in scheduling gap: retry still runs, with timeout shrunk to remaining 0.3s.
+        now = 0.0
+        shrink_posts: list[tuple[float, Any]] = []
+
+        class _RowBudgetShrinkGap:
+            timeouts = Timeouts()
+
+            async def post(self, url, json=None, **kw):
+                shrink_posts.append((now, kw.get("timeouts")))
+                if len(shrink_posts) == 1:
+                    loop.call_soon(lambda: _set_now(0.7))
+                    return Reply(503, {}, b"busy")
+                return Reply(200, {}, b'{"ok": true}')
+
+        b_sh = Breaker(threshold=10, probe_interval=0.0, max_open_s=10.0)
+        resp_sh, fail_sh = await call_endpoint(
+            cast(HttpClient, _RowBudgetShrinkGap()),
+            "http://x",
+            make_json_request("/r", {}),
+            b_sh,
+            lambda _: None,
+            budget_s=1.0,
+        )
+        assert fail_sh is None and resp_sh is not None and len(shrink_posts) == 2
+        assert shrink_posts[1][1] is not None and shrink_posts[1][1].read == pytest.approx(0.3)
+
+        # A2c: Half-open scheduling-gap row-budget expiry after a failed first trial must preserve
+        # the trial's failure kind ("http 503", not "retry budget exhausted") and release the lease.
+        now = 0.0
+        ho_posts = 0
+        ho_attempts: list[Attempt] = []
+
+        class _HalfOpenBudgetGap:
+            timeouts = Timeouts()
+
+            async def post(self, url, json=None, **kw):
+                nonlocal ho_posts
+                ho_posts += 1
+                if ho_posts == 1:
+                    return Reply(503, {}, b"down")
+                return Reply(200, {}, b'{"ok": true}')
+
+        b_ho = Breaker(threshold=1, probe_interval=0.0, max_open_s=10.0)
+        b_ho.fail()
+        first_owner: object | None = None
+        t_ho = asyncio.create_task(
+            call_endpoint(
+                cast(HttpClient, _HalfOpenBudgetGap()),
+                "http://x",
+                make_json_request("/r", {}),
+                b_ho,
+                ho_attempts.append,
+                budget_s=1.0,
+            )
+        )
+        for _ in range(20):
+            await asyncio.sleep(0)
+            cur_owner = b_ho._outage.owner if b_ho._outage is not None else None
+            if first_owner is None and cur_owner is not None:
+                first_owner = cur_owner
+            elif ho_posts == 1 and cur_owner is not None and cur_owner is not first_owner:
+                break
+        assert ho_posts == 1 and b_ho._outage is not None
+        assert b_ho._outage.owner is not None and b_ho._outage.owner is not first_owner
+        now = 5.0  # past finite row budget_s=1.0, still before outage max_open_s=10.0
+        resp_ho, fail_ho = await t_ho
+        assert resp_ho is None and fail_ho is not None
+        assert fail_ho.kind == "http 503" and "503" in fail_ho.message
+        assert ho_posts == 1 and sum(a.retry for a in ho_attempts) == 0
+        assert b_ho.is_open and b_ho._outage is not None and b_ho._outage.owner is None
+
+        # A2c2: Closed HTTP 500 (trips threshold=1) -> half-open trial HTTP 503 -> scheduling-gap
+        # row-budget expiry must return kind "http 503" AND a 503 diagnostic naming the initial 500.
+        now = 0.0
+        mix_posts = 0
+        mix_attempts: list[Attempt] = []
+
+        class _Closed500ThenTrial503:
+            timeouts = Timeouts()
+
+            async def post(self, url, json=None, **kw):
+                nonlocal mix_posts
+                mix_posts += 1
+                if mix_posts == 1:
+                    return Reply(500, {}, b"boom500")
+                if mix_posts == 2:
+                    return Reply(503, {}, b"down503")
+                return Reply(200, {}, b'{"ok": true}')
+
+        b_mix = Breaker(threshold=1, probe_interval=0.0, max_open_s=10.0)
+        trial1_owner: object | None = None
+        t_mix = asyncio.create_task(
+            call_endpoint(
+                cast(HttpClient, _Closed500ThenTrial503()),
+                "http://x",
+                make_json_request("/r", {}),
+                b_mix,
+                mix_attempts.append,
+                budget_s=1.0,
+            )
+        )
+        for _ in range(30):
+            await asyncio.sleep(0)
+            cur_owner = b_mix._outage.owner if b_mix._outage is not None else None
+            if mix_posts >= 1 and trial1_owner is None and cur_owner is not None:
+                trial1_owner = cur_owner
+            elif mix_posts == 2 and cur_owner is not None and cur_owner is not trial1_owner:
+                break
+        assert mix_posts == 2 and b_mix._outage is not None
+        assert b_mix._outage.owner is not None and b_mix._outage.owner is not trial1_owner
+        now = 5.0  # past row budget_s=1.0, still before outage max_open_s=10.0
+        resp_mix, fail_mix = await t_mix
+        assert resp_mix is None and fail_mix is not None
+        assert fail_mix.kind == "http 503"
+        assert fail_mix.message.startswith("http 503") and "first attempt: http 500" in fail_mix.message
+        assert mix_posts == 2 and sum(a.retry for a in mix_attempts) == 1
+        assert b_mix.is_open and b_mix._outage is not None and b_mix._outage.owner is None
+
+        # A2d: Under Python 3.12+ eager_task_factory, shrinking cap inside before_send must not
+        # leave an abandoned retry timer scheduled after _send() returns.
+        if hasattr(asyncio, "eager_task_factory"):
+            created_handles: list[asyncio.TimerHandle] = []
+            real_cl = loop.call_later
+
+            def track_call_later(delay, cb, *args):
+                h = real_cl(delay, cb, *args)
+                created_handles.append(h)
+                return h
+
+            class _SlowReplyClient:
+                timeouts = Timeouts()
+
+                async def post(self, *a, **kw):
+                    await asyncio.sleep(0)
+                    return Reply(200, {}, b"{}")
+
+            prev_factory = loop.get_task_factory()
+            loop.set_task_factory(asyncio.eager_task_factory)
+            monkeypatch.setattr(loop, "call_later", track_call_later)
+            try:
+                reply = await transport._send(
+                    cast(HttpClient, _SlowReplyClient()),
+                    "http://x/r",
+                    make_json_request("/r", {}),
+                    cap_s=5.0,
+                    before_send=lambda: 0.5,
+                )
+                assert reply.status_code == 200
+                assert len(created_handles) == 1 and created_handles[0].cancelled()
+            finally:
+                monkeypatch.setattr(loop, "call_later", real_cl)
+                loop.set_task_factory(prev_factory)
 
         # A3: on_admit() raising TimeoutError propagates directly (never caught as transport failure),
         # and on_admit() advancing the clock past the outage deadline aborts before posting.
@@ -1013,6 +1282,41 @@ def test_seam_7_one_shot_multipart_and_strict_binary_tts_recovery(tmp_path, monk
 # --- Independent-Oracle Virtual-Clock Hypothesis State Machine --------------------------------
 
 
+# Named precondition predicates for `_BreakerStateMachine` (avoids inline lambdas inside
+# `@precondition(...)`, which trigger O(N^2) `extract_lambda_source` parsing on hypothesis 6.100
+# under Python 3.10).
+def _can_fail_closed(m: _BreakerStateMachine) -> bool:
+    return m.model_phase == "closed"
+
+
+def _can_ok_closed(m: _BreakerStateMachine) -> bool:
+    return m.model_phase == "closed" and m.model_consecutive > 0
+
+
+def _can_enter(m: _BreakerStateMachine) -> bool:
+    return len(m.task_queue) < 3
+
+
+def _has_trial(m: _BreakerStateMachine) -> bool:
+    return m.active_trial is not None
+
+
+def _has_trial_and_waiter(m: _BreakerStateMachine) -> bool:
+    return m.active_trial is not None and bool(m.task_queue)
+
+
+def _has_waiter(m: _BreakerStateMachine) -> bool:
+    return bool(m.task_queue)
+
+
+def _has_stale(m: _BreakerStateMachine) -> bool:
+    return any(ep < m.model_opens for ep in m.stale_epochs)
+
+
+def _has_timer(m: _BreakerStateMachine) -> bool:
+    return bool(m.timers)
+
+
 class _BreakerStateMachine(RuleBasedStateMachine):
     """Drives real `Breaker.attempt()` tasks over a virtual clock with an independent model:
     thresholds 1-2, zero & positive pacing, FIFO queue tracking, composite same-tick
@@ -1129,7 +1433,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
 
         self.loop.run_until_complete(_drain())
 
-    @precondition(lambda self: self.model_phase == "closed")
+    @precondition(_can_fail_closed)
     @rule()
     def fail_closed(self) -> None:
         self.breaker.fail()
@@ -1143,14 +1447,14 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             type(self)._opened_count += 1
         self._settle()
 
-    @precondition(lambda self: self.model_phase == "closed" and self.model_consecutive > 0)
+    @precondition(_can_ok_closed)
     @rule()
     def ok_closed(self) -> None:
         self.breaker.ok()
         self.model_consecutive = 0
         self._settle()
 
-    @precondition(lambda self: len(self.task_queue) < 3)
+    @precondition(_can_enter)
     @rule()
     def enter_attempt(self) -> None:
         b = self.breaker
@@ -1190,7 +1494,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         elif self.model_phase == "closed":
             assert task.done() and self.outcomes.get(task) == "passed"
 
-    @precondition(lambda self: self.active_trial is not None)
+    @precondition(_has_trial)
     @rule(dt=st.sampled_from([0.0, 10.0, 25.0]))
     def succeed_trial(self, dt: float) -> None:
         slot = self.active_trial
@@ -1212,7 +1516,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self._fire_due_timers()
         self._settle()
 
-    @precondition(lambda self: self.active_trial is not None)
+    @precondition(_has_trial)
     @rule(
         dt=st.sampled_from([0.0, 10.0]),
         ra=st.sampled_from([None, 0.0, 15.0]),
@@ -1235,7 +1539,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self._fire_due_timers()
         self._settle()
 
-    @precondition(lambda self: self.active_trial is not None and len(self.task_queue) >= 1)
+    @precondition(_has_trial_and_waiter)
     @rule()
     def close_and_reopen_same_tick(self) -> None:
         """Composite same-tick interleaving: close epoch N and trip epoch N+1 before waiters resume."""
@@ -1262,12 +1566,12 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         type(self)._same_tick_reopen_count += 1
         self._settle()
 
-    @precondition(lambda self: self.active_trial is not None and bool(self.task_queue))
+    @precondition(_has_trial_and_waiter)
     @rule(cancel_head_same_tick=st.booleans())
     def cancel_trial_with_waiter(self, cancel_head_same_tick: bool) -> None:
         self.cancel_active_trial(0.0, cancel_head_same_tick)
 
-    @precondition(lambda self: self.active_trial is not None)
+    @precondition(_has_trial)
     @rule(dt=st.sampled_from([0.0, 5.0]), cancel_head_same_tick=st.booleans())
     def cancel_active_trial(self, dt: float, cancel_head_same_tick: bool) -> None:
         slot = self.active_trial
@@ -1289,7 +1593,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         if had_waiters and self.model_phase == "open":
             type(self)._trial_cancel_handoff_count += 1
 
-    @precondition(lambda self: bool(self.task_queue))
+    @precondition(_has_waiter)
     @rule()
     def cancel_waiter(self) -> None:
         victim = self.task_queue.pop(0)
@@ -1300,7 +1604,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self._settle()
         assert victim.cancelled()
 
-    @precondition(lambda self: any(ep < self.model_opens for ep in self.stale_epochs))
+    @precondition(_has_stale)
     @rule(kind=st.sampled_from(["ok", "fail"]))
     def stale_pre_outage_completion(self, kind: str) -> None:
         stale_ep = next(ep for ep in self.stale_epochs if ep < self.model_opens)
@@ -1317,7 +1621,7 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         assert (self.breaker.is_open, self.breaker.dead, self.breaker.consecutive, self.breaker.opens) == snap
         type(self)._stale_ignored_count += 1
 
-    @precondition(lambda self: bool(self.timers))
+    @precondition(_has_timer)
     @rule(extra=st.sampled_from([0.0, 5.0, 15.0]))
     def advance_to_next_timer(self, extra: float) -> None:
         next_fire = min(fire_at for fire_at, _, _ in self.timers)

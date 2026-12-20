@@ -472,9 +472,10 @@ def to_request(row):
 ```
 
 A multipart request whose files are bytes (or a `BytesIO`) is retried like any other; one
-holding an open file is sent once, so a closed-circuit failure becomes an error row that
-`retry_errors=True` retries next run (a failure during an open-circuit recovery trial raises
-`FatalTransportError` instead so the consumed row stays resumable).
+holding an open file is sent once, so a closed-circuit failure (or a non-breaker trial response
+such as `422`/`429`, which closes the breaker) becomes an error row that `retry_errors=True`
+retries next run, while a breaker-failing open-circuit recovery trial raises
+`FatalTransportError` instead so the consumed row stays resumable.
 
 ## Operational guide
 

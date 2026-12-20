@@ -2332,10 +2332,12 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
     assert by_id["err-1"]["img"] is None and by_id["err-1"]["label"] is None
     assert by_id["bad-extra"]["error"] is not None and by_id["bad-extra"]["img"] is None
 
-    # Fixed-length datasets.List(..., length=1) maps to pa.FixedSizeListType: probe, drain, and
-    # direct flush must all reject undeclared nested keys rather than letting Arrow drop them.
-    # Kept separate from `out` because PyArrow < 26 raises on reading Parquet files containing
-    # null rows in a FixedSizeList<Struct> column.
+    # Fixed-length datasets.List(..., length=1) maps to pa.FixedSizeListType: on PyArrow >= 26
+    # same-part mixed good + error rows must round-trip through read_output() and load_dataset(),
+    # while undeclared nested keys are rejected. On PyArrow < 26, ParquetSink rejects declared
+    # fixed-size lists at construction before creating the output directory (Arrow #35692).
+    from saturate.schema import pyarrow_version
+
     fixed_features = datasets.Features(
         {
             "id": datasets.Value("string"),
@@ -2344,17 +2346,23 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
         }
     )
     fixed_out = tmp_path / "fixed_out"
-    fixed_sink = ParquetSink(fixed_out, flush_every=1, schema=fixed_features)
-    fixed_rows = [
-        Done("ok-1", {}, {"fixed_items": [{"k": "v"}]}, None, {}),
-        Done("bad-fixed-list", {}, {"fixed_items": [{"k": "v", "unexpected": 42}]}, None, {}),
-        Done("err-1", {}, None, "http 500", {}),
-    ]
-    fixed_stats = asyncio.run(drain(iter_async(fixed_rows), fixed_sink))
-    assert (fixed_stats.rows_processed, fixed_stats.rows_failed) == (1, 2)
-    assert fixed_sink.existing_ids() == {"ok-1", "bad-fixed-list", "err-1"}
-    assert fixed_sink.existing_ids(retry_errors=True) == {"ok-1"}
-    if tuple(int(part) for part in (pa.__version__ or "0.0").split(".")[:2]) >= (26, 0):
+    if pyarrow_version() < (26, 0):
+        with pytest.raises(ValueError, match="fixed_items.*PyArrow"):
+            ParquetSink(fixed_out, flush_every=10, schema=fixed_features)
+        assert not fixed_out.exists()
+    else:
+        fixed_sink = ParquetSink(fixed_out, flush_every=10, schema=fixed_features)
+        fixed_rows = [
+            Done("ok-1", {}, {"fixed_items": [{"k": "v"}]}, None, {}),
+            Done("bad-fixed-list", {}, {"fixed_items": [{"k": "v", "unexpected": 42}]}, None, {}),
+            Done("err-1", {}, None, "http 500", {}),
+        ]
+        fixed_stats = asyncio.run(drain(iter_async(fixed_rows), fixed_sink))
+        assert (fixed_stats.rows_processed, fixed_stats.rows_failed) == (1, 2)
+        assert len(list(fixed_out.glob("part-*.parquet"))) == 1  # same-part mixed good + error
+        assert fixed_sink.existing_ids() == {"ok-1", "bad-fixed-list", "err-1"}
+        assert fixed_sink.existing_ids(retry_errors=True) == {"ok-1"}
+        assert list(read_output(fixed_out)) == [("ok-1", {"fixed_items": [{"k": "v"}]})]
         loaded_mixed = datasets.load_dataset(str(fixed_out), split="train")
         mixed_by_id = {row["id"]: row for row in loaded_mixed}
         assert mixed_by_id["ok-1"]["fixed_items"] == [{"k": "v"}]
@@ -2364,25 +2372,22 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
         )
         assert mixed_by_id["err-1"]["fixed_items"] is None
 
-    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
-        fixed_sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
-    direct = ParquetSink(tmp_path / "direct_fixed", flush_every=10, schema=fixed_features)
-    direct.append({"id": "d", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
-    with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
-        direct.flush()
-
-    fixed_ok_out = tmp_path / "fixed_ok_out"
-    fixed_ok_sink = ParquetSink(fixed_ok_out, flush_every=1, schema=fixed_features)
-    fixed_ok_sink.append({"id": "ok-1", "fixed_items": [{"k": "v"}], "error": None})
-    loaded_fixed = datasets.load_dataset(str(fixed_ok_out), split="train")
-    assert loaded_fixed[0] == {"id": "ok-1", "error": None, "fixed_items": [{"k": "v"}]}
+        with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
+            fixed_sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
+        direct = ParquetSink(tmp_path / "direct_fixed", flush_every=10, schema=fixed_features)
+        direct.append({"id": "d", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
+        with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
+            direct.flush()
 
 
 def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tmp_path):
-    """Fixed-size lists, list views, pair-list/tuple structs (including duplicate nested field
-    names), and map dicts/pairs in declared schemas must reject undeclared nested struct keys."""
+    """Fixed-size lists, list views, pair-list/tuple structs, and map dicts/pairs in declared
+    schemas must reject undeclared nested struct keys; duplicate nested struct names are
+    rejected at ParquetSink construction."""
+    from saturate.schema import outside_declared, pyarrow_version
+
     dup_nested = pa.struct([("x", pa.struct([("a", pa.int64())])), ("x", pa.int64())])
-    schema = pa.schema(
+    full_schema = pa.schema(
         [
             ("id", pa.string()),
             ("error", pa.string()),
@@ -2393,30 +2398,38 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
             ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
         ]
     )
-    sink = ParquetSink(tmp_path / "out", flush_every=1, schema=schema)
-    sink.probe(
-        {
-            "id": "ok",
-            "fixed": [{"k": "a"}],
-            "view": [{"k": "a"}],
-            "nested_tup": ({"a": 1},),
-            "dup_struct": ({"a": 1}, 0),
-            "mapped": {"x": {"k": "b"}},
-            "error": None,
-        }
-    )
-    bad_cases = [
-        (r"fixed\[\]\.extra", {"id": "b1", "fixed": [{"k": "a", "extra": 1}], "error": None}),
-        (r"view\[\]\.extra", {"id": "b1v", "view": [{"k": "a", "extra": 1}], "error": None}),
-        (r"fixed\[\]\.extra", {"id": "b2", "fixed": [[("k", "a"), ("extra", 42)]], "error": None}),
-        (r"fixed\[\]\.k", {"id": "b2dup", "fixed": [[("k", "first"), ("k", "second")]], "error": None}),
-        (r"fixed\[\]\[1\]", {"id": "b2raw", "fixed": [[("k", "first"), "surplus"]], "error": None}),
+    # Pure schema helper handles every Arrow shape including duplicate nested struct names.
+    assert outside_declared(
+        {"id": "b3dup", "dup_struct": ({"a": 1, "extra": 2}, 0), "error": None}, full_schema
+    ) == ["dup_struct.x.extra"]
+    assert outside_declared(
+        {"id": "b3pair", "dup_struct": [("x", {"a": 1, "extra": 2}), ("x", 0)], "error": None}, full_schema
+    ) == ["dup_struct.x.extra"]
+
+    # ParquetSink rejects duplicate nested struct field names upfront before creating output dir.
+    dup_out = tmp_path / "dup_out"
+    with pytest.raises(ValueError, match="repeated field name"):
+        ParquetSink(
+            dup_out, schema=pa.schema([("id", pa.string()), ("error", pa.string()), ("dup", dup_nested)])
+        )
+    assert not dup_out.exists()
+
+    # Build a version-safe ParquetSink schema covering all supported compound containers.
+    ver = pyarrow_version()
+    fields: list[tuple[str, pa.DataType]] = [
+        ("id", pa.string()),
+        ("error", pa.string()),
+        ("nested_tup", pa.struct([("inner", pa.struct([("a", pa.int64())]))])),
+        ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
+    ]
+    good_rec: dict[str, Any] = {
+        "id": "ok",
+        "nested_tup": ({"a": 1},),
+        "mapped": {"x": {"k": "b"}},
+        "error": None,
+    }
+    bad_cases: list[tuple[str, dict[str, Any]]] = [
         (r"nested_tup\.inner\.extra", {"id": "b3", "nested_tup": ({"a": 1, "extra": 2},), "error": None}),
-        (r"dup_struct\.x\.extra", {"id": "b3dup", "dup_struct": ({"a": 1, "extra": 2}, 0), "error": None}),
-        (
-            r"dup_struct\.x\.extra",
-            {"id": "b3pair", "dup_struct": [("x", {"a": 1, "extra": 2}), ("x", 0)], "error": None},
-        ),
         (r"mapped\[\]\.value\.extra", {"id": "b4", "mapped": {"x": {"k": "b", "extra": 1}}, "error": None}),
         (
             r"mapped\[\]\.value\.extra",
@@ -2451,6 +2464,35 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
             },
         ),
     ]
+    if ver >= (25, 0):
+        fields.append(("view", pa.list_view(pa.struct([("k", pa.string())]))))
+        good_rec["view"] = [{"k": "a"}]
+        bad_cases.append((r"view\[\]\.extra", {"id": "b1v", "view": [{"k": "a", "extra": 1}], "error": None}))
+    if ver >= (26, 0):
+        fields.append(("fixed", pa.list_(pa.struct([("k", pa.string())]), 1)))
+        good_rec["fixed"] = [{"k": "a"}]
+        bad_cases.extend(
+            [
+                (r"fixed\[\]\.extra", {"id": "b1", "fixed": [{"k": "a", "extra": 1}], "error": None}),
+                (r"fixed\[\]\.extra", {"id": "b2", "fixed": [[("k", "a"), ("extra", 42)]], "error": None}),
+                (
+                    r"fixed\[\]\.k",
+                    {"id": "b2dup", "fixed": [[("k", "first"), ("k", "second")]], "error": None},
+                ),
+                (r"fixed\[\]\[1\]", {"id": "b2raw", "fixed": [[("k", "first"), "surplus"]], "error": None}),
+            ]
+        )
+
+    schema = pa.schema(fields)
+    sink = ParquetSink(tmp_path / "out", flush_every=10, schema=schema)
+    sink.probe(good_rec)
+    sink.append(good_rec)
+    sink.append({"id": "err", "error": "http 500"})
+    sink.flush()
+    assert sink.existing_ids(retry_errors=True) == {"ok"}
+    got = dict(read_output(tmp_path / "out"))
+    assert set(got) == {"ok"}
+
     for pattern, rec in bad_cases:
         with pytest.raises(ValueError, match=pattern):
             sink.probe(rec)
@@ -3105,3 +3147,242 @@ def test_parquet_crash_resume_state_machine_exercises_crashes_and_healing() -> N
     assert _ParquetCrashResumeMachine._failed_flushes > 0
     assert _ParquetCrashResumeMachine._byte_flushes > 0
     assert _ParquetCrashResumeMachine._demotions > 0
+
+
+def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(tmp_path, monkeypatch):
+    """ParquetSink rejects Arrow types that cannot round-trip through Parquet + PyArrow before
+    creating any output directory (covering Arrow #35692, #49683, #55682, nested duplicates,
+    BaseExtensionType storage unwrapping, and unwritable Arrow types)."""
+    import saturate.schema as sat_schema
+
+    fsl2 = pa.list_(pa.float32(), 2)
+    tensor2 = pa.fixed_shape_tensor(pa.float32(), (2,))
+    always_bad: list[tuple[str, pa.DataType, str]] = [
+        ("fsl0", pa.list_(pa.float32(), 0), "list_size=0"),
+        ("struct_req_fsl", pa.struct([pa.field("v", fsl2, nullable=False)]), "non-nullable"),
+        (
+            "struct_req_nested",
+            pa.struct([pa.field("inner", pa.struct([pa.field("v", fsl2, nullable=False)]), nullable=False)]),
+            "non-nullable",
+        ),
+        (
+            "list_struct_req",
+            pa.list_(pa.struct([pa.field("v", fsl2, nullable=False)])),
+            "non-nullable",
+        ),
+        (
+            "map_struct_req",
+            pa.map_(pa.string(), pa.struct([pa.field("v", fsl2, nullable=False)])),
+            "non-nullable",
+        ),
+        (
+            "struct_req_tensor",
+            pa.struct([pa.field("t", tensor2, nullable=False)]),
+            "non-nullable",
+        ),
+        (
+            "struct_opt_tensor",
+            pa.struct([("v", tensor2)]),
+            "cannot construct an error row|<26",
+        ),
+        (
+            "perm_tensor",
+            pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=[1, 0]),
+            "cannot construct an error row|<26",
+        ),
+        (
+            "map_dup_names",
+            pa.map_(pa.field("x", pa.string(), nullable=False), pa.field("x", pa.int64())),
+            "repeated field name",
+        ),
+        ("nested_dup", pa.list_(pa.struct([("a", pa.int64()), ("a", pa.string())])), "repeated field name"),
+        ("empty_struct", pa.struct([]), "empty struct"),
+        ("union_dense", pa.dense_union([pa.field("a", pa.int64())]), "union"),
+        ("union_sparse", pa.sparse_union([pa.field("a", pa.int64())]), "union"),
+        ("ree", pa.run_end_encoded(pa.int32(), pa.int64()), "run-end"),
+        ("interval", pa.month_day_nano_interval(), "interval"),
+        ("zero_bin", pa.binary(0), "zero-width"),
+    ]
+    for name, dtype, pattern in always_bad:
+        out = tmp_path / f"bad-{name}"
+        schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])
+        with pytest.raises(ValueError, match=pattern):
+            ParquetSink(out, schema=schema)
+        assert not out.exists(), f"{name}: directory must not be created on rejected schema"
+
+    # Prerelease/dev/malformed version strings must be treated conservatively below their
+    # finalized floor (testing real pa.__version__ parsing, not just monkeypatched tuples).
+    for ver_str, expected in (
+        ("26.0.0", (26, 0)),
+        ("26.0.1", (26, 0)),
+        ("26.0.0.post1", (26, 0)),
+        ("26.0.0.dev0", (25, 999)),
+        ("26.0.0rc1", (25, 999)),
+        ("26.1.0.dev0", (26, 0)),
+        ("25.0.0.dev0", (24, 999)),
+        ("unknown", (0, 0)),
+    ):
+        monkeypatch.setattr(pa, "__version__", ver_str)
+        assert sat_schema.pyarrow_version() == expected
+
+    # PyArrow <26 (incl. 26.0.0.dev0 prerelease) rejects top-level FixedSizeList and FixedShapeTensor.
+    monkeypatch.setattr(pa, "__version__", "26.0.0.dev0")
+    for name, dtype in (("fsl2", fsl2), ("tensor2", tensor2), ("dict_fsl2", pa.dictionary(pa.int32(), fsl2))):
+        out = tmp_path / f"pa25-{name}"
+        schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])
+        with pytest.raises(ValueError, match="<26"):
+            ParquetSink(out, schema=schema)
+        assert not out.exists()
+
+    # PyArrow <25 (incl. 25.0.0rc1 prerelease) rejects list_view / large_list_view.
+    monkeypatch.setattr(pa, "__version__", "25.0.0rc1")
+    for name, dtype in (("lv", pa.list_view(pa.int64())), ("llv", pa.large_list_view(pa.int64()))):
+        out = tmp_path / f"pa24-{name}"
+        schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])
+        with pytest.raises(ValueError, match="<25"):
+            ParquetSink(out, schema=schema)
+        assert not out.exists()
+
+
+def test_parquet_schema_guards_inferred_scalars_and_legacy_footer_seed(tmp_path, monkeypatch):
+    """Inferred pa.scalar() payloads share the same Parquet read-back guards as declared
+    schemas; resuming a legacy part with an unsafe pinned type still allows read-only
+    existing_ids() but refuses to write new unreadable parts."""
+    import asyncio
+
+    import saturate.schema as sat_schema
+    from saturate.pipeline import Done
+    from saturate.writer import drain
+
+    async def iter_async(items):
+        for item in items:
+            yield item
+
+    req_struct_t = pa.struct([pa.field("v", pa.list_(pa.float32(), 2), nullable=False)])
+    out_dyn = tmp_path / "dyn"
+    sink = ParquetSink(out_dyn, flush_every=10)
+    rows = [
+        Done("ok", {}, {"val": [1.0, 2.0]}, None, {}),
+        Done("bad-fsl0", {}, {"fsl0": pa.scalar([], type=pa.list_(pa.float32(), 0))}, None, {}),
+        Done("bad-req", {}, {"req": pa.scalar({"v": [1.0, 2.0]}, type=req_struct_t)}, None, {}),
+    ]
+    stats = asyncio.run(drain(iter_async(rows), sink))
+    assert (stats.rows_processed, stats.rows_failed) == (1, 2)
+    assert sink.existing_ids(retry_errors=True) == {"ok"}
+    assert list(read_output(out_dyn)) == [("ok", {"val": [1.0, 2.0]})]
+
+    # Direct append without probe() must also demote unsafe inferred scalars cleanly.
+    out_direct = tmp_path / "direct"
+    direct = ParquetSink(out_direct, flush_every=10)
+    direct.append({"id": "ok", "val": 1, "error": None})
+    direct.append({"id": "bad", "fsl0": pa.scalar([], type=pa.list_(pa.float32(), 0)), "error": None})
+    direct.flush()
+    assert direct.existing_ids(retry_errors=True) == {"ok"}
+    assert list(read_output(out_direct)) == [("ok", {"val": 1})]
+
+    # On PyArrow <26 (simulated), inferred positive-width FixedSizeList is also demoted.
+    out_pa25 = tmp_path / "dyn_pa25"
+    monkeypatch.setattr(sat_schema, "pyarrow_version", lambda: (25, 0))
+    sink_25 = ParquetSink(out_pa25, flush_every=10)
+    sink_25.append({"id": "ok", "x": 7, "error": None})
+    sink_25.append({"id": "bad", "vec": pa.scalar([1.0, 2.0], type=pa.list_(pa.float32(), 2)), "error": None})
+    sink_25.flush()
+    assert sink_25.existing_ids(retry_errors=True) == {"ok"}
+    assert list(read_output(out_pa25)) == [("ok", {"x": 7})]
+
+    # Legacy part written on disk with a FixedSizeList column: read-only existing_ids() succeeds
+    # under PyArrow <26, while flushing a new part fails explicitly instead of committing corrupt data.
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy_schema = pa.schema(
+        [("id", pa.string()), ("error", pa.string()), ("vec", pa.list_(pa.float32(), 2))]
+    )
+    pq.write_table(
+        pa.Table.from_pylist([{"id": "old", "error": None, "vec": [1.0, 2.0]}], schema=legacy_schema),
+        legacy_dir / "part-0000000000000-000000-aaaaaaaa.parquet",
+    )
+    resumed = ParquetSink(legacy_dir, flush_every=10)
+    assert resumed.existing_ids(retry_errors=True) == {"old"}
+    resumed.append({"id": "new-err", "error": "http 500"})
+    with pytest.raises(ValueError, match="<26"):
+        resumed.flush()
+    assert len(list(legacy_dir.glob("part-*.parquet"))) == 1
+
+
+def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(tmp_path):
+    """Same-part mixed good + error rows work cleanly on PyArrow >=26 (and fail fast at
+    construction on <26), with manifest-deleted scan fallback agreeing with read_output().
+    Non-Python-materializable temporal values are caught before writing."""
+    import datetime
+
+    from saturate.schema import pyarrow_version
+
+    class Carrier:
+        arrow_schema = pa.schema(
+            [
+                ("id", pa.string()),
+                ("error", pa.string()),
+                ("vec", pa.list_(pa.float32(), 2)),
+                ("nested", pa.struct([("v", pa.list_(pa.float32(), 2))])),
+                ("list_vec", pa.list_(pa.list_(pa.float32(), 2))),
+                ("tensor", pa.fixed_shape_tensor(pa.float32(), (2,))),
+            ]
+        )
+
+    out_fsl = tmp_path / "fsl_mixed"
+    if pyarrow_version() < (26, 0):
+        with pytest.raises(ValueError, match="<26"):
+            ParquetSink(out_fsl, schema=Carrier())
+        assert not out_fsl.exists()
+    else:
+        sink = ParquetSink(out_fsl, flush_every=10, schema=Carrier())
+        good = {
+            "id": "good",
+            "error": None,
+            "vec": [1.0, 2.0],
+            "nested": {"v": [3.0, 4.0]},
+            "list_vec": [[5.0, 6.0]],
+            "tensor": [7.0, 8.0],
+        }
+        sink.probe(good)
+        sink.append(good)
+        sink.append({"id": "bad", "error": "http 500"})
+        sink.flush()
+        assert len(list(out_fsl.glob("part-*.parquet"))) == 1
+        assert sink.existing_ids(retry_errors=True) == {"good"}
+        got = list(read_output(out_fsl))
+        assert len(got) == 1 and got[0][0] == "good"
+        assert got[0][1]["vec"] == [1.0, 2.0] and got[0][1]["nested"] == {"v": [3.0, 4.0]}
+        # Removing the manifest sidecar exercises projected part scan fallback too.
+        for mf in (out_fsl / "__saturate" / "manifest").glob("ids-*.parquet"):
+            mf.unlink()
+        assert ParquetSink(out_fsl, create=False).existing_ids(retry_errors=True) == {"good"}
+
+    # Temporal materialization: valid datetime round-trips; out-of-range values fail before write.
+    ts_schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("ts", pa.timestamp("us"))])
+    out_ts = tmp_path / "ts_declared"
+    ts_sink = ParquetSink(out_ts, flush_every=10, schema=ts_schema)
+    ok_dt = datetime.datetime(2026, 12, 20, 12, 0, 0)
+    ts_sink.probe({"id": "ok", "error": None, "ts": ok_dt})
+    with pytest.raises(ValueError, match="temporal value"):
+        ts_sink.probe({"id": "bad", "error": None, "ts": 10**18})
+    ts_sink.append({"id": "ok", "error": None, "ts": ok_dt})
+    ts_sink.append({"id": "err", "error": "http 500"})
+    ts_sink.flush()
+    assert list(read_output(out_ts)) == [("ok", {"ts": ok_dt})]
+
+    out_ts_bad = tmp_path / "ts_declared_bad"
+    ts_bad_sink = ParquetSink(out_ts_bad, flush_every=10, schema=ts_schema)
+    ts_bad_sink.append({"id": "bad", "error": None, "ts": 10**18})
+    with pytest.raises(ValueError, match="temporal value"):
+        ts_bad_sink.flush()
+    assert list(out_ts_bad.glob("part-*.parquet")) == []
+
+    # Dynamic mode demotes out-of-range temporal scalars without poisoning good rows.
+    out_ts_dyn = tmp_path / "ts_dyn"
+    ts_dyn = ParquetSink(out_ts_dyn, flush_every=10)
+    ts_dyn.append({"id": "ok", "ts": ok_dt, "error": None})
+    ts_dyn.append({"id": "bad", "ts": pa.scalar(10**18, type=pa.timestamp("us")), "error": None})
+    ts_dyn.flush()
+    assert ts_dyn.existing_ids(retry_errors=True) == {"ok"}
+    assert list(read_output(out_ts_dyn)) == [("ok", {"ts": ok_dt})]

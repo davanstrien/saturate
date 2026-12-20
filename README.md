@@ -23,7 +23,7 @@ uv pip install saturate        # or: pip install saturate
 uv pip install 'saturate[hf]'  # adds huggingface_hub + datasets for hf:// outputs and dataset_rows
 ```
 
-> **Experimental (0.x).** APIs can change without deprecation — pin `saturate==0.3.7` and read
+> **Experimental (0.x).** APIs can change without deprecation — pin `saturate==0.4.0` and read
 > [CHANGELOG.md](https://github.com/davanstrien/saturate/blob/main/CHANGELOG.md) before upgrading.
 
 Jump to: [Quickstart](#quickstart) · [Why saturate](#why-saturate) ·

@@ -13,7 +13,7 @@ endpoint=http://localhost:8000/v1
 uv run examples/classify.py --endpoint "$endpoint" --limit 2
 ```
 
-The script pins `saturate[hf]==0.3.7` and defaults to `Qwen/Qwen2.5-0.5B-Instruct`. If your
+The script pins `saturate[hf]==0.4.0` and defaults to `Qwen/Qwen2.5-0.5B-Instruct`. If your
 server uses another model name, pass it with `--model` on each command. Only send data to a
 server you trust.
 

@@ -6,7 +6,137 @@ All notable changes to saturate are listed here. The format follows
 
 saturate is experimental. Before 1.0, any minor release (0.x) can change the API, the
 defaults or the output layout, often with no deprecation period. Pin an exact version
-(for example `saturate==0.3.7`) if you depend on current behaviour.
+(for example `saturate==0.4.0`) if you depend on current behaviour.
+
+## [0.4.0] - 2026-12-20
+
+Makes the transport, response decoding, circuit breaker, and local sinks modality- and
+provider-agnostic while keeping `pump()`'s parameter surface and Parquet output layout
+unchanged.
+
+### Breaking changes
+
+- **`FileSink` now writes strictly typed values only:** `FileSink` accepts `str` (encoded as
+  UTF-8) or raw bytes (`bytes`, `bytearray`, `memoryview`) and rejects any other type
+  (`ValueError` from `probe()`/`append()`, `RuntimeError` after 32 consecutive initial
+  rejections, recorded as a row error under `pump()`) instead of calling `str(value)`.
+  Existing `0.3.x` textified binary outputs are trusted on resume — use a fresh output
+  directory when migrating existing binary runs. Stricter `ext` validation (rejecting path
+  separators, glob metacharacters, and the temp suffix), control-character rejection in row
+  IDs, a 255-byte temporary filename limit, and literal suffix matching (ignoring dotfiles
+  and temp files) now apply on resume (#171).
+- **Route-agnostic half-open `Breaker`:** removes synthetic OpenAI chat probes
+  (`probe_body`, `PROBE_HEADERS`, `PROBE_TIMEOUT_S`, `_server_answered`, and `Breaker.gate()`)
+  from `saturate.transport`. Boot-time readiness helpers (`probe_body`, `PROBE_HEADERS`) now
+  live in `saturate.engine`. Internal callers subclassing `Breaker` should use `attempt()` /
+  `sleep()`. A **breaker-failing** half-open trial on a non-resendable open-file (`IOBase`)
+  multipart request now raises `FatalTransportError` so the consumed row stays resumable
+  rather than landing as a durable error (a non-breaker response such as `422` or `429` closes
+  the breaker and can produce a durable row failure; zero `retry_budget_s` ends failed trials
+  early; `bytes` and `BytesIO` multipart requests remain retryable). A window filled entirely
+  by persistent 5xx-poison rows aborts at `max_open_s` with `FatalTransportError` (#174, #176).
+- **Stricter input, request, response, and sink boundaries:**
+  - Non-mapping `(id, row)` payloads now raise `TypeError` — supply a `dict` or `Mapping` as
+    the tuple's second element (#170).
+  - `Request` construction now validates `kind`/`response` XOR, normalizes non-`dict`
+    `Mapping` payloads to `dict`, and requires a non-empty multipart `files` mapping
+    (`ValueError` for invalid combinations, `TypeError` for non-mappings) (#173, #176).
+  - `AdaptiveClient.post()` no longer guarantees a `dict` on successful JSON responses (may
+    return JSON arrays, scalars, or `None` for JSON `null` / HTTP `204`) — check
+    `error is not None`, not `body is None`, and validate application-specific response
+    structure (#173).
+  - Custom sink `probe()` rejection exceptions are narrowed to `ValueError`, `TypeError`, or
+    `OverflowError` — other exceptions abort the run, so custom sinks should translate
+    backend-specific rejection errors into one of those types (#171).
+  - `ParquetSink` rejects declared schemas that cannot round-trip cleanly through Parquet +
+    PyArrow (nested duplicate struct/map field names, zero-width `FixedSizeList`, non-nullable
+    `FixedSizeList` inside nullable containers, `FixedSizeList` on PyArrow `<26`, unwritable
+    Arrow types, and extension schemas that cannot build an error row) before creating the
+    output directory (#176).
+  - Internal `call_endpoint()` returns `(Response | None, Failure | None)` and `adapt_parse()`
+    accepts `Response` — internal integrations must consume `Response`/`Failure` rather than
+    body/error strings (#173).
+- **Dependency requirements:** raised `anyio>=4.16.0` (#159) and added `multidict>=6.0` as a
+  direct runtime dependency (#170).
+
+### Added
+
+- **Canonical transport surface (`Response`, `Failure`, `ResponseParser`, `AdaptiveClient.send()`):**
+  - `AdaptiveClient.send()` returns `(Response | None, Failure | None)` with read-only
+    case-insensitive `Response.headers`, `Response.status_code`, and structured `Failure.kind`
+    carried straight into `Stats.error_counts`. `AdaptiveClient.post()` stays as a thin
+    body-only compatibility wrapper (returning `(None, None)` for valid JSON `null` and for
+    HTTP `204 No Content` in default `"json"` mode, and `("", None)` / `(b"", None)` in
+    `"text"` / `"bytes"` modes) (#173).
+  - Explicit `parse=ResponseParser(lambda row, resp: ...)` opt-in when parsers need response
+    headers or status codes without changing `pump()`'s signature (#173).
+  - `Request`, `make_json_request()`, and `make_multipart_request()` accept
+    `response="json" | "text" | "bytes"` (default `"json"`) and enforce strict JSON-vs-multipart
+    validation (#173).
+- **`ParquetSink` `.arrow_schema` duck-typing and `flush_bytes` soft part cap:**
+  - `ParquetSink(schema=...)` accepts any object implementing `ArrowSchemaLike` (such as
+    Hugging Face `datasets.Features`) without importing `datasets`, preserving `b"huggingface"`
+    schema metadata on data parts while stripping it from manifests (#172).
+  - `ParquetSink(flush_bytes=128 * 1024 * 1024)` (default 128 MiB; `None` disables) caps
+    buffered part sizes using shallow-first, cycle-safe byte estimation (#172).
+- **Sink extension seam & contract suite:** `FileSink` split into `saturate/file_sink.py`
+  (re-exported from `saturate` and `saturate.sink`), optional sink hooks consolidated behind
+  `SinkHooks` / `sink_hooks()`, and a parameterized Sink contract suite added (#171).
+- **`agent_mode()` harness detection:** recognizes standard and coding-agent harness
+  environment variables (`CLAUDECODE`, `CODEX_CI`, `PI_CODING_AGENT`, etc.) alongside
+  `AI_AGENT` (#163).
+
+### Changed
+
+- **Modality-agnostic wire decoding & RFC 9110 classification:** `response="json"` accepts any
+  valid JSON value (including top-level arrays and `null`) plus HTTP `204 No Content`;
+  `response="text"` validates charsets via `email.message.Message` and rejects non-text
+  codecs; `HttpClient` closes 2xx non-204 `text/event-stream` responses before buffering so
+  open SSE streams fail fast; `classify()` retries HTTP `408` and honors `Retry-After` on
+  `408` and `5xx`; generic `X-Prompt-Tokens` / `X-Completion-Tokens` (bounded) and
+  `X-Finish-Reason` headers serve as accounting fallbacks (#173).
+- **Route-agnostic half-open circuit breaker:** recovers using one real pending request at a
+  time (FIFO across eligible callers, honoring server `Retry-After`, never double-sending on
+  recovery, never burning a row's 5-attempt ladder on failed outage trials, and capping
+  closed/open retry backoff to any active outage deadline). Delays `on_admit()` until first
+  wire send to preserve the prepared-body bound during outages, and pauses `Auto` across
+  open-breaker and boundary ticks via `Auto.note_pause()` (#174).
+- **Memory & buffer hygiene:** `pump()` drops input `Done.row` references before `drain()`
+  while direct `through()` callers keep `Done.row` (#173); `through()` snapshots mutable
+  `bytearray` / `memoryview` buffers before handing records to the writer thread (#171).
+- **Dependencies, packaging, & typing:** bumped `anyio>=4.16.0` (#159), declared
+  `multidict>=6.0` directly, tightened `pump()`/`Sink`/`sources` consumer annotations for
+  installed wheels, extracted the wheel typing check to `tests/typing/consumer.py`, and
+  excluded `/.hypothesis` and `.DS_Store` from Hatch source distributions (#170, #172, #176).
+- **Documentation:** streamlined README with animated/static diagrams and moved the
+  operational guide to `docs/guide.md`, promoted `docs/decisions.md`, tightened
+  `CONTRACT.md`, and added `tests/test_docs_contract.py` (#157, #158, #162, #164–#166, #169, #176).
+- **CI & verification:** kept declared floor versions intact during `lowest` pytest runs
+  (#160), added contract key and `__all__` docstring guards (#167), deduplicated PR CI
+  triggers and parallelized `lowest` jobs (#168), added Hypothesis crash/resume/healing
+  fuzzing for `ParquetSink` (#172), and replaced lambda preconditions in
+  `tests/test_breaker.py` with named functions for Hypothesis 6.100 on Python 3.10 (#176).
+
+### Fixed
+
+- Fixed sticky token-reporting in `AdaptiveLimiter._tick()` via `Attempt.tokens_reported` so
+  the controller receives `Obs.tok_s=None` on exclusively tokenless ticks instead of
+  false-stalling at `0.0` (telemetry JSONL continues to emit numeric `0.0`), and reset
+  pending counts and the token baseline (leaving accumulated `tokens_total` intact) on
+  limiter context re-entry (#173).
+- Hardened `saturate.schema` and `ParquetSink` read-after-write safety across declared,
+  inferred, and legacy footer-seeded schemas — validating `FixedSizeListType` /
+  `BaseExtensionType` storage, list views, map arrays, positional struct tuples, struct
+  pair-lists, nested duplicate field names, error-row construction, and Python
+  materialization (`to_pylist()`) of temporal columns (#172, #176).
+- Fixed `ParquetSink.error_only_ids` initialization before `existing_ids()`, decoupled
+  `saturate.writer` probe rejection handling from PyArrow-specific exceptions (`UNSTORABLE`),
+  and guarded lazy `__getattr__` behind `if not TYPE_CHECKING:` in `saturate.sink` (#170, #171).
+- Hardened timeout, cancellation, and retry-budget handling in `saturate.transport` across
+  Python 3.10–3.14: simultaneous timer/completion/cancel interleavings propagate cancellation
+  without double-cancelling child async cleanup or leaking unretrieved child exceptions, and
+  `call_endpoint()` rechecks finite row `budget_s` before every resend (shrinking retry
+  timeouts and preserving mixed half-open trial failure kinds/diagnostics) (#174, #176).
 
 ## [0.3.7] - 2026-12-16
 
@@ -553,3 +683,6 @@ what to do.
   longer advises `--max-num-seqs 0` (#88).
 - The `LOOP-BOUND` hint no longer names sink writes or `flush_every`: sink writes run on
   the writer thread (#84).
+
+[Unreleased]: https://github.com/davanstrien/saturate/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/davanstrien/saturate/compare/v0.3.7...v0.4.0

@@ -1,6 +1,6 @@
 # Developing
 
-Python ≥3.10; CI tests every supported version (3.14t, free-threaded, is informational). On pushes
+Python ≥3.11; CI tests every supported version (3.14t, free-threaded, is informational). On pushes
 to `main` and pull requests CI runs these (plus a check that `uv.lock` names only public PyPI, and
 an `[hf]` import check):
 
@@ -13,7 +13,7 @@ uv run --with blacken-docs blacken-docs -l 100 README.md CONTRACT.md docs/*.md &
 ```
 
 CI also runs the suite at the declared dependency floors (`--resolution lowest-direct`, Python
-3.10). The slow tier (`pytest --runslow`, `SATURATE_DEEP=1`) runs on demand or on a PR labelled
+3.11). The slow tier (`pytest --runslow`, `SATURATE_DEEP=1`) runs on demand or on a PR labelled
 `slow`.
 
 `uv.lock` is committed and CI refuses a stale one, or one that names any index other than public

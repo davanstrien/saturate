@@ -441,11 +441,11 @@ def test_generic_header_usage_and_finish_reason_precedence():
 
 def test_parse_retry_after_obsolete_asctime_uses_utc(monkeypatch):
     """RFC 9110 §5.6.7 obsolete asctime dates lack a timezone and must be parsed as UTC."""
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
 
     from saturate.transport import _parse_retry_after
 
-    fixed_now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+    fixed_now = datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC).timestamp()
     monkeypatch.setattr(transport.time, "time", lambda: fixed_now)
     # 60 seconds after fixed_now in UTC, written in asctime format (no GMT suffix).
     wait = _parse_retry_after("Sat Dec 19 12:01:00 2026")

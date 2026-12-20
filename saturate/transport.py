@@ -25,7 +25,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from datetime import timezone
+from datetime import UTC
 from email.message import Message
 from typing import Any, Literal
 
@@ -192,7 +192,7 @@ async def _wait_event(ev: asyncio.Event, wait_s: float) -> bool:
     """Wait until `ev` is set or `wait_s` seconds elapse (True iff `ev` fired).
 
     Never cancels the host task or catches `CancelledError`: a `loop.call_later` timer resolves
-    a plain waiter `Future`, so external `Task.cancel()` propagates cleanly on Python 3.10–3.14
+    a plain waiter `Future`, so external `Task.cancel()` propagates cleanly on Python 3.11–3.14
     even on simultaneous event-set/timeout + cancel interleavings."""
     if ev.is_set():
         return True
@@ -718,7 +718,7 @@ async def call_endpoint(
                 )
             except _BudgetExpired:
                 return fail_out()  # __aexit__ auto-releases unsettled trial lease without failing breaker
-            except (TransportError, TimeoutError, asyncio.TimeoutError) as e:
+            except (TransportError, TimeoutError) as e:
                 result = transport_failure(e)
 
             if isinstance(result, Response):
@@ -1122,7 +1122,7 @@ def _parse_retry_after(value: str | None) -> float | None:
 
         dt = parsedate_to_datetime(value)
         if dt.tzinfo is None:  # RFC 9110 §5.6.7 obsolete asctime dates are always GMT/UTC
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return max(0.0, dt.timestamp() - time.time())
     except (TypeError, ValueError, OverflowError, OSError, IndexError):
         return None  # anything unparseable: fall back to jittered backoff, never crash the row

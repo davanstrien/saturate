@@ -196,9 +196,9 @@ def on_disk(path) -> set[str]:
     return ParquetSink(str(path)).existing_ids()
 
 
-async def until(condition, what: str, timeout: float = 10.0) -> None:
-    """Wait for `condition()`; the timeout is a deadlock guard, not part of the scenario."""
-    deadline = time.monotonic() + timeout
+async def until(condition, what: str, wait_s: float = 10.0) -> None:
+    """Wait for `condition()`; the limit is a deadlock guard, not part of the scenario."""
+    deadline = time.monotonic() + wait_s
     while not condition():
         if time.monotonic() > deadline:
             raise AssertionError(f"timed out waiting for {what}")

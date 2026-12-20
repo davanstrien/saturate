@@ -85,7 +85,7 @@ def test_seam_1_cancel_during_wait_and_mid_send_trial_handoff(monkeypatch):
 
     async def go():
         # Subcase A: deterministic simultaneous event-set + cancel, timeout-fire + cancel,
-        # and POST-complete + cancel on _wait_event and _send (Python 3.10–3.14 safe).
+        # and POST-complete + cancel on _wait_event and _send (Python 3.11–3.14 safe).
         loop = asyncio.get_running_loop()
 
         ev = asyncio.Event()
@@ -802,10 +802,10 @@ def test_seam_4_seven_failed_trials_telemetry_retry_after_and_zero_budget(monkey
     now = 0.0
     waits_seen: list[float] = []
 
-    async def fake_wait(ev: asyncio.Event, timeout: float) -> bool:
+    async def fake_wait(ev: asyncio.Event, wait_s: float) -> bool:
         nonlocal now
-        waits_seen.append(timeout)
-        now += timeout
+        waits_seen.append(wait_s)
+        now += wait_s
         return False
 
     monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
@@ -1369,13 +1369,13 @@ class _BreakerStateMachine(RuleBasedStateMachine):
         self.max_open_s = 25.0
         self.breaker = Breaker(threshold=threshold, probe_interval=probe_interval, max_open_s=self.max_open_s)
 
-    async def _fake_wait_event(self, ev: asyncio.Event, timeout: float) -> bool:
+    async def _fake_wait_event(self, ev: asyncio.Event, wait_s: float) -> bool:
         if ev.is_set():
             return True
-        if timeout <= 0:
+        if wait_s <= 0:
             return False
         fut: asyncio.Future[bool] = self.loop.create_future()
-        self.timers.append((self.now + timeout, ev, fut))
+        self.timers.append((self.now + wait_s, ev, fut))
         ev_task = asyncio.create_task(ev.wait())
         try:
             done, pending = await asyncio.wait((ev_task, fut), return_when=asyncio.FIRST_COMPLETED)

@@ -3,7 +3,7 @@ name = "saturate"
 version = "0.4.1"
 description = "Adaptive batch-inference client: dataset in, any OpenAI-compatible endpoint, resumable parquet out"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Daniel van Strien" }]
 dependencies = [
@@ -65,7 +65,7 @@ markers = [
 
 [tool.ruff]
 line-length = 110
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.format]
 exclude = ["*.md"]  # Markdown snippets: blacken-docs (CI), at 100

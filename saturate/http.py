@@ -9,7 +9,6 @@ scrape decide what a reply or a failure means. Why aiohttp: bench/README.md, "Th
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import functools
 import io
@@ -178,7 +177,7 @@ class HttpClient:
                 return Reply(r.status, r.headers, await r.read())
         except aiohttp.InvalidURL:
             raise  # a caller's mistake, not the server's
-        except asyncio.TimeoutError as e:  # aiohttp's own timeout errors are TimeoutErrors too
+        except TimeoutError as e:  # aiohttp's own timeout errors are TimeoutErrors too
             raise TimedOut(f"{method} {url} timed out ({type(e).__name__})") from e
         except aiohttp.ClientError as e:  # refused, dropped, cut off, or not HTTP
             raise TransportError(f"{type(e).__name__}: {e}") from e

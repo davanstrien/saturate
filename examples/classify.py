@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = ["saturate[hf]==0.4.1"]
 # ///
 """Classify a sample, then raise --limit to resume. See docs/batch-classification.md.

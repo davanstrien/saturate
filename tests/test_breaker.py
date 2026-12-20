@@ -320,11 +320,14 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
                 gap_attempts.append,
             )
         )
-        # Let trial 1 complete (503) and yield via probe_interval==0, then re-enter _send for resend #2.
-        for _ in range(4):
+        # Let trial 1 complete (503), yield past probe_interval==0, and wait until resend #2
+        # holds the trial lease and has scheduled its _post() task (before _post() executes).
+        for _ in range(10):
             await asyncio.sleep(0)
-        assert gap_posts == 1
-        now = 6.0  # expires deadline BEFORE resend #2's _post() executes!
+            if gap_posts == 1 and b_gap._outage is not None and b_gap._outage.owner is not None:
+                break
+        assert gap_posts == 1 and b_gap._outage is not None and b_gap._outage.owner is not None
+        now = 6.0  # expires deadline inside _send()'s create_task gap BEFORE resend #2 runs!
         with pytest.raises(FatalTransportError):
             await t_gap
         assert gap_posts == 1 and sum(a.retry for a in gap_attempts) == 0 and b_gap.dead

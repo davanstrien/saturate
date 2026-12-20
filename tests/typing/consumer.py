@@ -1,5 +1,6 @@
 """Installed-wheel public API typing smoke check (run under mypy and basedpyright in CI)."""
 
+from collections.abc import Iterable, Iterator
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -11,6 +12,7 @@ from saturate import (
     AdaptiveLimiter,
     ArrowSchemaLike,
     Done,
+    Engine,
     Failure,
     FileSink,
     ParquetSink,
@@ -95,6 +97,28 @@ resp_parser = ResponseParser(
 pump([], lambda row: req_b, resp_parser, "url", FileSink(Path("audio"), ext=".wav", key="audio"))
 dataset_rows("org/ds", ids=lambda ex: ex["id"])
 dataset_rows(typed_rows, ids=lambda ex: ex["text"])
+dataset_rows("org/ds", decode=False, ids=("column", "index"))
+dataset_rows("org/ds", ids=("bad", "x"))  # type: ignore[arg-type]
+
+
+def reorder_iterator(
+    rows: Iterator[tuple[str, dict[str, Any]]],
+) -> Iterable[tuple[str, dict[str, Any]]]:
+    return rows
+
+
+def reorder_iterable(
+    rows: Iterable[tuple[str, dict[str, Any]]],
+) -> Iterable[tuple[str, dict[str, Any]]]:
+    return reversed(list(rows))
+
+
+pump([], lambda row: row, lambda body: body, "url", out, order=reorder_iterator)
+pump([], lambda row: row, lambda body: body, "url", out, order=reorder_iterable)
+pump([], lambda row: row, lambda body: body, "url", out, order=123)  # type: ignore[arg-type]
+Engine("model", env={"FOO": "1", "BAR": None})
+bad_env: dict[str, int] = {"FOO": 123}
+Engine("model", env=bad_env)  # type: ignore[arg-type]
 bucket_rows("*.png", ids=lambda path: path, skip=frozenset({"a.png"}))
 pump([], lambda row: req_j, lambda row, body: body, "url", FileSink(Path("files")))
 pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]

@@ -286,6 +286,269 @@ def test_sharded_image_dataset_through_a_filter():
     assert len(rows) == 8 and all(hasattr(row["img"], "size") for _, row in rows)
 
 
+def test_column_tuple_ids_read_columns_named_index_and_content():
+    """("column", name) reads the real column even when it is literally called index or
+    content, which the bare strings select as strategies; pushdown keeps that column."""
+    named = Dataset.from_dict(
+        {
+            "index": ["i0", "i1", "i2"],
+            "content": ["c0", "c1", "c2"],
+            "text": ["a", "b", "c"],
+        }
+    )
+    assert [i for i, _ in dataset_rows(named, ids="index")] == [f"train:{n:09d}" for n in range(3)]
+    assert [i for i, _ in dataset_rows(named, ids="content")] == [
+        content_id({"index": f"i{n}", "content": f"c{n}", "text": t}) for n, t in enumerate("abc")
+    ]
+    assert [i for i, _ in dataset_rows(named, ids=("column", "index"))] == ["i0", "i1", "i2"]
+    assert [i for i, _ in dataset_rows(named, ids=("column", "content"))] == ["c0", "c1", "c2"]
+    rows = list(dataset_rows(named, columns=["text"], ids=("column", "index"), limit=2))
+    assert rows == [("i0", {"text": "a"}), ("i1", {"text": "b"})]
+    rows = list(dataset_rows(named, columns=["text"], ids=("column", "content"), limit=2))
+    assert rows == [("c0", {"text": "a"}), ("c1", {"text": "b"})]
+
+
+def test_column_tuple_ids_work_with_late_shard_decode(monkeypatch):
+    """A ("column", name) id is known before decoding, so repo-loaded datasets still decode
+    only the selected shard's rows — including ("column", "content"), which is a column id,
+    not the content-hash strategy."""
+    from saturate import shard_of
+
+    calls = decode_counter(monkeypatch)
+    big = Dataset.from_dict(
+        {
+            "index": [f"i{i}" for i in range(40)],
+            "content": [f"c{i}" for i in range(40)],
+            "text": [f"t{i}" for i in range(40)],
+        }
+    )
+    for loaded in (big.to_iterable_dataset(), big):
+        _loaded(monkeypatch, loaded)
+        for ids in (("column", "index"), ("column", "content")):
+            whole = list(dataset_rows("org/keys", ids=ids))
+            calls.clear()
+            got = list(dataset_rows("org/keys", ids=ids, shard=(0, 2)))
+            assert got == [(rid, row) for rid, row in whole if shard_of(rid, 2) == 0]
+            assert got
+            assert len(calls) == len(got)  # only this shard's rows were decoded
+            calls.clear()
+            selected = list(dataset_rows("org/keys", ids=ids, columns=["text"], shard=(0, 2)))
+            assert selected == [(rid, {"text": row["text"]}) for rid, row in whole if shard_of(rid, 2) == 0]
+            assert len(calls) == len(selected)
+
+
+def test_invalid_ids_tuples_raise_before_loading(monkeypatch):
+    import datasets
+
+    def boom(*a, **k):
+        raise AssertionError("load_dataset must not be called")
+
+    monkeypatch.setattr(datasets, "load_dataset", boom)
+    bad_ids: list[Any] = [("col", "x"), ("column",), ("column", ""), ("column", 123)]
+    for bad in bad_ids:
+        with pytest.raises(ValueError, match="ids tuple must be"):
+            dataset_rows("org/ds", ids=bad)
+
+
+def _image_dataset(n: int = 2) -> Dataset:
+    from datasets import Features, Image, Value
+
+    features = Features({"text": Value("string"), "img": Image()})
+    return Dataset.from_dict(
+        {"text": [f"t{i}" for i in range(n)], "img": [{"bytes": b"not an image", "path": None}] * n},
+        features=features,
+    )
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_decode_false_leaves_corrupt_images_raw_without_decoding(monkeypatch, streaming):
+    """decode=False keeps image columns as {"bytes", "path"} dicts (streaming or materialized),
+    never calls features.decode_example, and a corrupt image does not crash iteration."""
+    calls = decode_counter(monkeypatch)
+    image_ds = _image_dataset()
+    loaded = image_ds.to_iterable_dataset() if streaming else image_ds
+    _loaded(monkeypatch, loaded)
+    rows = list(dataset_rows("org/x", decode=False, streaming=streaming))
+    assert calls == []
+    assert [rid for rid, _ in rows] == [
+        "org/x:default:train:000000000",
+        "org/x:default:train:000000001",
+    ]
+    assert [row for _, row in rows] == [
+        {"text": "t0", "img": {"bytes": b"not an image", "path": None}},
+        {"text": "t1", "img": {"bytes": b"not an image", "path": None}},
+    ]
+    only_text = list(dataset_rows("org/x", decode=False, streaming=streaming, columns=["text"]))
+    assert calls == []
+    assert only_text == [
+        ("org/x:default:train:000000000", {"text": "t0"}),
+        ("org/x:default:train:000000001", {"text": "t1"}),
+    ]
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_decode_false_with_shard_does_not_enter_late_decode(monkeypatch, streaming):
+    from saturate import shard_of
+
+    calls = decode_counter(monkeypatch)
+    big = Dataset.from_dict({"key": [f"k{i}" for i in range(20)], "text": [f"t{i}" for i in range(20)]})
+    loaded = big.to_iterable_dataset() if streaming else big
+    _loaded(monkeypatch, loaded)
+    rows = list(dataset_rows("org/keys", decode=False, streaming=streaming, shard=(0, 2)))
+    assert calls == []  # even with shard=, decode=False never re-enables decoding
+    whole = [f"org/keys:default:train:{i:09d}" for i in range(20)]
+    assert [rid for rid, _ in rows] == [rid for rid in whole if shard_of(rid, 2) == 0]
+    assert rows and all(set(row) == {"key", "text"} for _, row in rows)
+
+
+def test_decode_false_preserves_limit_columns_revision_and_content_ids(monkeypatch):
+    from datasets import Features, Image, Value
+
+    features = Features({"text": Value("string"), "img": Image()})
+    made = Dataset.from_dict(
+        {"text": ["a", "b", "a"], "img": [{"bytes": b"same", "path": None}] * 3},
+        features=features,
+    )
+    _loaded(monkeypatch, made.to_iterable_dataset())
+    rows = list(dataset_rows("org/x", revision="abc", decode=False, columns=["text"], limit=2))
+    assert [rid for rid, _ in rows] == [
+        "org/x@abc:default:train:000000000",
+        "org/x@abc:default:train:000000001",
+    ]
+    assert [row for _, row in rows] == [{"text": "a"}, {"text": "b"}]
+
+    _loaded(monkeypatch, made.to_iterable_dataset())
+    content_rows = list(dataset_rows("org/x", decode=False, ids="content"))
+    expected = content_id({"text": "a", "img": {"bytes": b"same", "path": None}})
+    assert [rid for rid, _ in content_rows] == [
+        expected,
+        content_id({"text": "b", "img": {"bytes": b"same", "path": None}}),
+        expected,
+    ]
+    assert content_rows[0][1]["img"] == {"bytes": b"same", "path": None}
+
+
+def test_decode_false_empty_materialized_dataset_yields_nothing(monkeypatch):
+    _loaded(monkeypatch, Dataset.from_dict({"text": []}))
+    assert list(dataset_rows("org/x", decode=False, streaming=False)) == []
+
+
+def test_decode_false_rejected_for_loaded_object_and_non_bool_decode(monkeypatch):
+    import datasets
+
+    with pytest.raises(ValueError, match="decode=False only applies"):
+        dataset_rows(ds(), decode=False)
+
+    def boom(*a, **k):
+        raise AssertionError("load_dataset must not be called")
+
+    monkeypatch.setattr(datasets, "load_dataset", boom)
+    bad_decode: Any = "no"
+    with pytest.raises(ValueError, match="decode to be a bool"):
+        dataset_rows("org/ds", decode=bad_decode)
+
+
+@pytest.mark.parametrize("known_features", [False, True])
+def test_decode_false_works_without_features_or_with_empty_features(monkeypatch, known_features):
+    import datasets
+
+    features = datasets.Features({}) if known_features else None
+    loaded = datasets.IterableDataset.from_generator(lambda: ({},) * 3, features=features)
+    assert bool(loaded.features) is False
+    _loaded(monkeypatch, loaded)
+    rows = list(dataset_rows("org/x", decode=False))
+    assert [rid for rid, _ in rows] == [f"org/x:default:train:{i:09d}" for i in range(3)]
+    assert [row for _, row in rows] == [{}, {}, {}]
+
+
+@pytest.mark.parametrize("known_features", [False, True])
+def test_late_shard_decode_works_without_features_or_with_empty_features(monkeypatch, known_features):
+    import datasets
+
+    from saturate import shard_of
+
+    calls = decode_counter(monkeypatch)
+    features = datasets.Features({}) if known_features else None
+    loaded = datasets.IterableDataset.from_generator(lambda: ({},) * 12, features=features)
+    _loaded(monkeypatch, loaded)
+    whole = list(dataset_rows("org/x"))
+    calls.clear()
+    got = list(dataset_rows("org/x", shard=(0, 2)))
+    assert got == [(rid, row) for rid, row in whole if shard_of(rid, 2) == 0]
+    assert got
+    assert calls == []
+
+
+@pytest.mark.parametrize("ids", ["img", ("column", "img")])
+@pytest.mark.parametrize("shard", [None, (0, 2)])
+@pytest.mark.parametrize("streaming", [True, False])
+def test_decoded_media_column_cannot_be_a_row_id(monkeypatch, ids, shard, streaming):
+    image_ds = _image_dataset(4)
+    loaded = image_ds.to_iterable_dataset() if streaming else image_ds
+    _loaded(monkeypatch, loaded)
+    with pytest.raises(ValueError, match="cannot use decoded media column 'img' as a row id"):
+        list(dataset_rows("org/x", ids=ids, shard=shard, streaming=streaming))
+    with pytest.raises(ValueError, match="cannot use decoded media column 'img' as a row id"):
+        list(dataset_rows(image_ds, ids=ids, shard=shard))
+
+
+@pytest.mark.parametrize("ids", ["img", ("column", "img")])
+def test_decoded_media_value_without_features_cannot_be_a_row_id(ids):
+    from PIL import Image as PILImage
+
+    plain_rows = [{"text": "a", "img": PILImage.new("RGB", (2, 2), (255, 0, 0))}]
+    with pytest.raises(ValueError, match="cannot use decoded media column 'img' as a row id"):
+        list(dataset_rows(plain_rows, ids=ids))
+
+    nested_rows = [{"text": "a", "img": {"nested": PILImage.new("RGB", (2, 2), (255, 0, 0))}}]
+    with pytest.raises(ValueError, match="cannot use decoded media column 'img' as a row id"):
+        list(dataset_rows(nested_rows, ids=ids))
+
+
+@pytest.mark.parametrize("ids", ["meta", ("column", "meta")])
+def test_json_feature_scalar_column_remains_valid_row_id_unsharded_and_sharded(monkeypatch, ids):
+    from datasets import Features, Json, Value
+
+    from saturate import shard_of
+
+    json_ds = Dataset.from_dict(
+        {"text": ["a", "b", "c", "d"], "meta": ["abc", True, 101, "def"]},
+        features=Features({"text": Value("string"), "meta": Json()}),
+    )
+    unsharded = list(dataset_rows(json_ds, ids=ids))
+    assert [rid for rid, _ in unsharded] == ["abc", "True", "101", "def"]
+
+    _loaded(monkeypatch, json_ds.to_iterable_dataset())
+    sharded_0 = list(dataset_rows("org/x", ids=ids, shard=(0, 2)))
+    _loaded(monkeypatch, json_ds.to_iterable_dataset())
+    sharded_1 = list(dataset_rows("org/x", ids=ids, shard=(1, 2)))
+    assert sharded_0 == [(rid, row) for rid, row in unsharded if shard_of(rid, 2) == 0]
+    assert sharded_1 == [(rid, row) for rid, row in unsharded if shard_of(rid, 2) == 1]
+
+
+@pytest.mark.parametrize("ids", ["img", ("column", "img")])
+def test_undecoded_media_column_can_be_a_row_id(monkeypatch, ids):
+    from datasets import Features, Image, Value
+
+    raw_dicts = [{"bytes": b"a", "path": None}, {"bytes": b"b", "path": None}]
+    undecoded_feature = Dataset.from_dict(
+        {"text": ["a", "b"], "img": raw_dicts},
+        features=Features({"text": Value("string"), "img": Image(decode=False)}),
+    )
+    expected = [
+        (str({"bytes": b"a", "path": None}), {"text": "a", "img": raw_dicts[0]}),
+        (str({"bytes": b"b", "path": None}), {"text": "b", "img": raw_dicts[1]}),
+    ]
+    assert list(dataset_rows(undecoded_feature, ids=ids)) == expected
+
+    decoded_feature = Dataset.from_dict(
+        {"text": ["a", "b"], "img": raw_dicts},
+        features=Features({"text": Value("string"), "img": Image()}),
+    )
+    _loaded(monkeypatch, decoded_feature.to_iterable_dataset())
+    assert list(dataset_rows("org/x", decode=False, ids=ids)) == expected
+
+
 def test_empty_and_transformed_datasets_shard():
     """An empty Dataset shards to no rows, though to_iterable_dataset cannot make one shard from
     zero rows. A Dataset with a transform shards without NotImplementedError."""

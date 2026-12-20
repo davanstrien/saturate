@@ -17,7 +17,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -195,6 +195,64 @@ class RowsLostError(RuntimeError):
     """A run ended with rows that were read but neither skipped nor written."""
 
 
+def _apply_order(
+    pending: Iterator[tuple[str, dict[str, Any]]],
+    order: Callable[[Iterator[tuple[str, dict[str, Any]]]], Iterable[tuple[str, dict[str, Any]]]],
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Run `order` lazily on the reader thread while verifying that it yields an exact
+    permutation of the pending `(id, row)` stream (no drops, truncations, duplicates,
+    fabricated ids, or row payload substitutions). Memory stays O(buffered window), not
+    O(total dataset)."""
+    outstanding: dict[str, dict[str, Any]] = {}
+    exhausted = False
+    source_error: BaseException | None = None
+
+    def _tracked() -> Iterator[tuple[str, dict[str, Any]]]:
+        nonlocal exhausted, source_error
+        try:
+            for rid, row in pending:
+                outstanding[rid] = row
+                yield rid, row
+        except GeneratorExit:
+            raise
+        except BaseException as exc:
+            source_error = exc
+            raise
+        exhausted = True
+
+    ordered = order(_tracked())
+    for item in ordered:
+        try:
+            rid, row = item
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"pump(order=...) must yield (id, row) pairs, got {item!r}") from e
+        if not isinstance(rid, str) or rid not in outstanding:
+            raise ValueError(
+                f"pump(order=...) yielded unexpected or duplicate id {rid!r} — "
+                "order must return a permutation of the pending (id, row) pairs it received"
+            )
+        expected_row = outstanding.pop(rid)
+        if row is not expected_row:
+            raise ValueError(
+                f"pump(order=...) substituted the row payload for id {rid!r} — "
+                "order must yield each (id, row) pair unchanged"
+            )
+        yield rid, row
+
+    if source_error is not None:
+        raise source_error
+    if not exhausted:
+        try:
+            next(pending)
+        except StopIteration:
+            exhausted = True
+    if not exhausted or outstanding:
+        raise RowsLostError(
+            "pump(order=...) ended without yielding every pending row; "
+            "no completion marker was written, and a re-run resumes them"
+        )
+
+
 def pump(
     rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
@@ -217,6 +275,9 @@ def pump(
     retry_budget_s: float | None = None,
     timeouts: Mapping[str, float | Decimal | Fraction | None] | None = None,
     proxy: str | bool | None = None,
+    *,
+    order: Callable[[Iterator[tuple[str, dict[str, Any]]]], Iterable[tuple[str, dict[str, Any]]]]
+    | None = None,
 ) -> Stats:
     """Run rows through the endpoint, write the results and return Stats for this run.
 
@@ -270,6 +331,13 @@ def pump(
         included. A request's total limit is pool + write + read_timeout.
     proxy: None (default) uses the proxy the environment sets for the endpoint's host
         (HTTPS_PROXY, NO_PROXY; never for localhost); False uses none; a URL uses that proxy.
+    order: callable transforming the pending (id, row) stream after resume/dedup (skip_done)
+        and before the run starts — e.g. a tumbling-window `sort_window` for prefix-cache
+        locality or length bucketing (a recipe is in docs/guide.md). It runs lazily on the
+        reader thread, after skip_done, so resume still does one manifest scan and Stats stay
+        exact. It must yield an exact permutation of the (id, row) pairs it received: do not
+        drop, duplicate, or fabricate rows. Truncated, duplicate, unknown, or dropped rows
+        fail the run with RowsLostError/ValueError and write no completion marker.
     route: path appended to `endpoint` when to_request returns a plain dict.
     headers: extra HTTP headers merged over the default User-Agent.
     retry_errors: Parquet resume skips both successes and errors by default. True retries
@@ -316,6 +384,8 @@ def pump(
     retry_budget_s, timeouts = checked["retry_budget_s"], checked["timeouts"]
     prepare_workers, fail_fast = checked["prepare_workers"], checked["fail_fast"]
     _check_window(window, "pump()")
+    if order is not None and not callable(order):
+        raise ValueError(f"pump() requires order to be callable or None, got {order!r}")
     shard = check_shard(shard)
     select_shard = shard[1] > 1
     if select_shard:
@@ -344,6 +414,7 @@ def pump(
             timeouts,
             proxy,
             select_shard,
+            order=order,
         )
     )
 
@@ -446,6 +517,8 @@ async def _pump(
     timeouts: Mapping[str, float | None] | None = None,
     proxy: str | bool | None = None,
     select_shard: bool = False,
+    order: Callable[[Iterator[tuple[str, dict[str, Any]]]], Iterable[tuple[str, dict[str, Any]]]]
+    | None = None,
 ) -> Stats:
     stats = Stats()
     sink = as_sink(output, flush_every, schema=schema)
@@ -453,10 +526,12 @@ async def _pump(
     hdrs = {"User-Agent": USER_AGENT + (" (agent)" if agent else ""), **(extra_headers or {})}
     t0 = time.monotonic()
 
-    pending = stream(rows, id_key=id_key, id_fn=id_fn)
+    pending: Iterator[tuple[str, dict[str, Any]]] = stream(rows, id_key=id_key, id_fn=id_fn)
     if select_shard:
         pending = shard_select(pending, *shard)
     pending = skip_done(pending, sink, retry_errors=retry_errors, stats=stats)
+    if order is not None:
+        pending = _apply_order(pending, order)
 
     hooks = sink_hooks(sink)
     if hooks.begin_run is not None:

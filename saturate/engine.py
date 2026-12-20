@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from multidict import CIMultiDict  # aiohttp's case-insensitive headers (installed with it)
@@ -45,7 +46,7 @@ def probe_body(model: str | None) -> dict[str, object]:
 _HAS_MODULE = "import importlib.util, sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)"
 
 
-def _has_module(python: str, module: str) -> bool:
+def _has_module(python: str, module: str, env: Mapping[str, str] | None = None) -> bool:
     """Whether the interpreter `python` has `module` installed, asked without importing it. An
     interpreter that cannot be started, or does not answer in 30 s (a broken shim), has not."""
     try:
@@ -55,36 +56,70 @@ def _has_module(python: str, module: str) -> bool:
             capture_output=True,
             stdin=subprocess.DEVNULL,
             timeout=30,
+            env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
     return asked.returncode == 0
 
 
-def python_with(module: str) -> str:
+def python_with(
+    module: str,
+    *,
+    path: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
     """The Python to start a server that needs `module` with: this process's own if the module
     is installed there, else the first `python3` on PATH where it is. An engine image keeps its
     server in an environment of its own, and a script started with `uv run` runs in another,
     which comes first on PATH. When the module is installed nowhere, this process's own: the
-    server's import error then says so."""
-    candidates = [sys.executable]
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
+    server's import error then says so.
+
+    `path` overrides the search order: when given, the directories in `path` are searched
+    first, and this process's own interpreter is only the fallback (so a child `PATH` can
+    select another environment over this one). `env` is the environment module discovery runs
+    under, and supplies PATH when `path` is None."""
+    if path is None:
+        candidates = [sys.executable]
+        search_path = env.get("PATH", "") if env is not None else os.environ.get("PATH", "")
+    else:
+        candidates = []
+        search_path = path
+    for directory in search_path.split(os.pathsep):
+        if not directory:  # explicit empty PATH segments must not probe the current directory
+            continue
         python = shutil.which("python3", path=directory)
         if python is not None:
             candidates.append(python)
+    if path is not None:
+        candidates.append(sys.executable)
     for python in candidates:
-        if _has_module(python, module):
+        if _has_module(python, module, env=env):
             return python
     return sys.executable
 
 
 # boot templates per engine; ceiling flags live in signals.CEILING_FLAG
-def _boot(engine: str, model: str, port: int, extra: list[str]) -> list[str]:
+def _boot(
+    engine: str,
+    model: str,
+    port: int,
+    extra: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    path_override: bool = False,
+) -> list[str]:
     if engine == "vllm":
         return ["vllm", "serve", model, "--port", str(port), *extra]
     if engine == "sglang":
+        if env is None:
+            python = python_with("sglang")  # one positional arg: monkeypatch-compatible
+        elif path_override:
+            python = python_with("sglang", path=env.get("PATH", ""), env=env)
+        else:
+            python = python_with("sglang", env=env)
         return [
-            python_with("sglang"),
+            python,
             "-m",
             "sglang.launch_server",
             "--model-path",
@@ -97,6 +132,25 @@ def _boot(engine: str, model: str, port: int, extra: list[str]) -> list[str]:
     if engine == "llamacpp":
         return ["llama-server", "-m", model, "--port", str(port), "--metrics", *extra]
     raise ValueError(f"no boot template for engine {engine!r} — pass cmd= instead")
+
+
+def _check_env(env: Mapping[str, str | None] | None) -> dict[str, str | None] | None:
+    """Validate a child-only environment mapping and return an eager copy (or None). Keys are
+    non-empty strings without '=' or NUL; values are strings without NUL, or None to unset."""
+    if env is None:
+        return None
+    if not isinstance(env, Mapping):
+        raise ValueError(f"env must be a mapping of str to str | None, got {env!r}")
+    checked: dict[str, str | None] = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or key == "" or "\0" in key or "=" in key:
+            raise ValueError(f"env key must be a non-empty str without NUL or '=', got {key!r}")
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"env[{key!r}] must be a str or None, got {value!r}")
+        if isinstance(value, str) and "\0" in value:
+            raise ValueError(f"env[{key!r}] must not contain a NUL byte")
+        checked[key] = value
+    return checked
 
 
 def _check_route(name: str, route: str) -> None:
@@ -146,6 +200,7 @@ class Engine:
         ready_accept=None,
         health_route: str = "/health",
         ready_method: str = "POST",
+        env: Mapping[str, str | None] | None = None,
     ):
         self.ready_method = _check_readiness_args(
             health_route,
@@ -162,6 +217,7 @@ class Engine:
         self.health_route = health_route
         self.ready_route, self.ready_payload = ready_route, ready_payload  # workload probe
         self.ready_accept = ready_accept  # response validator, e.g. lambda r: r.status_code == 200
+        self.env: dict[str, str | None] | None = _check_env(env)  # child-only; os.environ untouched
         self.proc: subprocess.Popen | None = None
 
     @property
@@ -174,10 +230,28 @@ class Engine:
                 f"engine: port {self.port} is already in use — another server would answer "
                 "the readiness checks for this one; stop it or pass port="
             )
-        cmd = self.cmd or _boot(self.engine, self.model, self.port, self.extra_args)
+        child_env: dict[str, str] | None = None
+        if self.env is not None:
+            child_env = dict(os.environ)
+            for key, value in self.env.items():
+                if value is None:
+                    child_env.pop(key, None)
+                else:
+                    child_env[key] = value
+        cmd = self.cmd or _boot(
+            self.engine,
+            self.model,
+            self.port,
+            self.extra_args,
+            env=child_env,
+            path_override=self.env is not None and "PATH" in self.env,
+        )
         log.info(f"engine: {' '.join(cmd)}")
         # own process group; stdout=2 -> engine chatter to stderr, protecting the CONTRACT §7 stdout line
-        self.proc = subprocess.Popen(cmd, start_new_session=True, stdout=2)
+        if child_env is None:
+            self.proc = subprocess.Popen(cmd, start_new_session=True, stdout=2)
+        else:
+            self.proc = subprocess.Popen(cmd, start_new_session=True, stdout=2, env=child_env)
         try:
             trial_payload = (
                 None

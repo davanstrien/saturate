@@ -44,6 +44,10 @@ packages = ["saturate"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
+    "/uv.lock",
+    "/.github",
+    "/spikes",
+    "/docs/history",
     "/.hypothesis",
     ".DS_Store",
     "**/.DS_Store",

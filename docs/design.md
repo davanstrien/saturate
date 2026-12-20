@@ -4,7 +4,7 @@ saturate exists for one loop: **data → model → nicer data** — run every ro
 dataset (or every file in a bucket) through a model and get a dataset back. This page
 gives the high-level shape first, then how it is currently implemented. (Comparisons: [why.md](why.md) · on-disk
 format: [../CONTRACT.md](../CONTRACT.md) · benchmark numbers:
-[../spikes/RESULTS.md](../spikes/RESULTS.md).)
+[../bench/RESULTS.md](../bench/RESULTS.md).)
 
 ## The shape
 

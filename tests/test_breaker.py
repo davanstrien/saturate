@@ -8,6 +8,7 @@ import asyncio
 import gc
 import json
 import math
+import os
 import threading
 import time
 import types
@@ -1670,7 +1671,10 @@ class _BreakerStateMachine(RuleBasedStateMachine):
             self.loop.close()
 
 
-_BreakerStateMachine.TestCase.settings = settings(max_examples=80, stateful_step_count=30)
+# deep Hypothesis budget in CI's SATURATE_DEEP slow tier; the default stays fast for every PR
+_BreakerStateMachine.TestCase.settings = settings(
+    max_examples=300 if os.environ.get("SATURATE_DEEP", "") != "" else 80, stateful_step_count=30
+)
 TestBreakerStateMachine = pytest.mark.internals(pytest.mark.timeout(240)(_BreakerStateMachine.TestCase))
 
 

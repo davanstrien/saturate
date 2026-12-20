@@ -31,7 +31,7 @@ config knob, not the `request_admission` controller behind it). Precise survivin
 all external writing: *pumpjack is the only standalone client whose controller **discovers**
 capacity (throughput-primary + gauges) — DataDesigner's controller **throttles down** from a
 static cap (default 4) on 429s only, which self-hosted engines never send.* Full analysis:
-[docs/history/functional-core-proposal.md](history/functional-core-proposal.md). Their admission/transport split independently
+[docs/history/functional-core-proposal.md](https://github.com/davanstrien/saturate/blob/v0.4.0/docs/history/functional-core-proposal.md). Their admission/transport split independently
 validates the AdaptiveLimiter layering.
 
 ## Thread receipts informing the design (2026-07-27)

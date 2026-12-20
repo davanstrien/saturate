@@ -4,8 +4,8 @@ Every claim below carries a receipt: a job id, a source file and symbol, or a UR
 no receipt it does not belong here. Where an alternative genuinely wins, that is stated as an
 honest counter rather than argued away.
 
-Receipt conventions: `RESULTS.md §x` refers to `spikes/RESULTS.md` in this repo;
-`history/…` paths are in `docs/history/`; receipts marked **(internal)** cite the author's
+Receipt conventions: `RESULTS.md §x` refers to `bench/RESULTS.md` in this repo;
+`history/…` links are archived at tag `v0.4.0`; receipts marked **(internal)** cite the author's
 private measurement notes — those claims are measured but not reproducible from this repo,
 which is a weaker standard and flagged as such. External sources were read at the commits or
 dates noted (mostly 2026-07-28/29).
@@ -180,7 +180,7 @@ a client — `AdaptiveLimiter` with `slot()` / `observe()`. Dropping it into dat
 diff in `_send_request` plus a constructor swap, keeping their transport, retries, checkpointing,
 caching and metrics untouched.
 
-> Receipt: [history/functional-core-proposal.md](history/functional-core-proposal.md) §Plumb-check (verified against a local datatrove
+> Receipt: [history/functional-core-proposal.md](https://github.com/davanstrien/saturate/blob/v0.4.0/docs/history/functional-core-proposal.md) §Plumb-check (verified against a local datatrove
 > checkout); the seam itself is `saturate/core.py` (`AdaptiveLimiter`).
 
 **Honest counter.** datatrove wins whenever you need what it is: multi-stage pipelines, rollout
@@ -336,7 +336,7 @@ signal reaches the admission loop. That is structurally `AdaptiveLimiter.slot()/
 adopted their outcome-classification lesson — `observe()` takes a classified outcome, not a bare
 bool.
 
-> Receipt: [history/functional-core-proposal.md](history/functional-core-proposal.md) §NVIDIA DataDesigner; [decisions.md](decisions.md)
+> Receipt: [history/functional-core-proposal.md](https://github.com/davanstrien/saturate/blob/v0.4.0/docs/history/functional-core-proposal.md) §NVIDIA DataDesigner; [decisions.md](decisions.md)
 > §Prior-art correction 2026-07-28.
 
 ---
@@ -531,7 +531,7 @@ any sink satisfying it gets resume. `FileSink` is the second blessed implementat
 row named by id, the filesystem is the manifest, overwrites are idempotent. Non-resumable IO is
 the same protocol with an empty `existing_ids()`.
 
-> Receipt: [history/functional-core-proposal.md](history/functional-core-proposal.md) open choice #0 (settled); `saturate/file_sink.py` (`FileSink`, re-exported from `saturate.sink`) and `saturate/sink.py` (`ParquetSink.existing_ids`, `read_output`).
+> Receipt: [history/functional-core-proposal.md](https://github.com/davanstrien/saturate/blob/v0.4.0/docs/history/functional-core-proposal.md) open choice #0 (settled); `saturate/file_sink.py` (`FileSink`, re-exported from `saturate.sink`) and `saturate/sink.py` (`ParquetSink.existing_ids`, `read_output`).
 
 **Honest trade, stated in the code's own docs.** `FileSink` writes no file for a failed row, so
 there is no error record and failures simply retry next run. That is a real loss of the
@@ -571,7 +571,7 @@ scheduler, no graph, no `.compute()`. Persistence points are the composition bou
 `drain()` buys crash-safety and resume for its stage; in-memory chaining is allowed and
 documented as trading away crash granularity.
 
-> Receipt: [history/functional-core-proposal.md](history/functional-core-proposal.md) §Rules — "itertools, not dask.bag"; `README.md`
+> Receipt: [history/functional-core-proposal.md](https://github.com/davanstrien/saturate/blob/v0.4.0/docs/history/functional-core-proposal.md) §Rules — "itertools, not dask.bag"; `README.md`
 > §The composable layer.
 
 **Honest counter.** If you have a genuine DAG — heterogeneous CPU and GPU stages, fan-in,

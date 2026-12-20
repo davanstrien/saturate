@@ -1672,10 +1672,11 @@ class _BreakerStateMachine(RuleBasedStateMachine):
 
 
 # deep Hypothesis budget in CI's SATURATE_DEEP slow tier; the default stays fast for every PR
-_BreakerStateMachine.TestCase.settings = settings(
-    max_examples=300 if os.environ.get("SATURATE_DEEP", "") != "" else 80, stateful_step_count=30
+_DEEP = os.environ.get("SATURATE_DEEP", "") != ""
+_BreakerStateMachine.TestCase.settings = settings(max_examples=300 if _DEEP else 80, stateful_step_count=30)
+TestBreakerStateMachine = pytest.mark.internals(
+    pytest.mark.timeout(1800 if _DEEP else 240)(_BreakerStateMachine.TestCase)
 )
-TestBreakerStateMachine = pytest.mark.internals(pytest.mark.timeout(240)(_BreakerStateMachine.TestCase))
 
 
 @pytest.mark.internals

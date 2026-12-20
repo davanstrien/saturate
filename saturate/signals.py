@@ -31,20 +31,23 @@ import logging
 import math
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple, Protocol, TypedDict, cast
+from urllib.parse import urlsplit
 
 from saturate.http import HttpClient, Timeouts, TransportError, server_root
 
 log = logging.getLogger(__name__)
 
 # the gauges' fields, and how the values of a field's series (one per engine or label set)
-# combine. "sum": a count, summed as an int. "last": a ratio gauge, where the last line wins
-# if several label sets publish it. "series": kept per label set under the metric's `key`, for
-# HttpScrape to difference series by series.
+# combine. "sum": a count, summed as an int. "max": the hottest finite series (a multi-rank
+# or data-parallel exporter publishes one per rank; the last line would hide a saturated
+# rank). "last": a ratio gauge, where the last line wins if several label sets publish it.
+# "series": kept per label set under the metric's `key`, for HttpScrape to difference series
+# by series.
 FIELDS: dict[str, str] = {
     "waiting": "sum",
     "running": "sum",
     "preempts": "sum",
-    "kv": "last",
+    "kv": "max",
     "hits": "last",
     "prefix_counts": "series",
 }
@@ -53,12 +56,12 @@ FIELDS: dict[str, str] = {
 class Gauges(TypedDict, total=False):
     """One reading of an engine's gauges. A key that is absent or None is a gauge the engine
     does not publish (TEI has none the controller reads); FIELDS says how the series of
-    each one combine."""
+    each one combine (`kv` is the hottest finite series reported: max over ranks)."""
 
     waiting: int | None  # requests queued in the engine
     running: int | None  # requests the engine is working on
     preempts: int | None  # cumulative preemptions (SGLang: retractions)
-    kv: float | None  # KV-cache use, 0 to 1
+    kv: float | None  # KV-cache use, 0 to 1: the hottest reported rank (max over finite series)
     hits: float | None  # prefix-cache hit rate, 0 to 1
     prefix_counts: dict[str, dict[str, float]] | None  # vLLM's counters: label set -> {queries, hits}
     dialect: str | None  # the engine whose metric names matched
@@ -194,10 +197,11 @@ METRICS_FLAG = {
 def parse_gauges(text: str) -> Gauges | None:
     """Extract waiting/running/kv/hits/preempts + dialect from a /metrics body, as METRICS
     says. `preempts` is the engine's cumulative preemption count (SGLang: retractions), summed
-    over its series. `prefix_counts` is vLLM's cumulative prefix-cache token counts per series
-    (label set -> {"queries": n, "hits": n}): vLLM publishes no hit-rate gauge, so HttpScrape
-    derives `hits` from two readings, series by series, so that one engine's reset is not
-    hidden in a sum. None when no line is a known metric."""
+    over its series. `kv` is the hottest finite series (`_samples` drops NaN and Inf, so they
+    never poison the max). `prefix_counts` is vLLM's cumulative prefix-cache token counts per
+    series (label set -> {"queries": n, "hits": n}): vLLM publishes no hit-rate gauge, so
+    HttpScrape derives `hits` from two readings, series by series, so that one engine's reset
+    is not hidden in a sum. None when no line is a known metric."""
     out: dict[str, Any] = {field: None for field in FIELDS} | {"dialect": None}
     seen = False
     for name, labels, value in _samples(text):
@@ -211,6 +215,8 @@ def parse_gauges(text: str) -> Gauges | None:
         combine = FIELDS[metric.field]
         if combine == "sum":
             out[metric.field] = (out[metric.field] or 0) + int(value)
+        elif combine == "max":
+            out[metric.field] = value if out[metric.field] is None else max(out[metric.field], value)
         elif combine == "last":
             out[metric.field] = value
         else:
@@ -420,8 +426,9 @@ def tei_inputs(route: str, body: object) -> int:
     one per request, and TEI rejects the whole request with a 429 when one is missing
     (router/src/http/server.rs; seen on a live 1.9.4). An input list is under `input`
     (/embeddings), `inputs` (/embed, /predict) or `texts` (/rerank); a list of token ids is one
-    text, and so is one /predict pair `["query", "text"]`. Not covered: /similarity and the
-    Vertex route, which count as one."""
+    text, and so is one /predict pair `["query", "text"]` (the route may carry a query string
+    or fragment, as in `/predict?truncate=true`). Not covered: /similarity and the Vertex
+    route, which count as one."""
     if not isinstance(body, dict):
         return 1
     for key in ("input", "inputs", "texts"):
@@ -431,7 +438,7 @@ def tei_inputs(route: str, body: object) -> int:
         if all(type(item) is int for item in value):
             return 1  # token ids
         if (
-            route.rstrip("/").endswith("/predict")
+            urlsplit(route).path.rstrip("/").endswith("/predict")
             and len(value) == 2
             and all(isinstance(v, str) for v in value)
         ):

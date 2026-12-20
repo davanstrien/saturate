@@ -169,12 +169,13 @@ def rows_for(rows_per_s: float, seconds: float, minimum: int) -> int:
 # probe names. saturate has no vLLM probe source, so vLLM must name None: a new source changes
 # this table too. capacity: the requests it runs at once, as reported (True: any number; the
 # numbers are the --max-running-requests and --parallel flags in jobs_live.sh). gauges: the
-# telemetry fields a tick must carry at least once.
+# telemetry fields a tick must carry at least once. An engine with no waiting/running gauges
+# (TEI) is checked for load in the ticks instead (inflight or ok above zero).
 EXPECT = {
     "vllm": {"probe": None, "capacity": None, "gauges": ("waiting", "running", "kv", "hits")},
     "sglang": {"probe": "sglang", "capacity": 256, "gauges": ("waiting", "running", "kv")},
     "llamacpp": {"probe": "llamacpp", "capacity": 8, "gauges": ("waiting", "running")},
-    "tei": {"probe": "tei", "capacity": True, "gauges": ("waiting",)},
+    "tei": {"probe": "tei", "capacity": True, "gauges": ()},
 }
 
 
@@ -216,6 +217,30 @@ def capacity_matches(reported: int | None, expected: int | bool | None) -> bool:
     return reported == expected
 
 
+def tick_failures(engine: str, ticks: list[dict]) -> tuple[dict[str, bool], dict[str, int | None], list[str]]:
+    """The EXPECT gauge and load checks on a run's telemetry ticks: which gauges were seen,
+    the peaks of `waiting` and `running`, and the failure lines. An engine whose expected
+    gauges include neither `waiting` nor `running` (TEI) is checked for work in the ticks
+    instead: some tick saw requests in flight or rows complete."""
+    fields = ("waiting", "running", "kv", "hits")
+    seen = {field: any(t.get(field) is not None for t in ticks) for field in fields}
+    peak = {}
+    for field in ("waiting", "running"):
+        values = [t[field] for t in ticks if t.get(field) is not None]
+        peak[field] = max(values, default=None)
+    expect = EXPECT[engine]
+    failures = []
+    for field in expect["gauges"]:
+        if not seen[field]:
+            failures.append(f"no tick carried {field}")
+    if any(field in expect["gauges"] for field in ("waiting", "running")):
+        if not any(value for value in peak.values()):
+            failures.append(f"no tick saw load (peak waiting and running: {peak})")
+    elif not any((t.get("inflight") or 0) > 0 or (t.get("ok") or 0) > 0 for t in ticks):
+        failures.append("no tick saw load (no tick with inflight or ok above zero)")
+    return seen, peak, failures
+
+
 def signals_check(args, out: str, rows: int) -> None:
     """The probe, one scrape, and the gauges in a loaded run's telemetry, against EXPECT."""
     t0 = time.time()
@@ -226,25 +251,15 @@ def signals_check(args, out: str, rows: int) -> None:
     loaded = loaded and proc.poll() is None  # the run outlasted the probe and the scrape
     result = finish(proc)
     ticks = telemetry_ticks(out)
-    fields = ("waiting", "running", "kv", "hits")
-    seen = {field: any(t.get(field) is not None for t in ticks) for field in fields}
-    peak = {}
-    for field in ("waiting", "running"):
-        values = [t[field] for t in ticks if t.get(field) is not None]
-        peak[field] = max(values, default=None)
+    seen, peak, tick_failed = tick_failures(args.engine, ticks)
     expect = EXPECT[args.engine]
-    failures = []
+    failures = list(tick_failed)
     if found["probe_engine"] != expect["probe"]:
         failures.append(f"probe named {found['probe_engine']}, expected {expect['probe']}")
     if not capacity_matches(found["capacity"], expect["capacity"]):
         failures.append(f"capacity {found['capacity']}, expected {expect['capacity']}")
     if found["dialect"] != args.engine:
         failures.append(f"scrape dialect {found['dialect']}, expected {args.engine}")
-    for field in expect["gauges"]:
-        if not seen[field]:
-            failures.append(f"no tick carried {field}")
-    if not any(value for value in peak.values()):
-        failures.append(f"no tick saw load (peak waiting and running: {peak})")
     if result.get("exit") != 0:
         failures.append(f"run exited {result.get('exit')}")
     ok, failed = result.get("rows_processed"), result.get("rows_failed")

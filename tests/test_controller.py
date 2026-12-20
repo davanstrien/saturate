@@ -409,10 +409,58 @@ def test_cold_start_neither_grows_nor_stalls():
 
 
 def test_no_trial_on_a_zero_reading():
-    """Completions arriving with zero tokens delivered give no basis for a trial."""
+    """No rows completing (rows_s == 0) gives no basis for a trial: hold:ack until completions
+    arrive. Explicit zero tokens on successful rows is judged on rows/s instead (see below)."""
+    from saturate.controller import Reading
+
+    assert Reading(tok_s=0.0, rows_s=0.0).nothing is True
+    assert Reading(tok_s=None, rows_s=0.0).nothing is True
+    assert Reading(tok_s=0.0, rows_s=32.0).nothing is False
     ctrl = Auto(target_waiting=8, initial=16, step=STEP)
-    traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=0.0)] * 10)
-    assert traj == [16] * 10 and set(reasons) == {"hold:ack"}, (traj, reasons)
+    traj, reasons = drive(ctrl, 16, [healthy(16, successes=0, tok_s=0.0)] * 2)
+    assert traj == [16, 16] and reasons == ["hold:ack", "hold:ack"], (traj, reasons)
+
+
+def test_zero_token_successes_judge_trials_by_rows_per_second():
+    """An endpoint reporting explicit 0 tokens on successful rows still delivers rows: a 0 -> 0
+    token comparison falls back to rows/s, so trials open and are kept or reverted on rows/s
+    instead of freezing at hold:ack."""
+    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=0.0)] * 2)
+    assert (traj[-1], reasons[-1]) == (32, "trial:up") and isinstance(ctrl.state.phase, Trial)
+    assert ctrl.state.phase.ref.rows_s == 32.0 and ctrl.state.phase.ref.tok_s == 0.0
+    # 32 rows/s at both windows (64 successes per 2 s tick): flat rows/s reverts after settling
+    traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=0.0, successes=64)] * 3)
+    assert traj == [32, 32, 16] and reasons == ["hold:ack", "hold:ack", "revert"], (traj, reasons)
+
+    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=0.0)] * 2)
+    assert (traj[-1], reasons[-1]) == (32, "trial:up")
+    # rows/s doubles at the trial window (128 successes per 2 s tick): kept
+    traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=0.0)] * 2)
+    assert (traj[-1], reasons[-1]) == (32, "hold:kept"), (traj, reasons)
+
+
+def test_zero_then_positive_tokens_are_compared_by_rows_per_second():
+    """The reference reported 0 tokens and the trial reports positive tokens with the same
+    rows/s: comparing tokens would give inf (a false gain), so the trial is judged on rows/s
+    and reverted."""
+    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=0.0)] * 2)
+    assert (traj[-1], reasons[-1]) == (32, "trial:up")
+    traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=1000.0, successes=64)] * 3)
+    assert traj[-1] == 16 and reasons[-1] == "revert" and "hold:kept" not in reasons, (traj, reasons)
+
+
+def test_positive_then_zero_tokens_are_compared_by_rows_per_second():
+    """The reference reported positive tokens and the trial reports 0 tokens while rows/s
+    doubles: comparing tokens would give 0 (a false loss), so the trial is judged on rows/s
+    and kept."""
+    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=1600.0)] * 2)
+    assert (traj[-1], reasons[-1]) == (32, "trial:up")
+    traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=0.0)] * 2)
+    assert (traj[-1], reasons[-1]) == (32, "hold:kept"), (traj, reasons)
 
 
 def test_no_trial_while_the_window_is_silent():

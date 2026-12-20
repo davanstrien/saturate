@@ -6,7 +6,49 @@ All notable changes to saturate are listed here. The format follows
 
 saturate is experimental. Before 1.0, any minor release (0.x) can change the API, the
 defaults or the output layout, often with no deprecation period. Pin an exact version
-(for example `saturate==0.4.0`) if you depend on current behaviour.
+(for example `saturate==0.4.1`) if you depend on current behaviour.
+
+## [0.4.1] - 2026-12-20
+
+Corrective patch release with measurement, validation, documentation, and packaging fixes
+(no breaking changes).
+
+### Fixed
+
+- **TEI `/predict` query-string permit counting & live-check oracle:** `tei_inputs()` now
+  strips `#fragment` and `?query` literally before matching `/predict` (handling
+  `/predict?truncate=true`, `/predict/?…`, and `//predict`), and `bench/live_checks.py`
+  aligns TEI expectations with `signals.py` omitting `te_queue_size` (#177).
+- **Explicit zero-token search freeze:** `Reading.nothing` now checks `rows_s == 0`, and
+  `Reading.ratio()` compares `tok_s` only when both readings have positive token throughput
+  (falling back to `rows_s` when tokens are absent or explicit `0`) (#177).
+- **Multi-series KV aggregation & rank correlation:** `parse_gauges()` now aggregates finite
+  `kv` series with `max` instead of exporter line order, and correlates direct `hits` gauges
+  to the hottest `kv` rank(s) using canonicalized Prometheus label sets (immune to label
+  reordering, spacing, trailing commas, and ties; never borrowing a cooler rank's hit rate)
+  (#177).
+- **Direct-API config validation parity:** `Fixed` (`self.n: int`), `AdaptiveClient`
+  (rejecting invalid `signal_source` before network work and matching `pump()` duration and
+  budget checks), and `through()` (`prepare_workers`, `backlog`, whole-integer `fail_fast`
+  preserving `<= 0` disable semantics) now share `settings.py` validation; `pump()` validates
+  `window` before creating output directories or repositories (#178).
+- **Single-conversion row ID validation:** `stream()`, `dataset_rows()`, and `bucket_rows()`
+  now call `str(id_)` once and emit the exact validated string, backed by Hypothesis
+  properties for `shard_of` and `content_id` (#178).
+
+### Changed
+
+- **Truthful cancellation, failure & flush docs:** aligned docstrings and docs
+  (`pipeline.py`, `writer.py`, `transport.py`, `sink.py`, `__init__.py`, `docs/pipeline.md`,
+  `docs/why.md`, `docs/design.md`) with actual held-error sink handoff, `_END` sentinel
+  draining, `FatalTransportError` causes, `flush_interval_s=0` behavior, best-effort
+  stats/telemetry writes, zero-token fallback, and vLLM's opt-in queue caps (#177, #178).
+- **Repository hygiene, slim sdist & CI deep tier:** moved `spikes/RESULTS.md` to
+  `bench/RESULTS.md`, removed archived `spikes/*.py` scripts and `docs/history/` drafts
+  (preserved at tag `v0.4.0`), slimmed the Hatch source distribution (`707 KB` → `481 KB`
+  while keeping tests, benchmarks, and examples runnable), stabilized the prepare-offload
+  and flush-interval timing tests, and wired the Parquet crash/resume machine, Breaker state
+  machine, and retry property suite into the `slow` (`SATURATE_DEEP=1`) CI job (#178, #179).
 
 ## [0.4.0] - 2026-12-20
 
@@ -684,5 +726,6 @@ what to do.
 - The `LOOP-BOUND` hint no longer names sink writes or `flush_every`: sink writes run on
   the writer thread (#84).
 
-[Unreleased]: https://github.com/davanstrien/saturate/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/davanstrien/saturate/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/davanstrien/saturate/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/davanstrien/saturate/compare/v0.3.7...v0.4.0

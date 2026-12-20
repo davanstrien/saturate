@@ -619,6 +619,7 @@ async def call_endpoint(
     pressured = False
     sent_once = False
     first_error: str | None = None
+    last_trial_error: str | None = None
     errors: list[str] = []
     last_kind = "retry budget exhausted"
 
@@ -627,11 +628,11 @@ async def call_endpoint(
 
     def fail_out() -> tuple[None, Failure]:
         breaker.check_alive()  # terminal breaker death dominates every row-failure exit
-        chain = (
-            [first_error, *errors]
-            if first_error is not None and (not errors or errors[0] != first_error)
-            else errors
-        )
+        chain = list(errors)
+        if first_error is not None and (not chain or chain[0] != first_error):
+            chain.insert(0, first_error)
+        if last_trial_error is not None and (not chain or chain[-1] != last_trial_error):
+            chain.append(last_trial_error)
         return None, Failure(last_kind if chain else "retry budget exhausted", _row_error(chain))
 
     def excessive_retry_after(result: Outcome, *, is_trial: bool = False) -> str | None:
@@ -749,14 +750,17 @@ async def call_endpoint(
                         )
                     if bad_ra is not None:
                         errors.append(bad_ra)
+                        last_trial_error = None
                         last_kind = result.kind
                         return fail_out()
                     if not RETRY_ACTIVE or budget <= 0:
                         errors.append(result.error)
+                        last_trial_error = None
                         last_kind = result.kind
                         return fail_out()
                     if first_error is None and not errors:
                         first_error = result.error
+                    last_trial_error = result.error
                     last_kind = result.kind
                     if breaker.probe_interval == 0:
                         await asyncio.sleep(0)  # yield point so synchronous stubs cannot starve others
@@ -765,6 +769,7 @@ async def call_endpoint(
                 slot.succeeded()  # non-breaker 3xx/4xx/429 confirms server is alive -> closes circuit
 
         errors.append(result.error)
+        last_trial_error = None
         last_kind = result.kind
         attempt += 1
         if not result.retry or attempt == 5 or not _resendable(req) or not RETRY_ACTIVE:

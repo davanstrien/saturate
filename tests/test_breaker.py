@@ -519,6 +519,53 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
         assert ho_posts == 1 and sum(a.retry for a in ho_attempts) == 0
         assert b_ho.is_open and b_ho._outage is not None and b_ho._outage.owner is None
 
+        # A2c2: Closed HTTP 500 (trips threshold=1) -> half-open trial HTTP 503 -> scheduling-gap
+        # row-budget expiry must return kind "http 503" AND a 503 diagnostic naming the initial 500.
+        now = 0.0
+        mix_posts = 0
+        mix_attempts: list[Attempt] = []
+
+        class _Closed500ThenTrial503:
+            timeouts = Timeouts()
+
+            async def post(self, url, json=None, **kw):
+                nonlocal mix_posts
+                mix_posts += 1
+                if mix_posts == 1:
+                    return Reply(500, {}, b"boom500")
+                if mix_posts == 2:
+                    return Reply(503, {}, b"down503")
+                return Reply(200, {}, b'{"ok": true}')
+
+        b_mix = Breaker(threshold=1, probe_interval=0.0, max_open_s=10.0)
+        trial1_owner: object | None = None
+        t_mix = asyncio.create_task(
+            call_endpoint(
+                cast(HttpClient, _Closed500ThenTrial503()),
+                "http://x",
+                make_json_request("/r", {}),
+                b_mix,
+                mix_attempts.append,
+                budget_s=1.0,
+            )
+        )
+        for _ in range(30):
+            await asyncio.sleep(0)
+            cur_owner = b_mix._outage.owner if b_mix._outage is not None else None
+            if mix_posts >= 1 and trial1_owner is None and cur_owner is not None:
+                trial1_owner = cur_owner
+            elif mix_posts == 2 and cur_owner is not None and cur_owner is not trial1_owner:
+                break
+        assert mix_posts == 2 and b_mix._outage is not None
+        assert b_mix._outage.owner is not None and b_mix._outage.owner is not trial1_owner
+        now = 5.0  # past row budget_s=1.0, still before outage max_open_s=10.0
+        resp_mix, fail_mix = await t_mix
+        assert resp_mix is None and fail_mix is not None
+        assert fail_mix.kind == "http 503"
+        assert fail_mix.message.startswith("http 503") and "first attempt: http 500" in fail_mix.message
+        assert mix_posts == 2 and sum(a.retry for a in mix_attempts) == 1
+        assert b_mix.is_open and b_mix._outage is not None and b_mix._outage.owner is None
+
         # A2d: Under Python 3.12+ eager_task_factory, shrinking cap inside before_send must not
         # leave an abandoned retry timer scheduled after _send() returns.
         if hasattr(asyncio, "eager_task_factory"):

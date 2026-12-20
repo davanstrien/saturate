@@ -3,6 +3,7 @@ the full composition — stream -> skip_done -> AdaptiveClient (retry ladder, br
 metrics scrape, adaptive window) -> drain -> the storage CONTRACT on disk."""
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.transport
-from saturate import Auto, FatalTransportError, Fixed, Stats, existing_ids, pump, read_output
+from saturate import Auto, FatalTransportError, Fixed, RowsLostError, Stats, existing_ids, pump, read_output
 from saturate.source import content_id
 from saturate.telemetry import Tick, tick_record
 from saturate.transport import Breaker
@@ -172,6 +173,300 @@ def test_pump_resume_is_exact(stub, tmp_path):
     assert (second.rows_processed, second.rows_failed) == (50, 0)
     assert stub.requests == 150  # not one durable row was re-paid
     assert len(dict(read_output(str(tmp_path)))) == 150
+
+
+def test_order_reorders_after_skip_done_with_one_existing_ids_call_and_exact_stats(
+    stub, tmp_path, monkeypatch
+):
+    from saturate.sink import ParquetSink
+
+    calls = 0
+    real_existing_ids = ParquetSink.existing_ids
+
+    def counting_existing_ids(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_existing_ids(self, *args, **kwargs)
+
+    monkeypatch.setattr(ParquetSink, "existing_ids", counting_existing_ids)
+    dispatched: list[str] = []
+
+    def record_status(request):
+        dispatched.append(request["messages"][0]["content"])
+        return 200
+
+    stub.status_for = record_status
+
+    def order(pending):
+        batch = []
+        for item in pending:
+            batch.append(item)
+            if len(batch) == 4:
+                yield from sorted(batch, key=lambda pair: pair[1]["text"], reverse=True)
+                batch.clear()
+        yield from sorted(batch, key=lambda pair: pair[1]["text"], reverse=True)
+
+    stats = pump(
+        rows(10),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=str(tmp_path),
+        window=Fixed(1),
+        order=order,
+    )
+
+    expected = []
+    for start in range(0, 10, 4):
+        expected.extend(sorted((f"row {i}" for i in range(start, min(start + 4, 10))), reverse=True))
+    assert dispatched == expected
+    assert calls == 1
+    assert (stats.rows_total, stats.rows_done_prior, stats.rows_deduped) == (10, 0, 0)
+    assert (stats.rows_processed, stats.rows_failed) == (10, 0)
+
+
+def test_order_is_not_given_already_done_rows_on_resume(stub, tmp_path):
+    first = pump(rows(5), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(2))
+    assert first.rows_processed == 5
+    seen: list[str] = []
+
+    def order(pending):
+        for item in pending:
+            seen.append(item[1]["text"])
+            yield item
+
+    second = pump(
+        rows(10),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=str(tmp_path),
+        window=Fixed(2),
+        order=order,
+    )
+    assert seen == [f"row {i}" for i in range(5, 10)]
+    assert (second.rows_total, second.rows_done_prior, second.rows_processed) == (10, 5, 5)
+    assert stub.requests == 10
+
+
+def test_order_dropping_a_row_raises_rows_lost_and_writes_no_marker(stub, tmp_path):
+    def drop_one(pending):
+        items = list(pending)
+        yield from items[:-1]
+
+    with pytest.raises(RowsLostError, match="ended without yielding every pending row"):
+        pump(
+            rows(5),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=str(tmp_path),
+            window=Fixed(2),
+            order=drop_one,
+        )
+    assert not (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
+    assert stub.requests == 4
+
+
+def test_order_truncating_with_islice_raises_rows_lost_and_writes_no_marker(stub, tmp_path):
+    with pytest.raises(RowsLostError, match="ended without yielding every pending row"):
+        pump(
+            rows(5),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=str(tmp_path),
+            window=Fixed(2),
+            order=lambda pending: itertools.islice(pending, 2),
+        )
+    assert not (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
+
+
+def test_order_returning_nothing_with_pending_rows_raises_rows_lost_and_writes_no_marker(stub, tmp_path):
+    with pytest.raises(RowsLostError, match="ended without yielding every pending row"):
+        pump(
+            rows(5),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=str(tmp_path),
+            window=Fixed(2),
+            order=lambda pending: [],
+        )
+    assert not (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
+    assert stub.requests == 0
+
+
+def test_order_returning_nothing_with_no_pending_rows_completes_cleanly(stub, tmp_path):
+    empty = pump(
+        rows(0),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=str(tmp_path / "empty"),
+        window=Fixed(2),
+        order=lambda pending: [],
+    )
+    assert (empty.rows_total, empty.rows_processed, empty.rows_failed) == (0, 0, 0)
+    assert (tmp_path / "empty" / "__saturate" / "completions" / "shard-0.done").exists()
+
+    out = tmp_path / "resumed"
+    pump(rows(5), to_request, parse, endpoint=stub.endpoint, output=str(out), window=Fixed(2))
+    resumed = pump(
+        rows(5),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=str(out),
+        window=Fixed(2),
+        order=lambda pending: [],
+    )
+    assert (resumed.rows_total, resumed.rows_done_prior, resumed.rows_processed) == (5, 5, 0)
+    assert stub.requests == 5
+
+
+def test_order_duplicating_an_id_raises_value_error_before_dispatch_and_writes_no_marker(stub, tmp_path):
+    dispatched: list[str] = []
+
+    def record_status(request):
+        dispatched.append(request["messages"][0]["content"])
+        return 200
+
+    stub.status_for = record_status
+
+    def duplicate(pending):
+        first, _ = list(pending)
+        yield first
+        yield first
+
+    with pytest.raises(ValueError, match="unexpected or duplicate id"):
+        pump(
+            rows(2),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=str(tmp_path),
+            window=Fixed(1),
+            order=duplicate,
+        )
+    assert dispatched in ([], ["row 0"])
+    assert not (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
+
+
+def test_order_fabricating_an_id_raises_value_error_before_dispatch_and_writes_no_marker(stub, tmp_path):
+    def fabricate(pending):
+        list(pending)
+        yield ("FAKE", {"text": "x"})
+
+    with pytest.raises(ValueError, match="unexpected or duplicate id"):
+        pump(
+            rows(5),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=str(tmp_path),
+            window=Fixed(2),
+            order=fabricate,
+        )
+    assert stub.requests == 0
+    assert not (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
+
+
+def test_order_substituting_row_payload_raises_value_error_and_writes_no_marker(stub, tmp_path):
+    def swap_payloads(pending):
+        (id_a, _row_a), (id_b, row_b) = list(pending)
+        yield (id_a, row_b)
+        yield (id_b, row_b)
+
+    with pytest.raises(ValueError, match="substituted the row payload"):
+        pump(
+            rows(2),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=str(tmp_path),
+            window=Fixed(2),
+            order=swap_payloads,
+        )
+    assert stub.requests == 0
+    assert not (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
+
+
+def test_order_swallowing_source_exception_still_fails_without_writing_marker(stub, tmp_path):
+    def failing_rows():
+        yield {"id": "a", "text": "row 0"}
+        raise ValueError("source blew up")
+
+    def swallow_source_error(pending):
+        try:
+            yield from pending
+        except ValueError:
+            return
+
+    with pytest.raises(ValueError, match="source blew up"):
+        pump(
+            failing_rows(),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=str(tmp_path),
+            window=Fixed(2),
+            id_key="id",
+            order=swallow_source_error,
+        )
+    assert not (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
+
+
+def test_order_runs_eager_transforms_on_the_reader_thread(stub, tmp_path):
+    loop_thread = threading.get_ident()
+    source_threads: list[int] = []
+    order_threads: list[int] = []
+
+    def tracked_rows():
+        for row in rows(5):
+            source_threads.append(threading.get_ident())
+            yield row
+
+    def eager_order(pending):
+        order_threads.append(threading.get_ident())
+        first = next(pending)
+        order_threads.append(threading.get_ident())
+
+        def rest():
+            for item in pending:
+                order_threads.append(threading.get_ident())
+                yield item
+
+        return itertools.chain([first], rest())
+
+    stats = pump(
+        tracked_rows(),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=str(tmp_path),
+        window=Fixed(2),
+        order=eager_order,
+    )
+    assert stats.rows_processed == 5
+    assert len(source_threads) == 5
+    (reader_thread,) = set(source_threads)
+    assert reader_thread != loop_thread
+    assert set(order_threads) == {reader_thread}
+
+
+def test_non_callable_order_raises_before_creating_output(tmp_path):
+    out = tmp_path / "never-created"
+    with pytest.raises(ValueError, match="order to be callable or None"):
+        pump(
+            rows(1),
+            to_request,
+            parse,
+            endpoint="http://127.0.0.1:9",
+            output=str(out),
+            order=123,  # ty: ignore[invalid-argument-type]
+        )
+    assert not out.exists()
 
 
 def test_error_rows_and_heal(stub, tmp_path):

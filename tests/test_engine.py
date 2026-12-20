@@ -6,6 +6,7 @@ not only the leader."""
 import os
 import socket
 import sys
+from typing import Any
 
 import pytest
 
@@ -215,6 +216,168 @@ def test_python_with_falls_back_to_this_python(tmp_path, monkeypatch):
     _fake_python(tmp_path / "script-env", has_module=False)
     monkeypatch.setenv("PATH", str(tmp_path / "script-env"))
     assert python_with("no_such_module_here") == sys.executable
+
+
+def test_engine_rejects_invalid_env():
+    bad_envs: list[tuple[Any, str]] = [
+        (["FOO=1"], "mapping"),
+        ("FOO=1", "mapping"),
+        ({"": "x"}, "key"),
+        ({"A=B": "x"}, "key"),
+        ({"A\0B": "x"}, "key"),
+        ({"A": 123}, "str or None"),
+        ({"A": b"bytes"}, "str or None"),
+        ({"A": "x\0y"}, "NUL"),
+    ]
+    for env, match in bad_envs:
+        with pytest.raises(ValueError, match=match):
+            Engine(model="x", cmd=["true"], env=env)
+
+
+def test_engine_env_is_child_only_copied_eagerly_and_default_omits_env(monkeypatch):
+    import saturate.engine as engmod
+
+    captured: list[dict] = []
+
+    class DummyProc:
+        pid = 12345
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        captured.append({"cmd": cmd, **kwargs})
+        return DummyProc()
+
+    monkeypatch.setattr(engmod, "_port_in_use", lambda port: False)
+    monkeypatch.setattr(engmod.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(engmod, "wait_for_health", lambda *a, **k: None)
+    monkeypatch.setenv("FOO", "parent")
+    monkeypatch.setenv("UNSET_ME", "parent-value")
+
+    env = {"FOO": "bar", "UNSET_ME": None}
+    eng = Engine(model="x", cmd=["true"], port=59991, env=env)
+    env["FOO"] = "mutated-after-init"
+    eng.__enter__()
+
+    child_env = captured[-1]["env"]
+    assert child_env["FOO"] == "bar"
+    assert "UNSET_ME" not in child_env
+    assert "PATH" in child_env  # the rest of os.environ is inherited
+    assert os.environ["FOO"] == "parent"
+    assert os.environ["UNSET_ME"] == "parent-value"
+
+    eng_none = Engine(model="x", cmd=["true"], port=59991)
+    eng_none.__enter__()
+    assert "env" not in captured[-1]  # env=None leaves Popen's default environment inheritance
+
+
+def test_python_with_explicit_path_searches_path_first_and_ignores_empty_segments(tmp_path, monkeypatch):
+    from saturate.engine import python_with
+
+    _fake_python(tmp_path / "wrong-env", has_module=False)
+    override = _fake_python(tmp_path / "override-env", has_module=True)
+    wrong_dir = tmp_path / "wrong-env"
+    assert python_with("no_such_module_here", path=str(wrong_dir)) == sys.executable
+    # an explicit path overrides sys.executable even when sys.executable has the module
+    assert python_with("json", path=str(tmp_path / "override-env")) == override
+
+    cwd = tmp_path / "cwd"
+    _fake_python(cwd, has_module=True)
+    monkeypatch.chdir(cwd)
+    assert python_with("no_such_module_here", path="") == sys.executable
+    assert python_with("no_such_module_here", path=os.pathsep) == sys.executable
+
+
+def test_python_with_passes_env_to_the_module_check(tmp_path, monkeypatch):
+    import saturate.engine as engine
+
+    fake = _fake_python(tmp_path / "env-python", has_module=True)
+    seen: list[tuple[str, dict | None]] = []
+    real = engine._has_module
+
+    def recording(python, module, env=None):
+        seen.append((python, dict(env) if env is not None else None))
+        return real(python, module, env=env)
+
+    monkeypatch.setattr(engine, "_has_module", recording)
+    env = {"PATH": str(tmp_path / "env-python")}
+    assert engine.python_with("no_such_module_here", env=env) == fake
+    assert seen[-1] == (fake, env) and all(e == env for _, e in seen)
+
+
+def test_has_module_env_reaches_the_check(tmp_path):
+    import saturate.engine as engine
+
+    (tmp_path / "saturate_env_probe_mod.py").write_text("x = 1\n")
+    assert not engine._has_module(sys.executable, "saturate_env_probe_mod")
+    assert engine._has_module(
+        sys.executable, "saturate_env_probe_mod", env={**os.environ, "PYTHONPATH": str(tmp_path)}
+    )
+
+
+def test_engine_sglang_boot_respects_child_path(tmp_path, monkeypatch):
+    import saturate.engine as engmod
+
+    image_python = _fake_python(tmp_path / "image-env", has_module=True)
+    monkeypatch.setattr(engmod, "_port_in_use", lambda port: False)
+    monkeypatch.setattr(engmod, "wait_for_health", lambda *a, **k: None)
+
+    eng = Engine(
+        model="org/model",
+        engine="sglang",
+        port=59992,
+        env={"PATH": str(tmp_path / "image-env")},
+    )
+    with eng:
+        assert eng.proc is not None
+        args = eng.proc.args
+        assert isinstance(args, list)
+        assert args[:3] == [image_python, "-m", "sglang.launch_server"]
+
+
+def test_engine_env_real_subprocess_resolves_from_child_path_and_receives_child_env(tmp_path, monkeypatch):
+    import shlex
+    import time
+
+    import saturate.engine as engmod
+
+    out_file = tmp_path / "child-env.txt"
+    srv = tmp_path / "custom-srv"
+    srv.write_text(
+        f'#!/bin/sh\nprintf \'%s\\n%s\\n\' "$FOO" "${{UNSET_ME-<unset>}}" > {shlex.quote(str(out_file))}\n'
+    )
+    srv.chmod(0o755)
+    monkeypatch.setenv("FOO", "parent")
+    monkeypatch.setenv("UNSET_ME", "parent-value")
+    monkeypatch.setattr(engmod, "_port_in_use", lambda port: False)
+
+    def wait_for_child(*args, **kwargs):
+        deadline = time.monotonic() + 10
+        proc = kwargs.get("proc")
+        while time.monotonic() < deadline:
+            if out_file.exists() and out_file.stat().st_size > 0:
+                return
+            if proc is not None and proc.poll() is not None:
+                return
+            time.sleep(0.01)
+
+    monkeypatch.setattr(engmod, "wait_for_health", wait_for_child)
+    with Engine(
+        model="x",
+        cmd=["custom-srv"],
+        port=59993,
+        env={"PATH": str(tmp_path), "FOO": "from-child", "UNSET_ME": None},
+    ) as endpoint:
+        assert endpoint.endswith(":59993/v1")
+        assert out_file.exists()
+
+    assert out_file.read_text().splitlines() == ["from-child", "<unset>"]
+    assert os.environ["FOO"] == "parent"
+    assert os.environ["UNSET_ME"] == "parent-value"
 
 
 def test_wait_for_health_supports_custom_health_route_and_get_trial_over_http(caplog):

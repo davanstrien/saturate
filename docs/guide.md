@@ -71,7 +71,9 @@ query:
 - `dataset_rows` index ids are `{repo}[@{revision}]:{config}:{split}:{i:09d}`, for
   example `org/books:en:train:000000012`. Two configs or splits in one output do not share
   ids. The revision is in the id only when you pin one: a position names the same row only
-  in one snapshot, so a new pin runs every row again.
+  in one snapshot, so a new pin runs every row again. Pass `ids=("column", name)` to read a
+  real id column even when it is literally called `index` or `content` (which the bare
+  strings select as strategies).
 - `bucket_rows` ids are the paths fsspec lists, without the scheme: `buckets/org/b/scans/p1.png`
   for `hf://buckets/org/b/scans/p1.png`, `bucket/key` for `s3://`, the absolute path for a
   local file. `vol1/*.png` and `vol2/*.png` do not share ids, and a wider glob keeps the ids a
@@ -118,7 +120,9 @@ passed as `endpoint=` its URL. `Engine` is a convenience for the common case whe
 model server and the pump share one process/Job: it boots the server in its own process
 group, health-gates it, and kills it on exit. SGLang starts with the first Python that has
 sglang (this one, else a `python3` on PATH), so a script run with `uv run` on the SGLang image
-needs no `cmd=`.
+needs no `cmd=`. Pass `env={...}` to set a child-only environment for the server process (a
+`None` value removes a variable); `os.environ` is never modified, and an explicit `PATH` in
+`env` is used first when locating SGLang's Python.
 
 Health checks lie during warm-up, so readiness also sends a trial request — but the default
 acceptance is **alive-only**: any response below 500, including 404, counts, because it
@@ -134,7 +138,10 @@ vLLM/SGLang startup caches across runs.
 
 Any iterable of dicts works as `rows`. For Hub datasets, `dataset_rows` streams by default: for
 one sequential pass, `load_dataset(streaming=True)` reads at about local-SSD speed (see
-hf.co/blog/streaming-datasets). For files in a bucket, `bucket_rows("hf://buckets/org/b/**/*.png")`.
+hf.co/blog/streaming-datasets). Pass `decode=False` to keep image/audio columns as raw
+`{"bytes", "path"}` dicts (repo ids only), and `ids=("column", name)` to name an id column
+that is literally called `index` or `content`. For files in a bucket,
+`bucket_rows("hf://buckets/org/b/**/*.png")`.
 
 For a local or remote Parquet file (`hf://...`, `s3://...`), stream batches instead of calling
 `pq.read_table(...).to_pylist()` — reading a whole file loads it into RAM, and passing a Python
@@ -180,6 +187,60 @@ with ProcessPoolExecutor(8, mp_context=multiprocessing.get_context("spawn")) as 
 
 `render_page` and the rows must be picklable for a process pool. The work happens before
 the pump sees the row, so the verdict then reads `SOURCE-BOUND` rather than `PREP-BOUND`.
+
+### Reordering pending rows (prefix caching & length bucketing)
+
+`pump(..., order=...)` transforms the pending `(id, row)` stream after `skip_done` (so resume
+still scans the manifest once) and before rows reach the engine. Grouping rows with a shared
+prompt prefix keeps the engine's prefix cache warm; grouping similar lengths reduces padding
+and long-tail batches. A tumbling window keeps memory bounded:
+
+```python
+from collections.abc import Iterable, Iterator
+from typing import Any
+
+from saturate import dataset_rows, pump
+
+
+def sort_window(
+    rows: Iterable[tuple[str, dict[str, Any]]],
+    key=lambda item: len(item[1]["prompt"]),
+    window: int = 512,
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    if window < 1:
+        raise ValueError(f"window must be >= 1, got {window}")
+    batch: list[tuple[str, dict[str, Any]]] = []
+    for item in rows:
+        batch.append(item)
+        if len(batch) == window:
+            yield from sorted(batch, key=key)
+            batch.clear()
+    yield from sorted(batch, key=key)
+
+
+rows = dataset_rows(
+    "org/scans", columns=["prompt", "image"], decode=False, ids=("column", "page_id")
+)
+stats = pump(
+    rows,
+    to_request,
+    parse,
+    endpoint,
+    "out/",
+    order=lambda pending: sort_window(
+        pending, key=lambda item: item[1]["prompt"].split("\n", 1)[0]
+    ),
+)
+```
+
+`order` runs lazily on the reader thread, so eager transforms such as
+`itertools.chain([next(p)], p)` or `sorted(p)` still read rows on that single thread rather
+than the event loop. It must yield an exact permutation of the `(id, row)` pairs it received:
+do not drop, duplicate, or fabricate rows. Truncated, duplicate, unknown, or dropped rows
+fail the run (`RowsLostError` or `ValueError`) and no completion marker is written; `Stats`
+stay exact. For media datasets, pair `order` with
+`dataset_rows(..., decode=False)` so a buffering window holds raw `{"bytes", "path"}` dicts
+instead of decoding every image into RAM up front.
 
 Each tick of the telemetry names the bottleneck as `bound_by`: `engine`, `source`, `prep`,
 `sink` (the output fell behind), or `loop` (`parse` or other work blocked the event loop).

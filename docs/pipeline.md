@@ -100,7 +100,9 @@ never waits. No row can be parsed and then lost before it is queued.
 `saturate/core.py`).
 
 **Prepare and backlog limits.** The feeder takes one of each per row before starting the row's
-task. The prepare limit is returned once the row has a slot. The backlog limit is returned when
+task. The prepare limit is returned right before the row's first wire send (once it holds its
+window slot, any engine units, and breaker permission, so prepared bodies stay bounded while
+paused on an open breaker). The backlog limit is returned when
 drain takes the finished row, so any consumer of `through()` works, not only `drain`. Default
 backlog size: the controller's maximum window + `fail_fast` + 2048 rows for the sink to buffer
 (`through(backlog=)` sets it). It is always larger than what can be in flight plus the failed rows

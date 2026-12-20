@@ -14,7 +14,7 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.transport
-from saturate import Fixed, pump
+from saturate import FatalTransportError, Fixed, pump
 
 # what the server does with a row: (status of the first attempt, whether later attempts succeed)
 FAULTS = {
@@ -30,9 +30,9 @@ RECOVERS = {name for name, (_, later_ok) in FAULTS.items() if later_ok}
 
 
 class FaultyServer:
-    """Answers each row by its planned fault; anything that is not a row (a breaker probe) is
-    answered normally. The stub asks drop_for first, once per request, so the attempt is
-    decided there; status_for and raw_for read that decision."""
+    """Answers each row by its planned fault; any request outside the plan is answered
+    normally. The stub asks drop_for first, once per request, so the attempt is decided
+    there; status_for and raw_for read that decision."""
 
     def __init__(self, stub: StubServer, plan: dict[str, str]):
         self.plan, self.attempts = plan, collections.Counter()
@@ -94,7 +94,7 @@ def run(stub, out, rows, retry_errors=False):
 def quick(monkeypatch):
     class QuickBreaker(saturate.transport.Breaker):
         def __init__(self):
-            super().__init__(threshold=3, probe_interval=0.02, max_open_s=5.0)
+            super().__init__(threshold=3, probe_interval=0.02, max_open_s=0.4)
 
     monkeypatch.setattr(saturate.core, "Breaker", QuickBreaker)
     monkeypatch.setattr(saturate.transport, "BACKOFF_BASE_S", 0.01)
@@ -107,14 +107,23 @@ def test_any_mix_of_faults_ends_with_every_row_accounted_and_resumable(quick, fa
     plan = {f"row {i}": fault for i, fault in enumerate(faults)}
     with tempfile.TemporaryDirectory(prefix="fuzz-") as out, StubServer() as stub:
         server = FaultyServer(stub, plan)
-        stats = run(stub, out, rows)  # raises RowsLostError if a row went missing
-        assert stats.rows_unaccounted == 0
-
-        stored = {r["id"]: r for r in records(out)}
-        assert sorted(stored) == sorted(id_ for id_, _ in rows)  # every row, once
-        for i, fault in enumerate(faults):
-            succeeded = stored[f"r{i}"]["error"] is None
-            assert succeeded == (fault in RECOVERS), (fault, stored[f"r{i}"]["error"])
+        try:
+            stats = run(stub, out, rows)  # raises RowsLostError if a row went missing
+        except FatalTransportError:
+            # With route-agnostic half-open recovery (zero synthetic probes), a run can only
+            # abort via the breaker when persistent "500 always" rows hold every remaining slot.
+            assert "500 always" in faults
+            stored = {r["id"]: r for r in records(out)}
+            for row_id, rec in stored.items():
+                i = int(row_id[1:])
+                assert (rec["error"] is None) == (faults[i] in RECOVERS), (faults[i], rec["error"])
+        else:
+            assert stats.rows_unaccounted == 0
+            stored = {r["id"]: r for r in records(out)}
+            assert sorted(stored) == sorted(id_ for id_, _ in rows)  # every row, once
+            for i, fault in enumerate(faults):
+                succeeded = stored[f"r{i}"]["error"] is None
+                assert succeeded == (fault in RECOVERS), (fault, stored[f"r{i}"]["error"])
 
         server.plan = {}  # the server is healthy again
         run(stub, out, rows, retry_errors=True)

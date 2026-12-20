@@ -43,7 +43,6 @@ from saturate.transport import (
     _read,
     call_endpoint,
     classify,
-    request_model,
     response_finish_reasons,
     response_usage,
 )
@@ -54,7 +53,6 @@ from saturate.transport import (
 def test_request_xor_and_response_mode_validation():
     req_j = make_json_request("/v1/audio/speech", MappingProxyType({"model": "tts"}), response="bytes")
     assert (req_j.kind, req_j.response, req_j.json) == ("json", "bytes", {"model": "tts"})
-    assert request_model(req_j) == "tts"
 
     req_m = make_multipart_request(
         "/v1/audio/transcriptions",
@@ -63,7 +61,6 @@ def test_request_xor_and_response_mode_validation():
         response="text",
     )
     assert (req_m.kind, req_m.response) == ("multipart", "text")
-    assert request_model(req_m) == "whisper-v3"
 
     with pytest.raises(ValueError, match="Request.kind"):
         Request(cast(Any, "xml"), "/r", json={})
@@ -338,10 +335,10 @@ def test_read_text_strict_charset_decoding_and_transform_codec_rejection():
 def test_rfc_408_and_5xx_retry_after_honored_while_preserving_pressure_and_breaker(monkeypatch):
     waits: list[float] = []
 
-    async def record_sleep(seconds: float) -> None:
+    async def record_sleep(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record_sleep)
+    monkeypatch.setattr(Breaker, "sleep", record_sleep)
 
     # 408 with Retry-After retries, reports pressure + breaker_fail, and waits Retry-After.
     out_408 = classify(408, "3", "request timeout")

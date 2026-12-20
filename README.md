@@ -472,14 +472,15 @@ def to_request(row):
 ```
 
 A multipart request whose files are bytes (or a `BytesIO`) is retried like any other; one
-holding an open file is sent once, so a failure becomes an error row that `retry_errors=True`
-retries next run.
+holding an open file is sent once, so a closed-circuit failure becomes an error row that
+`retry_errors=True` retries next run (a failure during an open-circuit recovery trial raises
+`FatalTransportError` instead so the consumed row stays resumable).
 
 ## Operational guide
 
 Deep dives live in [docs/guide.md](https://github.com/davanstrien/saturate/blob/main/docs/guide.md):
 
-- **[Tuning the window](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#tuning-the-window)** — `Fixed(n)`, `Auto(initial=..., max_limit=...)`, engine gauge detection (vLLM, SGLang, llama.cpp, TensorRT-LLM) and capacity auto-detection (SGLang, llama.cpp, TEI, TensorRT-LLM), `stats.final_limit`, timeouts/`retry_budget_s`/`fail_fast`/`proxy`, and hosted-API circuit-breaker probes.
+- **[Tuning the window](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#tuning-the-window)** — `Fixed(n)`, `Auto(initial=..., max_limit=...)`, engine gauge detection (vLLM, SGLang, llama.cpp, TensorRT-LLM) and capacity auto-detection (SGLang, llama.cpp, TEI, TensorRT-LLM), `stats.final_limit`, timeouts/`retry_budget_s`/`fail_fast`/`proxy`, and route-agnostic half-open circuit-breaker recovery.
 - **[Ids and output paths](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#ids-and-output-paths)** — custom ids vs content-hash bytes, stable ids across shards/revisions, and buckets vs dataset repos.
 - **[About `Engine`](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#about-engine)** — optional server helper, `wait_for_health()`, SGLang Python discovery, `health_route=`, and workload-gated `ready_route=`/`ready_accept=`.
 - **[Preparing input](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#preparing-input)** — streaming Parquet safely without OOM or PyArrow exit hangs, `prepare_workers=`, `prepare_ahead` with `ProcessPoolExecutor` (`spawn`), and reading `bound_by` telemetry.

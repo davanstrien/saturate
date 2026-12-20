@@ -39,9 +39,10 @@ endpoint, start near where the last one ended: `window=Auto(initial=stats.final_
 corrects from there (the run may have ended during a trial). Only the window carries over; a
 hosted API's 429 limit is met again.
 
-With a shared hosted API: after sustained 5xx the circuit breaker pauses the run and probes
-the real route about once a second (a one-token request) for up to `max_open_s`; those probes
-may count toward a requests-per-minute quota.
+With a shared hosted API: after sustained 5xx or transport failures the circuit breaker pauses
+the run and trials recovery using one real pending request at a time (paced by `probe_interval`
+for up to `max_open_s` — no synthetic requests, works on any route or modality); if a trial
+succeeds it closes the circuit and returns its result directly without double-sending.
 
 For per-request and transport overrides, `pump()` also accepts `read_timeout=`, `timeouts=`,
 `retry_budget_s=`, `proxy=`, and `fail_fast=` (default 32; see the `pump()` docstring for

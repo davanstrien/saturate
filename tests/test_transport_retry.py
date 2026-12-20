@@ -102,10 +102,10 @@ def test_finite_budget_fails_fast_when_retry_after_exceeds_budget(monkeypatch, h
     exceeds the remaining budget fails immediately without sleeping out the whole budget."""
     waits: list[float] = []
 
-    async def record(seconds: float) -> None:
+    async def record(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    monkeypatch.setattr(Breaker, "sleep", record)
     client = _Client(_Resp(429, {"retry-after": header}))
     resp, fail = asyncio.run(
         call_endpoint(
@@ -162,10 +162,10 @@ def test_inf_budget_fails_fast_on_excessive_retry_after(monkeypatch, header):
     fails the row immediately with an explicit error instead of hanging indefinitely."""
     waits: list[float] = []
 
-    async def record(seconds: float) -> None:
+    async def record(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    monkeypatch.setattr(Breaker, "sleep", record)
     client = _Client(_Resp(429, {"retry-after": header}))
     breaker = Breaker()
     observed = _Observed()
@@ -195,10 +195,10 @@ def test_inf_budget_retry_after_boundary_keeps_jitter(monkeypatch):
     and 24 h quotas) are honoured with upward jitter intact; just above MAX_RETRY_WAIT_S fails fast."""
     waits: list[float] = []
 
-    async def record(seconds: float) -> None:
+    async def record(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    monkeypatch.setattr(Breaker, "sleep", record)
 
     hourly = _SeqClient([_Resp(429, {"retry-after": "3600"}), _Ok(200)])
     resp, fail = asyncio.run(
@@ -255,10 +255,10 @@ def test_inf_budget_excessive_retry_after_on_later_attempt_preserves_first_error
     preserves the earlier attempt's error, pressure, retry count, and breaker state."""
     waits: list[float] = []
 
-    async def record(seconds: float) -> None:
+    async def record(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    monkeypatch.setattr(Breaker, "sleep", record)
 
     client = _SeqClient([_Resp(500), _Resp(429, {"retry-after": "172800"})])
     breaker = Breaker()
@@ -288,10 +288,10 @@ def test_finite_large_budget_is_not_capped_by_max_retry_wait(monkeypatch):
     MAX_RETRY_WAIT_S still honours Retry-After up to its own budget."""
     waits: list[float] = []
 
-    async def record(seconds: float) -> None:
+    async def record(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    monkeypatch.setattr(Breaker, "sleep", record)
 
     client = _SeqClient([_Resp(429, {"retry-after": "100000"}), _Ok(200)])
     resp, fail = asyncio.run(
@@ -339,10 +339,10 @@ def test_inf_budget_still_retries_reasonable_retry_after_and_backoff(monkeypatch
     """An infinite budget still waits and retries on moderate Retry-After headers and normal backoff."""
     waits: list[float] = []
 
-    async def record(seconds: float) -> None:
+    async def record(self, seconds: float) -> None:
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    monkeypatch.setattr(Breaker, "sleep", record)
     client = _SeqClient([_Resp(429, {"retry-after": "10"}), _Resp(500), _Ok(200)])
     resp, fail = asyncio.run(
         call_endpoint(
@@ -444,22 +444,22 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
             super().__init__()
             self.gates = 0
 
-        async def gate(self, client, probe_url, model=None) -> None:
+        async def _acquire(self):
             self.gates += 1
+            return await super()._acquire()
+
+        async def sleep(self, seconds: float) -> None:
+            nonlocal now
+            now += seconds
 
     breaker = _CountingBreaker()
 
     def ticking_monotonic() -> float:
         nonlocal now
-        # Leaves 3 ms after attempt 0 so line 296 (0.998) and pre-gate line 261 (0.999) pass,
-        # then g0 (1.000), t0 credit (1.001), and post-gate rem (1.002) cross the 1.0 s deadline.
+        # Leaves 3 ms after attempt 0 so pre-gate and t0 checks pass, then post-gate rem crosses 1.0 s.
         if client.posts == 1:
             now += 0.001
         return now
-
-    async def fake_sleep(seconds: float) -> None:
-        nonlocal now
-        now += seconds
 
     class _PacedClient:
         timeouts = Timeouts()
@@ -468,12 +468,11 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
         async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
             nonlocal now
             self.posts += 1
-            now += 0.997  # leaves 3 ms of the 1.0 s budget so attempt 1 passes pre-gate line 261
+            now += 0.997  # leaves 3 ms of the 1.0 s budget so attempt 1 passes pre-gate check
             return _Resp(429, {"retry-after": "0"})
 
     client = _PacedClient()
     monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=ticking_monotonic, time=time.time))
-    monkeypatch.setattr(transport.asyncio, "sleep", fake_sleep)
     resp, fail = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
@@ -536,9 +535,13 @@ def test_retry_send_always_receives_positive_timeout_under_clock_jitter():
             idx += 1
 
         class _SlowGate(Breaker):
-            async def gate(self, client, probe_url, model=None) -> None:
+            async def _acquire(self):
                 nonlocal now
                 now += ticks[min(idx, 4)][1]
+                return await super()._acquire()
+
+            async def sleep(self, seconds: float) -> None:
+                await fake_sleep(seconds)
 
         class _Paced429Client:
             timeouts = Timeouts()
@@ -559,7 +562,6 @@ def test_retry_send_always_receives_positive_timeout_under_clock_jitter():
         breaker = _SlowGate()
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(transport, "time", types.SimpleNamespace(monotonic=monotonic, time=time.time))
-            mp.setattr(transport.asyncio, "sleep", fake_sleep)
             resp, fail = asyncio.run(
                 call_endpoint(
                     cast(HttpClient, client),
@@ -597,8 +599,9 @@ def test_breaker_open_time_credited_back_to_budget(monkeypatch):
     monkeypatch.setattr(transport, "RETRY_BUDGET_S", 0.05)
 
     class SlowGate(Breaker):
-        async def gate(self, client, probe_url, model=None):
+        async def _acquire(self):
             await asyncio.sleep(0.1)  # longer than the entire budget
+            return await super()._acquire()
 
     class _OkJson(_Resp):
         def json(self):
@@ -760,13 +763,19 @@ def test_a_row_that_always_fails_counts_as_backpressure_once(monkeypatch):
     backpressure signal. The breaker sees every attempt."""
     monkeypatch.setattr(transport, "RETRY_BUDGET_S", 30.0)
 
-    async def no_sleep(_):
+    async def no_sleep(self, _seconds):
         return None
 
-    monkeypatch.setattr(transport.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(Breaker, "sleep", no_sleep)
     fails = []
     breaker = Breaker()
-    monkeypatch.setattr(breaker, "fail", lambda: fails.append(1))
+    orig_fail = breaker._record_failure
+
+    def count_fail(epoch, owner, *, retry_after=None):
+        fails.append(1)
+        orig_fail(epoch, owner, retry_after=retry_after)
+
+    monkeypatch.setattr(breaker, "_record_failure", count_fail)
     observed = _Observed()
     client = _Client(_Resp(500))
     resp, fail = asyncio.run(
@@ -791,10 +800,10 @@ def test_retry_after_is_jittered_so_rows_do_not_wake_together(monkeypatch):
     monkeypatch.setattr(transport, "RETRY_BUDGET_S", 30.0)
     waits = []
 
-    async def record(seconds):
+    async def record(self, seconds):
         waits.append(seconds)
 
-    monkeypatch.setattr(transport.asyncio, "sleep", record)
+    monkeypatch.setattr(Breaker, "sleep", record)
     client = _Client(_Resp(429, {"retry-after": "10"}))
     asyncio.run(
         call_endpoint(
@@ -960,11 +969,15 @@ def test_call_endpoint_never_sleeps_without_buying_a_retry(budget, steps):
         return orig_next_wait(delay, retry_after, uniform=at(frac))
 
     class _FakeBreaker(Breaker):
-        async def gate(self, client, probe_url, model=None) -> None:
+        async def _acquire(self):
             nonlocal now, t0_est
             g0 = now
             now += steps[idx][1]
             t0_est += now - g0
+            return await super()._acquire()
+
+        async def sleep(self, seconds: float) -> None:
+            await fake_sleep(seconds)
 
     class _FakeClient:
         timeouts = Timeouts()
@@ -990,7 +1003,6 @@ def test_call_endpoint_never_sleeps_without_buying_a_retry(budget, steps):
     client = _FakeClient()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
-        mp.setattr(transport.asyncio, "sleep", fake_sleep)
         mp.setattr(transport, "next_wait", fake_next_wait)
         asyncio.run(
             call_endpoint(

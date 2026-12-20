@@ -385,6 +385,21 @@ class Auto:
         self.state = State()
         self.last_reason: Reason = "hold"
 
+    def note_pause(self) -> None:
+        """Hold search state across an external pause (e.g. open circuit breaker) so paused
+        ticks do not trigger false stall/KV cuts, dilute throughput samples, or judge a
+        pre-outage Trial against cold post-recovery traffic."""
+        phase = Steady() if isinstance(self.state.phase, (Trial, Settling)) else self.state.phase
+        self.state = replace(
+            self.state,
+            phase=phase,
+            samples=(),
+            silent_s=0.0,
+            preempts=None,
+            preempted=0,
+        )
+        self.last_reason = "hold"
+
     # --- helpers ----------------------------------------------------------------------------------
 
     def clamp(self, state: State, n: int) -> int:

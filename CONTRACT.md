@@ -112,10 +112,19 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
   checked after append, or the flush interval, whichever comes first, plus any single-row
   overshoot — of rework, never a hard error). Logs at INFO past 1,000 sidecars (raise
   `flush_every`, `flush_bytes`, or `flush_interval_s` on `ParquetSink` to write fewer files).
-- **Breaker probes & run-fatal exception:** while the circuit is open, the breaker probes the
-  run's real route about once a second for up to `max_open_s` (600 s default) with a one-token
-  request (on a hosted API those probes may count toward a quota). Rows in flight when the
-  breaker aborts (`FatalTransportError`) write no record so the next run retries them.
+- **Breaker recovery & run-fatal exception:** while the circuit is open, the breaker pauses
+  traffic and trials recovery with one real pending request at a time (FIFO-rotated across
+  eligible callers holding window/engine permits, paced by `probe_interval` and any server
+  `Retry-After`, bounded by one shared `max_open_s` = 600 s deadline per outage — zero
+  synthetic requests, works on any route and modality). A trial that gets a decoded 2xx or
+  non-breaker 3xx/4xx answer closes the circuit and returns without double-sending; a failed
+  resendable trial stays in the open breaker without burning a row retry attempt; a one-shot
+  non-resendable multipart request that fails a trial aborts with `FatalTransportError` so it
+  stays resumable instead of landing as a durable error. If persistent 5xx-poison rows occupy
+  every admitted window/engine slot simultaneously, no healthy row can reach the breaker queue
+  and the run aborts at `max_open_s` with `FatalTransportError` (resumable, zero fake errors).
+  Rows in flight when the breaker aborts (`FatalTransportError`) write no record so the next
+  run retries them.
 
 ## 4. Error rows and healing
 

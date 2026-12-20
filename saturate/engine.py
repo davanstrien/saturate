@@ -24,9 +24,22 @@ from urllib.parse import urlsplit
 from multidict import CIMultiDict  # aiohttp's case-insensitive headers (installed with it)
 
 from saturate.http import Reply, environment_proxy, server_root
-from saturate.transport import PROBE_HEADERS, probe_body
 
 log = logging.getLogger(__name__)
+
+PROBE_HEADERS = {"x-saturate-probe": "breaker"}  # identifies readiness probes in logs/stubs
+
+
+def probe_body(model: str | None) -> dict[str, object]:
+    """Tiny OpenAI-style payload for boot-time readiness trials (`Engine` / `wait_for_health`).
+    A chat server answers in milliseconds; an embeddings or other route rejects extra fields
+    with 4xx — alive either way under the default `< 500` rule."""
+    return {
+        "model": model or "readiness-probe",
+        "messages": [{"role": "user", "content": "hi"}],
+        "input": "hi",
+        "max_tokens": 1,
+    }
 
 
 _HAS_MODULE = "import importlib.util, sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)"

@@ -18,8 +18,14 @@ def test_dead_breaker_gate_raises_fatal():
     b = Breaker()
     b.dead = True
     with pytest.raises(FatalTransportError):
-        # a dead breaker raises before it touches the client, so no client is needed
-        asyncio.run(b.gate(cast(Any, None), "http://x/probe"))
+        b.check_alive()
+
+    async def enter_dead():
+        async with b.attempt():
+            pass
+
+    with pytest.raises(FatalTransportError):
+        asyncio.run(enter_dead())
 
 
 @pytest.mark.internals

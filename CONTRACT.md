@@ -49,10 +49,15 @@ out/
 - **Declared schema (`schema=`):** accepts a `pyarrow.Schema` or any object exposing
   `.arrow_schema` (such as `datasets.Features`, preserving Arrow schema metadata such as
   `b"huggingface"` on every data part). Must include `id: string`, nullable `error: string`, and
-  nullable output fields (no duplicate names). Every part has the exact same schema, so
-  `load_dataset`, `pq.read_table`, and `pyarrow.dataset` load the directory directly. Rows with
-  extra or mistyped fields (at any depth, including inside lists) become error rows under
-  `pump()` (a direct sink `flush()` raises).
+  nullable output fields, with no duplicate field names at any struct depth and only Parquet
+  write/read-back-safe Arrow types (unwritable types such as unions, run-end encoded, intervals,
+  empty structs, zero-width fixed-size binary, and `list_view` on PyArrow `<25` are rejected at
+  construction; fixed-size lists — including `FixedShapeTensor` storage — require positive
+  length, PyArrow `>=26` for both writers and readers, and a nullable field whenever nested
+  inside a nullable container). Every part has the exact same schema, so `load_dataset`,
+  `pq.read_table`, and `pyarrow.dataset` load the directory directly. Rows with extra, mistyped,
+  or non-Python-materializable temporal values (at any depth, including inside lists) become
+  error rows under `pump()` (a direct sink `flush()` raises).
 - **Inferred schema (default):** no part ever writes a null-typed column or struct field (fields
   seen only as `null` or empty lists are omitted from early parts until typed). Once a column or
   struct field is pinned, every later part carries the full pinned schema (absent values as
@@ -117,10 +122,11 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
   eligible callers holding window/engine permits, paced by `probe_interval` and any server
   `Retry-After`, bounded by one shared `max_open_s` = 600 s deadline per outage — zero
   synthetic requests, works on any route and modality). A trial that gets a decoded 2xx or
-  non-breaker 3xx/4xx answer closes the circuit and returns without double-sending; a failed
-  resendable trial stays in the open breaker without burning a row retry attempt; a one-shot
-  non-resendable multipart request that fails a trial aborts with `FatalTransportError` so it
-  stays resumable instead of landing as a durable error. If persistent 5xx-poison rows occupy
+  non-breaker 3xx/4xx/429 answer closes the circuit and returns without double-sending (a
+  non-breaker error such as 422 or exhausted 429 records a durable row failure); a
+  breaker-failing resendable trial stays in the open breaker without burning a row retry
+  attempt; a one-shot non-resendable multipart request that fails a trial with a breaker failure
+  aborts with `FatalTransportError` so it stays resumable instead of landing as a durable error. If persistent 5xx-poison rows occupy
   every admitted window/engine slot simultaneously, no healthy row can reach the breaker queue
   and the run aborts at `max_open_s` with `FatalTransportError` (resumable, zero fake errors).
   Rows in flight when the breaker aborts (`FatalTransportError`) write no record so the next

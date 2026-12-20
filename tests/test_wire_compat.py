@@ -62,6 +62,18 @@ def test_request_xor_and_response_mode_validation():
     )
     assert (req_m.kind, req_m.response) == ("multipart", "text")
 
+    # Direct Request construction normalizes non-dict Mappings identically to the factories.
+    req_direct_j = Request("json", "/v1/audio/speech", json=cast(Any, MappingProxyType({"model": "tts"})))
+    assert type(req_direct_j.json) is dict and req_direct_j.json == {"model": "tts"}
+    req_direct_m = Request(
+        "multipart",
+        "/v1/audio/transcriptions",
+        data=cast(Any, MappingProxyType({"model": "whisper-v3"})),
+        files=cast(Any, MappingProxyType({"file": ("a.wav", b"RIFF")})),
+    )
+    assert type(req_direct_m.data) is dict and req_direct_m.data == {"model": "whisper-v3"}
+    assert type(req_direct_m.files) is dict and req_direct_m.files == {"file": ("a.wav", b"RIFF")}
+
     with pytest.raises(ValueError, match="Request.kind"):
         Request(cast(Any, "xml"), "/r", json={})
     with pytest.raises(ValueError, match="Request.response"):

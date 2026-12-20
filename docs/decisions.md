@@ -13,9 +13,9 @@ not substrate: `pumpjack-poc` is frozen; this repo is judged by `pumpjack-oracle
 | 4 | Engine | Boot templates (vllm/sglang/sgl-omni/llamacpp) + ceiling-flag table; readiness = health×N + trial response (**alive-only by default**: <500 incl. 404; workload-strict via `ready_accept=`); killpg group lifecycle; GGUF = download weights *(amended 2026-12-19: built-in templates are `vllm`/`sglang`/`llamacpp`; other engines such as `sglang-omni` use `cmd=`)* |
 | 5 | Controller | Sans-IO `decide(obs, limit)`; **throughput-primary, gauges secondary, blind AIMD floor**; debounced slow-start exit (the traces' priority fix); two-condition cut (kv high AND hits low); fixed band pending calibration grid; 429+Retry-After honored, never cut; `breaker_max_open_s` so a dead server exits |
 | 6 | Signals | `SignalSource` seam: `http-scrape` (MVP) / `in-process` (post-v1) / `none`. Scrape table keyed on GAIE model-server-protocol semantics, **dual prefix spellings** (`vllm:`/`vllm_`, `sglang:`/`sglang_`) — SGLang broke once (#12618), vLLM flip is roadmapped *(amended 2026-12-19: vLLM #33824 was rejected; SGLang #12618 was collector-side normalisation; dual spellings remain cheap insurance)* |
-| 7 | Sink | `_manifest/` sidecar 1:1 with parts; manifest-first **exact** resume (unmatched parts scanned individually — kill-safe, no dupes); minimal-effort implementation per Daniel's steer |
+| 7 | Sink | `_manifest/` sidecar 1:1 with parts; manifest-first **exact** resume (unmatched parts scanned individually — kill-safe, no dupes) *(amended: moved under `__saturate/manifest/` in `CONTRACT.md` §1)* |
 | 8 | CONTRACT | Frozen 2026-07-27 (this repo). id = content-hash default (`content_id`), simplest correct form |
-| 9 | Name/repo | `pumpjack` working name; private `davanstrien/pumpjack`, GitHub before PyPI; name not precious. Layer split (Daniel): "Inference Pipelines"-style official layer sits ON TOP of this client; HF names the wrapper, this library keeps its own identity |
+| 9 | Name/repo | Prototyped under working name `pumpjack`, published publicly as `davanstrien/saturate` (`pip install saturate`). Layer split: higher-level pipeline/UI wrappers sit ON TOP of this client rather than merging into it |
 | 10 | Schemas | Telemetry v1 = 8 core + `tok_s`/`kv`/`hits`/`preempts`; Stats v1 = POC 11 keys + `breaker_opens`. Frozen in CONTRACT §6–7 |
 | 11 | Recipes | uv-scripts stay static mini-pumps; pilot = lighton-ocr2 transport swap, gate: name + CONTRACT + pilot green. Not this build |
 | 12 | Micro-batch-as-row | **PROVEN LIVE for embeddings** (64/req vLLM, 32/req TEI — array input is OpenAI-spec and effectively universal on `/v1/embeddings`). Route matrix (2026-07-28): `/embeddings` universal · `/completions` accepts `prompt: [list]` on vLLM+SGLang → a cheap high-rate escape for base-model workloads, worth trying BEFORE the in-process transport · `/chat/completions` never batches (spec: one conversation/request; `n`=samples) → chat keeps the in-process case alive |
@@ -31,7 +31,7 @@ config knob, not the `request_admission` controller behind it). Precise survivin
 all external writing: *pumpjack is the only standalone client whose controller **discovers**
 capacity (throughput-primary + gauges) — DataDesigner's controller **throttles down** from a
 static cap (default 4) on 429s only, which self-hosted engines never send.* Full analysis:
-PROPOSAL-functional-core.md §plumb-check. Their admission/transport split independently
+[docs/history/functional-core-proposal.md](history/functional-core-proposal.md). Their admission/transport split independently
 validates the AdaptiveLimiter layering.
 
 ## Thread receipts informing the design (2026-07-27)
@@ -98,26 +98,6 @@ Tier 1 (≤$20, signal-first): throughput parity vs bare-httpx/POC on one real m
 kill/resume on a real Job → 50-page OCR parity → engine boots if budget remains.
 Tier 2 (~$30–50) is sprint-week material, flagged before spend.
 
-## Pre-public checklist (added 2026-07-28 — none of these block internal sharing)
-
-- [ ] Docstring de-storying: strip design-history references from code (keep constraints,
-      move stories here / RESULTS). After the Codex fix-diff re-review closes.
-- [x] Scrub `docs/history/` + this file for internal thread quotes/names (done 2026-07-28,
-      codex-r3 branch; originals preserved in internal notes + git history — DONE 2026-07-29:
-      history squashed to a single public root; full history in a private archive repo).
-- [x] why.md: second-hand rows replaced with directly-fetched sources (2026-07-29: Ray docs + eventual.ai blog, quotes verified).
-- [ ] Daniel voice pass on README + why.md (writing-review).
-- [ ] PyPI name registration; decide public-repo timing vs the embeddings showcase.
-- [ ] **Naming (2026-07-29)**: library → `saturate` (6-agent debate + Codex second opinion:
-      CONFIRM-with-cautions; pumpjack killed on live Pumpjack® data-platform trademark).
-      Before the official layer publicly depends on it: trademark counsel pass (note the
-      Newfangled/Eventide "Saturate" audio-plugin asserted mark — distant category, check
-      anyway; that diligence belongs to the product team at absorption time). Docs rule from
-      the review: frame the mechanism as congestion-aware backoff on endpoints YOU control,
-      never load-generation; attribution line: "powered by the open-source davanstrien/saturate
-      library". Layer proposal: "Inference Jobs" (NOT "Inference Pipelines" — transformers
-      pipeline() + AWS SageMaker collision).
-
 ## Sources module (2026-07-28, owner-approved — the input half of "dataset in")
 
 Owner steer: pumpjack is **transport-agnostic but IO-native to HF** — the output side
@@ -140,8 +120,8 @@ hf:// URIs landed in hub 1.19; datasets 5.0 carries the streaming overhaul), laz
 so the core pays nothing.
 
 **bucket_rows (2026-07-29, follow-up PR)**: raw objects by fsspec glob ->
-(id, {path, bytes}); id = path relative to the glob's static prefix (natural,
-stable). datasets/imagefolder was probed and REJECTED for this: measured 1.6x
+(id, {path, bytes}); id = path relative to `root=` (or full fsspec path without scheme;
+amended in `CONTRACT.md` §2 so widening a glob preserves existing IDs). datasets/imagefolder was probed and REJECTED for this: measured 1.6x
 slower on a real bucket and, decisively, streaming imagefolder drops the file
 path — no stable id to hang resume on. `skip=` filters paths BEFORE reading
 (id-first resume for buckets — partially answers #9: a re-run with

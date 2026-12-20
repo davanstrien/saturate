@@ -41,11 +41,14 @@ from .file_sink import (
 )
 from .schema import (
     cast_columns,
+    check_python_materializable,
     check_storable,
+    check_temporal_array,
     fit,
     is_nested,
     is_untyped,
     outside_declared,
+    validate_parquet_schema,
     without_untyped,
     without_untyped_schema,
 )
@@ -128,6 +131,7 @@ def _resolve_schema(schema: pa.Schema | ArrowSchemaLike | None) -> pa.Schema | N
             f"declared schema: error rows leave these fields null: {bad}. "
             "Use nullable=True (the default in pa.field(name, type))."
         )
+    validate_parquet_schema(declared, exc_type=ValueError, prefix="declared schema: ")
     return declared
 
 
@@ -587,8 +591,10 @@ class ParquetSink:
     fields appear. A declared `schema` accepts a `pyarrow.Schema` or any object exposing
     `.arrow_schema` (such as `datasets.Features`, preserving Arrow metadata), and must
     include string `id` and `error` columns; only `id` may be non-nullable (see pump() for
-    an example). Top-level nullability is checked at construction; nested non-nullable
-    struct/list fields surface at flush time. `flush_bytes` (default 128 MiB; `None`
+    an example). Construction validates top-level nullability, nested struct field uniqueness,
+    and Parquet/PyArrow read-back compatibility (e.g. fixed-size lists require positive length,
+    PyArrow >=26, and nullable fields inside nullable containers); remaining nested non-null
+    value constraints surface at probe/flush time. `flush_bytes` (default 128 MiB; `None`
     disables) is a soft per-part buffered payload threshold, not a process RAM bound.
     """
 
@@ -865,7 +871,10 @@ class ParquetSink:
                 raise ValueError(
                     f"fields outside the declared schema: {outside}; declare them or omit them from parse()"
                 )
-            pa.Table.from_pylist([{n: record.get(n) for n in self._declared.names}], schema=self._declared)
+            probed = pa.Table.from_pylist(
+                [{n: record.get(n) for n in self._declared.names}], schema=self._declared
+            )
+            check_python_materializable(probed)
         except pa.ArrowException as e:
             raise ValueError(str(e)) from e
 
@@ -880,11 +889,12 @@ class ParquetSink:
             if field.name in self._pinned and not pa.types.is_null(field.type):  # a null fits any pin
                 stored_type = self._conform_type(field.name, field.type)
                 if stored_type is not None:
-                    row.field(i).cast(stored_type)  # the values must fit too (0.5 -> int64, overflow)
+                    casted = row.field(i).cast(stored_type)  # values must fit too (0.5 -> int64, overflow)
+                    check_temporal_array(field.name, casted)
                     fields.append(pa.field(field.name, stored_type))
                     continue
-            else:
-                check_storable(field.name, field.type)
+            check_storable(field.name, field.type)
+            check_temporal_array(field.name, row.field(i))
             typed = without_untyped(field.type)
             if typed is not None:  # what has no type yet is never written, so it cannot clash
                 fields.append(pa.field(field.name, typed))
@@ -947,11 +957,13 @@ class ParquetSink:
             table = pa.Table.from_pylist(
                 [{n: r.get(n) for n in self._declared.names} for r in self._buf], schema=self._declared
             )
+            check_python_materializable(table)
         else:
             if not self._seeded:
                 self._seed_schema()
             try:  # the batch as a whole: infer over the union of keys, conform pinned columns
                 table = self._conform(self._batch(self._buf))
+                check_python_materializable(table)
             except UNSTORABLE:  # some row does not fit: find it
                 table = self._salvage()
             table = self._drop_untyped(table)
@@ -971,6 +983,8 @@ class ParquetSink:
                 if f.name not in table.schema.names:
                     table = table.append_column(f, pa.nulls(len(table), type=f.type))
             table = cast_columns(table.select(schema.names), schema).cast(schema)
+            validate_parquet_schema(table.schema, exc_type=ValueError)
+            check_python_materializable(table)
             pinned_schema = schema
         target = self._hf_target()
         if target is not None:
@@ -1155,6 +1169,7 @@ class ParquetSink:
             try:
                 # without what has no type yet: it is never written, so it cannot clash
                 t = self._drop_untyped(self._conform(pa.Table.from_pylist([rec])))
+                check_python_materializable(t)
                 # THE check for not-yet-pinned columns: the unify raises (ArrowTypeError, a
                 # TypeError) when this row's type clashes with an earlier row's in the batch
                 running = (
@@ -1197,7 +1212,9 @@ class ParquetSink:
                     cast.append(None)
                     continue
                 try:
-                    cast.append(cast_columns(t, shared))
+                    casted = cast_columns(t, shared)
+                    check_python_materializable(casted)
+                    cast.append(casted)
                 except UNSTORABLE as e:
                     self._buf[i] = error_row(self._buf[i].get("id"), e)
                     kept[i] = None

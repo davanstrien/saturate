@@ -4,3 +4,5 @@ __pycache__/
 dist/
 .pytest_cache/
 .ruff_cache/
+.hypothesis/
+.DS_Store

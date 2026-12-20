@@ -56,6 +56,10 @@ class FatalTransportError(RuntimeError):
     """Run-level failure (breaker gave up): aborts the run — never a durable row error."""
 
 
+class _BudgetExpired(Exception):
+    """Internal control signal: finite row retry budget elapsed before a scheduled resend ran."""
+
+
 @dataclasses.dataclass
 class Request:
     """Typed request union: json XOR multipart, discriminated by `kind`, with `response`
@@ -80,6 +84,8 @@ class Request:
                 raise ValueError("Request(kind='json') requires json")
             if not isinstance(self.json, Mapping):
                 raise TypeError(f"Request.json must be a mapping, got {type(self.json).__name__}")
+            if not isinstance(self.json, dict):
+                self.json = dict(self.json)
         else:
             if self.json is not None:
                 raise ValueError("Request(kind='multipart') cannot set json")
@@ -91,6 +97,10 @@ class Request:
                 raise TypeError(f"Request.files must be a mapping, got {type(self.files).__name__}")
             if not self.files:
                 raise ValueError("Request(kind='multipart') requires a non-empty files mapping")
+            if self.data is not None and not isinstance(self.data, dict):
+                self.data = dict(self.data)
+            if not isinstance(self.files, dict):
+                self.files = dict(self.files)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -665,22 +675,33 @@ async def call_endpoint(
 
             a0 = time.monotonic()
 
-            def _before_post() -> None:
+            def _before_post() -> float | None:
                 nonlocal sent_once, a0
+                trial_left: float | None = None
                 if slot.is_trial:
-                    slot.trial_timeout_s()
+                    trial_left = slot.trial_timeout_s()  # dies & raises FatalTransportError if expired
+                    assert trial_left is not None
                 else:
                     breaker.check_alive()
-                if not sent_once:
-                    sent_once = True
-                else:
+                if sent_once:
+                    rem_now = left()
+                    if not RETRY_ACTIVE or rem_now <= 0:
+                        raise _BudgetExpired
                     observe(Attempt(retry=True))  # CONTRACT §6: every wire resend, in the tick it starts
+                    a0 = time.monotonic()
+                    if trial_left is not None:
+                        return min(rem_now, trial_left) if not math.isinf(rem_now) else trial_left
+                    return rem_now if not math.isinf(rem_now) else None
+                sent_once = True
                 a0 = time.monotonic()
+                return trial_left
 
             try:
                 result = _read(
                     await _send(client, url, req, cap_s=cap_s, before_send=_before_post), req.response
                 )
+            except _BudgetExpired:
+                return fail_out()  # __aexit__ auto-releases unsettled trial lease without failing breaker
             except (TransportError, TimeoutError, asyncio.TimeoutError) as e:
                 result = transport_failure(e)
 
@@ -763,7 +784,7 @@ async def _send(
     url: str,
     req: Request,
     cap_s: float | None = None,
-    before_send: Callable[[], None] | None = None,
+    before_send: Callable[[], float | None] | None = None,
 ) -> Reply:
     """One attempt on the wire. A multipart body is built anew for each attempt; when `cap_s`
     is finite (retries and half-open trials), phase timeouts and wall-clock are capped to it
@@ -773,41 +794,65 @@ async def _send(
     legitimate)."""
     form = multipart(req.data, req.files or {}) if req.kind == "multipart" else None
     if cap_s is not None and math.isfinite(cap_s):
-        capped = client.timeouts.capped(cap_s)
         loop = asyncio.get_running_loop()
+        effective_cap = cap_s
+        done: asyncio.Future[bool] = loop.create_future()
+        handle: asyncio.TimerHandle | None = None
 
         async def _post() -> Reply:
+            nonlocal effective_cap, handle
             if before_send is not None:
-                before_send()
+                live_cap = before_send()
+                if live_cap is not None and math.isfinite(live_cap) and live_cap < effective_cap:
+                    effective_cap = live_cap
+                    if handle is not None:
+                        handle.cancel()
+                    handle = loop.call_later(
+                        effective_cap, lambda: None if done.done() else done.set_result(False)
+                    )
+            capped = client.timeouts.capped(effective_cap)
             return await client.post(url, json=req.json, form=form, timeouts=capped)
 
         task = loop.create_task(_post())
-        done: asyncio.Future[bool] = loop.create_future()
         task.add_done_callback(lambda _t: None if done.done() else done.set_result(True))
         handle = loop.call_later(cap_s, lambda: None if done.done() else done.set_result(False))
+        cancel_sent = False
+
+        async def _cancel_and_drain() -> asyncio.CancelledError | None:
+            nonlocal cancel_sent
+            if not task.done() and not cancel_sent:
+                cancel_sent = True
+                task.cancel()
+            caller_cancel: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError as e:
+                    caller_cancel = caller_cancel or e
+            return caller_cancel
+
         try:
             finished = await done
             if not finished:
-                task.cancel()
-                await asyncio.wait({task})
-                if not task.cancelled() and task.exception() is None:
-                    return task.result()
-                raise TimeoutError(f"attempt timed out after {cap_s:g}s")
-            return task.result()
-        finally:
-            handle.cancel()
-            if not task.done():
-                task.cancel()
-                caller_cancel: asyncio.CancelledError | None = None
-                while not task.done():
-                    try:
-                        await asyncio.wait({task})
-                    except asyncio.CancelledError as e:
-                        caller_cancel = caller_cancel or e
-                if not task.cancelled():
-                    task.exception()  # mark retrieved; never warn on unretrieved child exception
+                caller_cancel = await _cancel_and_drain()
                 if caller_cancel is not None:
                     raise caller_cancel
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is None:
+                        return task.result()
+                    if isinstance(exc, (FatalTransportError, _BudgetExpired)):
+                        raise exc
+                raise TimeoutError(f"attempt timed out after {effective_cap:g}s")
+            return task.result()
+        finally:
+            if handle is not None:
+                handle.cancel()
+            caller_cancel = await _cancel_and_drain() if not task.done() else None
+            if task.done() and not task.cancelled():
+                task.exception()  # mark retrieved on every exit (incl. simultaneous finish + outer cancel)
+            if caller_cancel is not None:
+                raise caller_cancel
     if before_send is not None:
         before_send()
     return await client.post(url, json=req.json, form=form)

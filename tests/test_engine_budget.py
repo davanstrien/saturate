@@ -36,6 +36,9 @@ TEXTS = ["a", "b", "c"]
         ("/predict?truncate=true", {"inputs": ["query", "doc"]}, 1),
         ("/predict/?raw_scores=true", {"inputs": ["query", "doc"]}, 1),
         ("/predict?truncate=true#frag", {"inputs": ["query", "doc"]}, 1),
+        # transport appends routes literally, so a double slash is the same TEI route
+        ("//predict", {"inputs": ["query", "doc"]}, 1),
+        ("//predict?truncate=true", {"inputs": ["query", "doc"]}, 1),
         ("/predict?truncate=true", {"inputs": [["q1", "d1"], ["q2", "d2"]]}, 2),
         ("/rerank", {"query": "q", "texts": TEXTS}, 3),
         ("/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, 1),

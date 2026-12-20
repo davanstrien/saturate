@@ -106,6 +106,48 @@ def test_multi_series_kv_is_the_hottest_finite_rank_in_any_order():
     assert g is None  # only non-finite samples: no reading at all
 
 
+def test_hits_correlates_with_the_hottest_kv_rank_in_any_line_order():
+    """kv and hits published per rank are read from the same rank: a cooler rank's low hit rate
+    must not fabricate a cut:kv, and a tie takes the lowest hit rate over the tied hottest
+    ranks, in any line order."""
+    import itertools
+
+    hottest_only = [
+        'sglang:token_usage{rank="0"} 0.99',
+        'sglang:cache_hit_rate{rank="0"} 0.90',
+        'sglang:token_usage{rank="1"} 0.10',
+        'sglang:cache_hit_rate{rank="1"} 0.10',
+    ]
+    tied = [
+        'sglang:token_usage{rank="0"} 0.99',
+        'sglang:cache_hit_rate{rank="0"} 0.90',
+        'sglang:token_usage{rank="1"} 0.99',
+        'sglang:cache_hit_rate{rank="1"} 0.10',
+    ]
+    for lines, expected in [(hottest_only, (0.99, 0.90)), (tied, (0.99, 0.10))]:
+        for order in itertools.permutations(lines):
+            g = parse_gauges("\n".join(order))
+            assert g is not None and (g["kv"], g["hits"]) == expected, order
+
+
+def test_hits_is_none_when_the_hottest_rank_has_no_hits_sample():
+    """A cooler rank's hit rate is never borrowed for a hottest rank whose reuse is unknown."""
+    g = parse_gauges(
+        'sglang:token_usage{rank="0"} 0.99\n'
+        'sglang:token_usage{rank="1"} 0.10\n'
+        'sglang:cache_hit_rate{rank="1"} 0.90\n'
+    )
+    assert g is not None and (g["kv"], g["hits"]) == (0.99, None)
+
+
+def test_unlabeled_global_hits_is_kept_with_labeled_kv():
+    """Labeled kv series with disjoint (unlabeled) global hits keep the last hits value."""
+    g = parse_gauges(
+        'sglang:token_usage{rank="0"} 0.99\nsglang:token_usage{rank="1"} 0.10\nsglang:cache_hit_rate 0.80\n'
+    )
+    assert g is not None and (g["kv"], g["hits"]) == (0.99, 0.80)
+
+
 def _live_checks():
     import importlib.util
     import pathlib

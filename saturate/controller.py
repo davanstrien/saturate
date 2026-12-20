@@ -43,6 +43,9 @@ class Obs:
     latency_s: float | None = None  # p50 duration of recent successful attempts (None = unknown)
     oldest_s: float | None = None  # age of the oldest request in flight (None = nothing in flight)
     tick_s: float | None = None  # seconds since the previous observation (None = TICK_S)
+    active: int | None = None  # requests currently on the wire (None = not tracked; fall back to inflight)
+    oldest_active_s: float | None = None  # age of oldest on-wire POST (None when none active or untracked)
+    active_retries: int = 0  # active on-wire attempts that are retries (0 <= active_retries <= active)
 
 
 _FIELDS = {f.name for f in dataclasses.fields(Obs)}
@@ -203,6 +206,18 @@ def _tick(obs: Obs) -> float:
     return obs.tick_s or TICK_S
 
 
+def _is_parked(obs: Obs, tick: float) -> bool:
+    """True when wire activity is tracked, nothing completed this tick, and either no attempt is
+    on the wire (all admitted rows are parked in sleeps/waits) or every active on-wire attempt
+    is a brief retry probe (active_retries >= active and oldest_active_s < tick). Any active
+    fresh first attempt keeps the tick unparked."""
+    if obs.active is None or obs.successes > 0:
+        return False
+    if obs.active == 0:
+        return True
+    return obs.active_retries >= obs.active and obs.oldest_active_s is not None and obs.oldest_active_s < tick
+
+
 def _above(ceiling: int) -> int:
     """The window an eighth over a backpressure ceiling, and at least one over it: the most a
     probe of it may try."""
@@ -280,9 +295,13 @@ class Auto:
     6. cut:queue — engine queue above target (waiting > hi): step down by the excess, at least
        `step`, at most half the window (the queue may hold other clients' requests). Not before
        the first completion ever: a cold engine queues the whole initial window.
-    7. hold:kept / revert / hold:ack — a trial is open: judge it once its evidence is in.
-    8. hold — window under 80% used (the source sets the pace), or a queue in band.
-    9. hold:ack / hold:plateau / hold:jitter / trial:up / trial:down / hold:ceiling / hold:floor
+    7. hold — wire activity is tracked, nothing completed this tick, and no attempt has been
+       continuously active across the tick (all admitted rows parked in a paced 429 Retry-After
+       sleep or retry backoff, or only brief retry probes started during this tick): hold the
+       window and search state without judging an open trial on stale evidence or opening a new one.
+    8. hold:kept / revert / hold:ack — a trial is open: judge it once its evidence is in.
+    9. hold — window under 80% used (the source sets the pace), or a queue in band.
+    10. hold:ack / hold:plateau / hold:jitter / trial:up / trial:down / hold:ceiling / hold:floor
        — steady: wait for an evidence window (`limit` completions and two throughput samples),
        wait out the backoff and, after a failed trial, a random 0 to JITTER_TICKS more ticks on
        which the trial is due (clients sharing one endpoint must not open trials in lockstep;
@@ -482,6 +501,7 @@ def _keep_samples(samples: tuple[Sample, ...], limit: int) -> tuple[Sample, ...]
 
 def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> State:
     tick = _tick(obs)
+    parked_tick = _is_parked(obs, tick)
     state = replace(
         state,
         clock=state.clock + tick,
@@ -504,22 +524,34 @@ def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> State:
         # the latency at the trial's start, or the first one seen if none was known then; not a
         # later one, which an overshooting trial inflates with its own queueing
         latency = state.phase.latency_s or obs.latency_s or 0.0
-        state = replace(state, phase=replace(state.phase, ticks=state.phase.ticks + 1, latency_s=latency))
+        if parked_tick:
+            # parked quota-sleep time is not a tick of the trial window: shift `opened` so it
+            # does not count toward settled_by()
+            phase = replace(state.phase, opened=state.phase.opened + tick, latency_s=latency)
+        else:
+            phase = replace(state.phase, ticks=state.phase.ticks + 1, latency_s=latency)
+        state = replace(state, phase=phase)
     if isinstance(state.phase, Settling):
         age = state.clock - state.phase.since
+        oldest_work_s = obs.oldest_active_s if obs.active is not None else obs.oldest_s
         draining = (
-            obs.oldest_s is not None and obs.oldest_s > age and age <= auto.patience_s(obs, state.latency_s)
+            oldest_work_s is not None and oldest_work_s > age and age <= auto.patience_s(obs, state.latency_s)
         )
         if state.clock <= state.phase.until or draining:
             return replace(state, silent_s=0.0, samples=())  # the old window is not evidence
         state = replace(state, phase=state.phase.then)  # drained
-    silent = obs.inflight >= limit and obs.successes == 0
+    if obs.active is not None:
+        silent = not parked_tick and obs.inflight >= limit and obs.successes == 0
+    else:
+        silent = obs.inflight >= limit and obs.successes == 0
     state = replace(
         state,
         stall_armed=state.stall_armed or obs.successes > 0,
         silent_s=state.silent_s + tick if silent else 0.0,
     )
-    if not obs.input_bound and obs.inflight >= int(limit * 0.8):  # only a used window is evidence
+    if (
+        not obs.input_bound and not parked_tick and obs.inflight >= int(limit * 0.8)
+    ):  # only a used window is evidence
         sample = Sample(state.clock, obs.tok_s, obs.successes / tick, obs.successes)
         state = replace(state, samples=_keep_samples(state.samples + (sample,), limit))
     return state
@@ -591,7 +623,12 @@ def kv_full(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
 
 
 def stalled(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    return state.stall_armed and state.silent_s >= auto.patience_s(obs, state.latency_s)
+    patience = auto.patience_s(obs, state.latency_s)
+    if not (state.stall_armed and state.silent_s >= patience):
+        return False
+    if obs.active is not None and obs.oldest_active_s is not None:
+        return obs.oldest_active_s >= patience
+    return True
 
 
 def input_bound(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
@@ -602,6 +639,10 @@ def queue_above_band(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
     """More waiting than the band allows, once anything has completed (a cold engine queues the
     whole initial window)."""
     return state.acked_ever and obs.waiting is not None and obs.waiting > auto.hi
+
+
+def parked(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
+    return _is_parked(obs, _tick(obs))
 
 
 def trial_open(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
@@ -730,6 +771,7 @@ RULES: tuple[Rule, ...] = (
     when(stalled, halve("cut:stall")),
     when(input_bound, hold("hold:input_bound")),
     when(queue_above_band, step_down_by_queue),
+    when(parked, hold("hold")),
     when(trial_open, judge_trial),
     when(underused_or_queue_in_band, hold("hold")),
     when(always, open_trial),

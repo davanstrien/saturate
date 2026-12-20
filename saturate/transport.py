@@ -649,18 +649,29 @@ async def call_endpoint(
             elif sent_once and RETRY_ACTIVE and not math.isinf(rem):
                 cap_s = rem
 
+            if not sent_once and on_admit is not None:
+                on_admit()  # outside transport try/except: callback errors always propagate directly
+                on_admit = None
+                if slot.is_trial:
+                    trial_left = slot.trial_timeout_s()  # revalidate if on_admit advanced the clock
+                    assert trial_left is not None
+                    cap_s = (
+                        min(rem, trial_left)
+                        if (sent_once and RETRY_ACTIVE and not math.isinf(rem))
+                        else trial_left
+                    )
+                else:
+                    breaker.check_alive()
+
             a0 = time.monotonic()
 
             def _before_post() -> None:
-                nonlocal sent_once, a0, on_admit
+                nonlocal sent_once, a0
                 if slot.is_trial:
                     slot.trial_timeout_s()
                 else:
                     breaker.check_alive()
                 if not sent_once:
-                    if on_admit is not None:
-                        on_admit()
-                        on_admit = None
                     sent_once = True
                 else:
                     observe(Attempt(retry=True))  # CONTRACT §6: every wire resend, in the tick it starts

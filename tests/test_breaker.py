@@ -292,38 +292,75 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
             )
         assert posts == 0 and b1.dead
 
-        # A2: Deadline expires in the create_task scheduling gap before client.post() starts -> 0 posts!
+        # A2: Deadline expires in the create_task scheduling gap on an ACTUAL RESEND (attempt 2)
+        # -> 0 extra posts and 0 phantom retry telemetry events!
         now = 0.0
-        b_gap = Breaker(threshold=1, probe_interval=0.1, max_open_s=5.0)
+        b_gap = Breaker(threshold=1, probe_interval=0.0, max_open_s=5.0)
         b_gap.fail()
         gap_posts = 0
 
-        class _GapNeverSend:
+        class _GapFailOnceThenNever:
             timeouts = Timeouts()
 
             async def post(self, *a, **kw):
                 nonlocal gap_posts
                 gap_posts += 1
+                if gap_posts == 1:
+                    return Reply(503, {}, b"down")
                 return Reply(200, {}, b"{}")
 
         monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
         gap_attempts: list[Attempt] = []
         t_gap = asyncio.create_task(
             call_endpoint(
-                cast(HttpClient, _GapNeverSend()),
+                cast(HttpClient, _GapFailOnceThenNever()),
                 "http://x",
                 make_json_request("/r", {}),
                 b_gap,
                 gap_attempts.append,
             )
         )
-        # Advance clock in a ready callback queued right behind call_endpoint creating _post() task.
-        asyncio.get_running_loop().call_soon(lambda: None)
-        await asyncio.sleep(0)  # call_endpoint reaches _send -> schedules _post() task
-        now = 6.0  # expires deadline BEFORE _post() starts executing!
+        # Let trial 1 complete (503) and yield via probe_interval==0, then re-enter _send for resend #2.
+        for _ in range(4):
+            await asyncio.sleep(0)
+        assert gap_posts == 1
+        now = 6.0  # expires deadline BEFORE resend #2's _post() executes!
         with pytest.raises(FatalTransportError):
             await t_gap
-        assert gap_posts == 0 and gap_attempts == [] and b_gap.dead
+        assert gap_posts == 1 and sum(a.retry for a in gap_attempts) == 0 and b_gap.dead
+
+        # A3: on_admit() raising TimeoutError propagates directly (never caught as transport failure),
+        # and on_admit() advancing the clock past the outage deadline aborts before posting.
+        now = 0.0
+        b_cb = Breaker(threshold=1, probe_interval=0.1, max_open_s=5.0)
+        b_cb.fail()
+        cb_attempts: list[Attempt] = []
+        with pytest.raises(TimeoutError, match="from-callback"):
+            await call_endpoint(
+                cast(HttpClient, _NeverSend()),
+                "http://x",
+                make_json_request("/r", {}),
+                b_cb,
+                cb_attempts.append,
+                on_admit=lambda: (_ for _ in ()).throw(TimeoutError("from-callback")),
+            )
+        assert posts == 0 and cb_attempts == [] and b_cb.is_open and b_cb._outage is not None
+        assert b_cb._outage.owner is None  # trial lease released on callback error
+
+        def advance_past_deadline() -> None:
+            nonlocal now
+            now = 6.0
+
+        with pytest.raises(FatalTransportError):
+            await call_endpoint(
+                cast(HttpClient, _NeverSend()),
+                "http://x",
+                make_json_request("/r", {}),
+                b_cb,
+                lambda _: None,
+                on_admit=advance_past_deadline,
+            )
+        assert posts == 0 and b_cb.dead
 
         # B: Late trial 200 past deadline raises FatalTransportError (both without AND with prior _die).
         monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
@@ -975,7 +1012,7 @@ def test_seam_7_one_shot_multipart_and_strict_binary_tts_recovery(tmp_path, monk
 
 class _BreakerStateMachine(RuleBasedStateMachine):
     """Drives real `Breaker.attempt()` tasks over a virtual clock with an independent model:
-    thresholds 1-3, zero & positive pacing, FIFO queue tracking, composite same-tick
+    thresholds 1-2, zero & positive pacing, FIFO queue tracking, composite same-tick
     close+reopen and cancel-after-notify interleavings, stale permits, and strict deadline death."""
 
     _runs: ClassVar[int] = 0

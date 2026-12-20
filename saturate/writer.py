@@ -22,6 +22,7 @@ from saturate.core import Done
 from saturate.sink import (
     Shard,
     Sink,
+    cap_error,
     error_row,
 )
 from saturate.sink import (
@@ -317,7 +318,7 @@ def _record(done: Done, probe, stats: Stats) -> dict:
         stats.rows_failed += 1
         kind = done.error_kind if done.error_kind is not None else error_class(done.error)
         stats.error_counts[kind] = stats.error_counts.get(kind, 0) + 1
-        return {"id": done.id, "error": done.error}
+        return {"id": done.id, "error": cap_error(done.error)}
     assert done.out is not None  # a row without an error has an output
     # id/error are reserved columns and ALWAYS win over parse output —
     # a parse returning e.g. the OpenAI response id must not break resume

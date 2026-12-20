@@ -21,7 +21,7 @@ from hypothesis.stateful import (
     run_state_machine_as_test,
 )
 
-from saturate import FileSink, ParquetSink, Stats, read_output, skip_done
+from saturate import FileSink, ParquetSink, Stats, read_errors, read_output, skip_done
 
 
 def test_filesink_resume_roundtrip(tmp_path):
@@ -188,7 +188,7 @@ def test_read_output_skips_duplicate_columns(tmp_path, caplog):
     assert "skipping unreadable" in caplog.text
 
 
-@pytest.mark.parametrize("names", [["id"], ["error"], ["id", "id", "error"]])
+@pytest.mark.parametrize("names", [["error"], ["other"], ["id", "id"], ["id", "id", "error"]])
 def test_existing_ids_falls_back_on_missing_or_ambiguous_columns(tmp_path, names):
     from saturate import ParquetSink
 
@@ -202,48 +202,53 @@ def test_existing_ids_falls_back_on_missing_or_ambiguous_columns(tmp_path, names
 
 
 def test_mixed_success_error_parts_union(tmp_path):
-    """A dir holding success-only AND error-only parts must stay readable by
-    external consumers (a null-typed error column must not break the union)."""
+    """Successes land in clean part-*.parquet (no error column); errors land in
+    __saturate/errors/*.jsonl (zero Parquet part on error-only flushes)."""
     import pyarrow.dataset as ds
 
-    from saturate import ParquetSink
+    from saturate import ParquetSink, read_errors
 
     sink = ParquetSink(str(tmp_path), flush_every=1)
-    sink.append({"id": "ok1", "response": "fine", "error": None})  # part 1: all-null error
-    sink.append({"id": "bad1", "error": "http 400: nope"})  # part 2: string error
-    parts = sorted(str(p) for p in tmp_path.glob("part-*.parquet"))  # the CONTRACT reader pattern
+    sink.append({"id": "ok1", "response": "fine", "error": None})  # part 1: clean success
+    sink.append({"id": "bad1", "error": "http 400: nope"})  # error sidecar only, no part
+    parts = sorted(str(p) for p in tmp_path.glob("part-*.parquet"))
+    assert len(parts) == 1
     t = ds.dataset(parts, format="parquet").to_table()
-    recs = {r["id"]: r for r in t.to_pylist()}
-    assert recs["ok1"]["error"] is None and recs["bad1"]["error"].startswith("http 400")
+    assert t.column_names == ["id", "response"]
+    assert t.to_pylist() == [{"id": "ok1", "response": "fine"}]
+    assert dict(read_errors(tmp_path)) == {"bad1": "http 400: nope"}
 
 
 def test_error_row_first_keeps_success_columns(tmp_path):
-    """from_pylist takes the schema from row 0 — an error row at
-    the head of a batch must not silently drop later success columns."""
-    from saturate import ParquetSink
+    """Partitioning before Arrow construction keeps error rows out of Parquet parts while
+    preserving every success column."""
+    from saturate import ParquetSink, read_errors
 
     sink = ParquetSink(str(tmp_path), flush_every=2)
     sink.append({"id": "bad", "error": "http 400: nope"})
     sink.append({"id": "ok", "text": "hi", "error": None})
     part = sorted(tmp_path.glob("part-*.parquet"))[0]
-    recs = {r["id"]: r for r in pq.read_table(part).to_pylist()}
-    assert recs["ok"]["text"] == "hi" and recs["bad"]["text"] is None
+    table = pq.read_table(part)
+    assert "error" not in table.column_names
+    assert table.to_pylist() == [{"id": "ok", "text": "hi"}]
+    assert dict(read_errors(tmp_path)) == {"bad": "http 400: nope"}
 
 
 def test_null_first_then_typed_column_evolves(tmp_path):
     """All-null columns are dropped from their part
     (sparse, §1) so a later real type — string OR float — can never conflict
     with a premature guess already on disk. read_output unifies across parts."""
-    from saturate import ParquetSink
+    from saturate import ParquetSink, read_errors
 
     sink = ParquetSink(str(tmp_path), flush_every=1)
-    sink.append({"id": "a", "text": None, "score": None, "error": None})  # part 1: sparse {id,error}
+    sink.append({"id": "a", "text": None, "score": None, "error": None})  # part 1: {id}
     sink.append({"id": "b", "text": "hi", "score": 1.5, "error": None})  # part 2: real types appear
-    sink.append({"id": "c", "error": "http 400: nope"})  # part 3: error-only
+    sink.append({"id": "c", "error": "http 400: nope"})  # error sidecar only
     for part in tmp_path.glob("part-*.parquet"):
         pq.read_table(part)  # every part individually readable, no null/typed conflicts
     got = dict(read_output(str(tmp_path)))
     assert got == {"a": {}, "b": {"text": "hi", "score": 1.5}}
+    assert dict(read_errors(str(tmp_path))) == {"c": "http 400: nope"}
 
 
 def test_declared_schema_is_stable_in_any_order(tmp_path):
@@ -252,36 +257,36 @@ def test_declared_schema_is_stable_in_any_order(tmp_path):
     import pyarrow.dataset as ds
     import pytest
 
-    from saturate import ParquetSink
+    from saturate import ParquetSink, read_errors
 
-    schema = pa.schema(
-        [("id", pa.string()), ("error", pa.string()), ("text", pa.string()), ("score", pa.float64())]
-    )
+    schema = pa.schema([("id", pa.string()), ("text", pa.string()), ("score", pa.float64())])
     sink = ParquetSink(str(tmp_path), flush_every=1, schema=schema)
-    sink.append({"id": "e", "error": "http 400: nope"})  # error-only first
+    sink.append({"id": "e", "error": "http 400: nope"})  # error-only first -> sidecar only
     sink.append({"id": "a", "score": None, "error": None})  # null before type
     sink.append({"id": "b", "text": "hi", "score": 1.5, "error": None})  # full row last
     parts = sorted(str(p) for p in tmp_path.glob("part-*.parquet"))
+    assert len(parts) == 2
     t = ds.dataset(parts, format="parquet").to_table()
-    assert t.schema.field("score").type == pa.float64() and len(t) == 3
+    assert t.schema.field("score").type == pa.float64() and len(t) == 2
+    assert dict(read_errors(str(tmp_path))) == {"e": "http 400: nope"}
     with pytest.raises(ValueError, match="outside the declared schema"):
         sink.append({"id": "x", "surprise": 1, "error": None})
         sink.flush()
-    with pytest.raises(ValueError, match="id and error"):
+    with pytest.raises(ValueError, match="missing id"):
         ParquetSink(str(tmp_path), schema=pa.schema([("text", pa.string())]))
 
 
 def test_declared_type_mismatch_becomes_error_row(tmp_path):
     """The probe validates against the DECLARED schema: declared score: float64 +
-    {'score': 'not-a-number'} becomes a durable error row, not a row counted as processed
-    that dies at flush with no record. Overflow ints and extra fields are error rows too."""
+    {'score': 'not-a-number'} becomes a durable error record, not a row counted as processed
+    that dies at flush with no record. Overflow ints and extra fields are error records too."""
     import asyncio
 
-    from saturate import ParquetSink
+    from saturate import ParquetSink, read_errors
     from saturate.core import Done
     from saturate.sink import drain
 
-    schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("score", pa.float64())])
+    schema = pa.schema([("id", pa.string()), ("score", pa.float64())])
     usage = {"prompt_tokens": 2, "completion_tokens": 3}
 
     async def results():
@@ -296,45 +301,40 @@ def test_declared_type_mismatch_becomes_error_row(tmp_path):
     assert (stats.rows_processed, stats.rows_failed) == (1, 4)
     assert (stats.prompt_tokens, stats.completion_tokens) == (8, 12)
     assert sink.existing_ids(retry_errors=True) == {"good"}  # bad rows durable + healable
+    assert set(dict(read_errors(str(tmp_path)))) == {"bad-type", "bad-overflow", "bad-extra", "bad-request"}
 
 
-@pytest.mark.parametrize("missing", [("id",), ("error",), ("id", "error")])
-def test_declared_schema_names_missing_columns_and_shows_a_fix(tmp_path, missing):
+def test_declared_schema_names_missing_id_and_rejects_error_column(tmp_path):
     from saturate import ParquetSink
 
-    schema = pa.schema([(n, pa.string()) for n in ("id", "error", "label") if n not in missing])
-    with pytest.raises(ValueError, match="id and error") as exc:
-        ParquetSink(tmp_path, schema=schema)
+    with pytest.raises(ValueError, match="missing id") as exc:
+        ParquetSink(tmp_path, schema=pa.schema([("label", pa.string())]))
     message = str(exc.value)
-    assert f"missing {' and '.join(missing)}." in message
-    assert 'pa.schema([("id", pa.string()), ("error", pa.string()), ("label", pa.string())])' in message
-    assert "parse() returns only your fields" in message and "saturate supplies id and error" in message
+    assert 'pa.schema([("id", pa.string()), ("label", pa.string())])' in message
+    assert "parse() returns only your fields" in message and "saturate supplies id" in message
+
+    for err_schema in (
+        pa.schema([("id", pa.string()), ("error", pa.string()), ("label", pa.string())]),
+        pa.schema([("error", pa.string()), ("label", pa.string())]),
+    ):
+        with pytest.raises(ValueError, match="remove the 'error' column") as exc_err:
+            ParquetSink(tmp_path, schema=err_schema)
+        assert "__saturate/errors/*.jsonl" in str(exc_err.value)
+        assert "read_errors()" in str(exc_err.value)
 
 
-@pytest.mark.parametrize(
-    "fields, reason",
-    [
-        ([("id", pa.int64()), ("error", pa.string())], "id must be string"),
-        ([("id", pa.string()), ("error", pa.int64())], "error must be nullable string"),
-        (
-            [("id", pa.string()), pa.field("error", pa.string(), nullable=False)],
-            "error must be nullable string",
-        ),
-    ],
-)
-def test_declared_schema_requires_contract_types(tmp_path, fields, reason):
+def test_declared_schema_requires_string_id(tmp_path):
     from saturate import ParquetSink
 
-    with pytest.raises(ValueError, match=reason):
-        ParquetSink(tmp_path, schema=pa.schema(fields))
+    with pytest.raises(ValueError, match="id must be string"):
+        ParquetSink(tmp_path, schema=pa.schema([("id", pa.int64()), ("label", pa.string())]))
 
 
 @pytest.mark.parametrize(
     "fields, dup",
     [
-        ([("id", pa.string()), ("id", pa.int64()), ("error", pa.string())], "id"),
-        ([("id", pa.string()), ("error", pa.string()), ("error", pa.int64())], "error"),
-        ([("id", pa.string()), ("error", pa.string()), ("x", pa.int64()), ("x", pa.string())], "x"),
+        ([("id", pa.string()), ("id", pa.int64())], "id"),
+        ([("id", pa.string()), ("x", pa.int64()), ("x", pa.string())], "x"),
     ],
 )
 def test_declared_schema_rejects_duplicate_field_names(tmp_path, fields, dup):
@@ -344,50 +344,91 @@ def test_declared_schema_rejects_duplicate_field_names(tmp_path, fields, dup):
         ParquetSink(tmp_path, schema=pa.schema(fields))
 
 
-def test_declared_schema_allows_nonnullable_id(tmp_path):
-    from saturate import ParquetSink
-
-    schema = pa.schema([pa.field("id", pa.string(), nullable=False), ("error", pa.string())])
-    sink = ParquetSink(tmp_path, schema=schema, flush_every=1)
-    sink.append({"id": "a", "error": "failed"})
-    assert sink.existing_ids() == {"a"}
-
-
-def test_declared_schema_rejects_nonnullable_user_fields(tmp_path):
-    """Error rows write user fields as null — a declared
-    non-nullable field would crash the Parquet write with no durable record."""
-    import pytest
-
-    from saturate import ParquetSink
-
-    schema = pa.schema(
-        [
-            ("id", pa.string()),
-            ("error", pa.string()),
-            pa.field("score", pa.float64(), nullable=False),
-            pa.field("label", pa.string(), nullable=False),
-        ]
-    )
-    with pytest.raises(ValueError, match="nullable=True") as exc:
-        ParquetSink(tmp_path, schema=schema)
-    message = str(exc.value)
-    assert "score" in message and "label" in message
-    assert "error rows leave these fields null" in message and "default" in message
-
-
-def test_declared_schema_error_row_is_durable(tmp_path):
-    """An ordinary error Done under a declared schema must land as
-    a durable sparse error row."""
+def test_declared_schema_allows_nonnullable_id_and_user_fields(tmp_path):
+    """Success-only Parquet parts allow non-nullable user fields; null values are rejected in
+    probe() (becoming durable error records under drain()) and in direct flush()."""
     import asyncio
 
-    from saturate import ParquetSink
+    from saturate import ParquetSink, read_errors
     from saturate.core import Done
     from saturate.sink import drain
 
-    schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("score", pa.float64())])
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string(), nullable=False),
+            pa.field("score", pa.float64(), nullable=False),
+            pa.field("label", pa.string(), nullable=False),
+            pa.field(
+                "meta",
+                pa.struct([pa.field("tag", pa.string(), nullable=False)]),
+                nullable=True,
+            ),
+            pa.field("items", pa.list_(pa.field("item", pa.int64(), nullable=False)), nullable=True),
+        ]
+    )
+    sink = ParquetSink(tmp_path / "run", schema=schema, flush_every=2)
+    rows = [
+        Done("ok1", {}, {"score": 1.5, "label": "pos", "meta": {"tag": "t1"}, "items": [1, 2]}, None, {}),
+        Done("ok2", {}, {"score": 2.0, "label": "neg", "meta": None, "items": None}, None, {}),
+        Done("null-score", {}, {"score": None, "label": "pos", "meta": None, "items": None}, None, {}),
+        Done("missing-label", {}, {"score": 1.0, "meta": None, "items": None}, None, {}),
+        Done(
+            "null-nested",
+            {},
+            {"score": 1.0, "label": "pos", "meta": {"tag": None}, "items": None},
+            None,
+            {},
+        ),
+        Done(
+            "null-list-item",
+            {},
+            {"score": 1.0, "label": "pos", "meta": None, "items": [1, None]},
+            None,
+            {},
+        ),
+        Done("http-err", {}, None, "http 500", {}),
+    ]
+    stats = asyncio.run(drain(iter_async(rows), sink))
+    assert (stats.rows_processed, stats.rows_failed) == (2, 5)
+    assert sink.existing_ids(retry_errors=True) == {"ok1", "ok2"}
+    assert set(dict(read_errors(tmp_path / "run"))) == {
+        "null-score",
+        "missing-label",
+        "null-nested",
+        "null-list-item",
+        "http-err",
+    }
+    assert dict(read_output(tmp_path / "run")) == {
+        "ok1": {"score": 1.5, "label": "pos", "meta": {"tag": "t1"}, "items": [1, 2]},
+        "ok2": {"score": 2.0, "label": "neg", "meta": None, "items": None},
+    }
+    for part in (tmp_path / "run").glob("part-*.parquet"):
+        assert pq.read_schema(part) == schema
+
+    # Direct append without probe() still fails fast at flush() instead of writing nulls.
+    direct = ParquetSink(tmp_path / "direct", schema=schema, flush_every=10)
+    direct.append({"id": "bad", "score": None, "label": "pos", "meta": None, "items": None})
+    with pytest.raises(ValueError, match="non-nullable"):
+        direct.flush()
+    assert list((tmp_path / "direct").glob("part-*.parquet")) == []
+
+
+def test_declared_schema_error_row_is_durable(tmp_path):
+    """An ordinary error Done under a declared schema lands in __saturate/errors/*.jsonl
+    with zero Parquet parts created."""
+    import asyncio
+
+    from saturate import ParquetSink, read_errors
+    from saturate.core import Done
+    from saturate.sink import drain
+
+    schema = pa.schema([("id", pa.string()), ("score", pa.float64())])
     sink = ParquetSink(str(tmp_path), flush_every=1, schema=schema)
     asyncio.run(drain(iter_async([Done("x", {}, None, "http 500 after retries", {})]), sink))
     assert sink.existing_ids() == {"x"}
+    assert sink.existing_ids(retry_errors=True) == set()
+    assert list(tmp_path.glob("part-*.parquet")) == []
+    assert dict(read_errors(str(tmp_path))) == {"x": "http 500 after retries"}
 
 
 def iter_async(items):
@@ -435,20 +476,16 @@ def test_dynamic_type_change_becomes_error_row_at_flush(tmp_path):
     double arriving) is caught at flush and written as an error row — the pinned type
     never moves (widening only the new part would break multi-part reads, CONTRACT §8)
     and flush never raises for a type conflict."""
-    from saturate import ParquetSink
+    from saturate import ParquetSink, read_errors
 
     sink = ParquetSink(str(tmp_path), flush_every=1)
     sink.append({"id": "a", "score": 1, "error": None})
     sink.append({"id": "b", "score": 1.5, "error": None})
     assert sink.existing_ids() == {"a", "b"} and sink.existing_ids(retry_errors=True) == {"a"}
-    recs = {
-        r["id"]: r
-        for _, r in (
-            (r["id"], r) for p in tmp_path.glob("part-*.parquet") for r in pq.read_table(p).to_pylist()
-        )
-    }
-    assert recs["b"]["error"].startswith("parse output not storable") and recs["b"]["score"] is None
-    for part in tmp_path.glob("part-*.parquet"):
+    assert dict(read_errors(tmp_path))["b"].startswith("parse output not storable")
+    parts = list(tmp_path.glob("part-*.parquet"))
+    assert len(parts) == 1
+    for part in parts:
         assert pq.read_schema(part).field("score").type == pa.int64()
 
 
@@ -708,10 +745,11 @@ def test_pinned_schema_is_read_back_on_resume(tmp_path):
     third = ParquetSink(str(tmp_path), flush_every=1)  # run 3: an int, written as int64
     asyncio.run(drain(iter_async([Done("b", {}, {"score": 2}, None, {})]), third))
     parts = sorted(str(p) for p in tmp_path.glob("part-*.parquet"))
-    assert len(parts) == 3
+    assert len(parts) == 2
     for p in parts:
         assert pq.read_schema(p).field("score").type == pa.int64()
-    assert ds.dataset(parts, format="parquet").to_table().num_rows == 3  # readable as one dataset
+    assert ds.dataset(parts, format="parquet").to_table().num_rows == 2  # readable as one dataset
+    assert set(dict(read_errors(str(tmp_path)))) == {"f"}
 
 
 def test_unreadable_newest_part_falls_back_to_an_older_pin(tmp_path, caplog):
@@ -770,9 +808,7 @@ def test_narrow_pinned_types_accept_values_that_fit(tmp_path):
     from saturate.core import Done
     from saturate.sink import drain
 
-    declared = pa.schema(
-        [("id", pa.string()), ("error", pa.string()), ("n", pa.int32()), ("sc", pa.float32())]
-    )
+    declared = pa.schema([("id", pa.string()), ("n", pa.int32()), ("sc", pa.float32())])
     ParquetSink(str(tmp_path), flush_every=1, schema=declared).append(
         {"id": "a", "n": 1, "sc": 0.5, "error": None}
     )
@@ -788,15 +824,21 @@ def test_narrow_pinned_types_accept_values_that_fit(tmp_path):
     assert all(pq.read_schema(p).field("n").type == pa.int32() for p in parts)
 
 
-def test_demoted_row_keeps_a_string_id(tmp_path):
-    """A conflict in the id column itself must still land as an error row, not a raise."""
+def test_parquet_sink_rejects_invalid_ids_and_error_types_at_boundary(tmp_path):
+    """ParquetSink requires non-empty valid UTF-8 string ids and str|None error values."""
     from saturate import ParquetSink
 
     sink = ParquetSink(str(tmp_path), flush_every=2)
-    sink.append({"id": "b", "score": 2, "error": None})
-    sink.append({"id": 7, "score": 3, "error": None})
-    sink.flush()
-    assert sink.existing_ids() == {"b", "7"} and sink.existing_ids(retry_errors=True) == {"b"}
+    for bad_id in (None, "", 7, "\ud800"):
+        with pytest.raises(ValueError, match="record id"):
+            sink.append({"id": bad_id, "score": 3, "error": None})
+        with pytest.raises(ValueError, match="record id"):
+            sink.probe({"id": bad_id, "score": 3, "error": None})
+    with pytest.raises(TypeError, match="record error"):
+        sink.append({"id": "b", "error": 123})
+    with pytest.raises(TypeError, match="record error"):
+        sink.probe({"id": "b", "error": 123})
+    assert sink.existing_ids() == set()
 
 
 def test_begin_run_gives_each_run_its_own_telemetry_file(tmp_path):
@@ -1126,10 +1168,12 @@ def test_existing_ids_concurrent_reads_match_sequential(tmp_path):
     for i, id_ in enumerate(sorted(ids)):
         sink.append({"id": id_, "error": "http 500: nope" if i % 7 == 0 else None})
     manifests = sorted((tmp_path / "__saturate" / "manifest").glob("ids-part-*.parquet"))
-    assert len(manifests) == 200
+    err_files = sorted((tmp_path / "__saturate" / "errors").glob("err-*.jsonl"))
+    errored = {f"row-{i:03d}" for i in range(200) if i % 7 == 0}
+    assert len(manifests) == 200 - len(errored)
+    assert len(err_files) == len(errored)
     manifests[3].unlink()  # uncovered part: scanned individually
     manifests[150].write_bytes(b"not parquet")  # unreadable sidecar: its part is scanned
-    errored = {f"row-{i:03d}" for i in range(200) if i % 7 == 0}
     for workers in (16, 1):
         s = ParquetSink(str(tmp_path), read_workers=workers)
         assert s.existing_ids() == ids
@@ -1698,7 +1742,6 @@ def test_a_declared_schema_rejects_undeclared_nested_keys(tmp_path):
     schema = pa.schema(
         [
             ("id", pa.string()),
-            ("error", pa.string()),
             ("m", pa.struct([("a", pa.int64())])),
             ("items", pa.list_(pa.struct([("k", pa.string())]))),
         ]
@@ -1745,17 +1788,16 @@ def test_an_untyped_nested_field_does_not_clash_within_one_batch(tmp_path):
 
 def test_a_struct_with_a_repeated_field_name_is_an_error_row(tmp_path):
     """A dict cannot repeat a key, but an Arrow StructScalar can repeat a field name. A cast
-    would keep one of the two values without a word, so the row is an error row instead."""
-    from saturate import ParquetSink
+    would keep one of the two values without a word, so the row is demoted to the error sidecar."""
+    from saturate import ParquetSink, read_errors
 
     repeated = pa.StructArray.from_arrays([pa.array([1]), pa.array([2])], names=["x", "x"])[0]
     sink = ParquetSink(str(tmp_path), flush_every=1)
     sink.append({"id": "first", "m": {"x": 0}, "error": None})
     sink.append({"id": "repeated", "m": repeated, "error": None})
-    rows = {r["id"]: r for r in _read_whole_dir(tmp_path)[0].to_pylist()}
-    assert rows["first"]["m"] == {"x": 0}
-    assert rows["repeated"]["m"] is None
-    assert "repeated field name" in rows["repeated"]["error"]
+    assert dict(read_output(tmp_path)) == {"first": {"m": {"x": 0}}}
+    errs = dict(read_errors(tmp_path))
+    assert set(errs) == {"repeated"} and "repeated field name" in errs["repeated"]
     assert sink.rows_demoted == 1
 
 
@@ -1776,26 +1818,27 @@ def _finished_output(tmp_path):
 
 
 def test_a_declared_output_loads_with_load_dataset_and_read_table(tmp_path):
-    """Nothing beside the parts is read as data. With a declared schema every part has the same
-    columns, even a part of error rows only, so the loaders see the raw parts whole."""
+    """Nothing beside the parts is read as data. Parquet parts store successes only (no error
+    column); errors live in __saturate/errors/ and are skipped by raw loaders."""
     datasets = pytest.importorskip("datasets")
     import pyarrow.dataset as ds
 
-    from saturate import ParquetSink
+    from saturate import ParquetSink, read_errors
 
-    schema = pa.schema([("id", pa.string()), ("text", pa.string()), ("error", pa.string())])
+    schema = pa.schema([("id", pa.string()), ("text", pa.string())])
     sink = ParquetSink(str(tmp_path), flush_every=1, schema=schema)
-    sink.append({"id": "bad", "error": "HTTP 400"})  # the first part: an error row
+    sink.append({"id": "bad", "error": "HTTP 400"})  # first flush: error sidecar only, no part
     for i in range(4):
         sink.append({"id": f"r{i}", "text": f"row {i}", "error": None})
     sink.write_telemetry((0, 1), ['{"t": 1}'])
     sink.write_stats((0, 1), "{}")
     sink.write_marker((0, 1))
     loaded = datasets.load_dataset(str(tmp_path), split="train")
-    assert sorted(loaded["id"]) == ["bad", "r0", "r1", "r2", "r3"]
-    assert set(loaded.column_names) == {"id", "text", "error"}
-    assert pq.read_table(str(tmp_path)).num_rows == 5
-    assert ds.dataset(str(tmp_path), format="parquet").count_rows() == 5
+    assert sorted(loaded["id"]) == ["r0", "r1", "r2", "r3"]
+    assert set(loaded.column_names) == {"id", "text"}
+    assert pq.read_table(str(tmp_path)).num_rows == 4
+    assert ds.dataset(str(tmp_path), format="parquet").count_rows() == 4
+    assert dict(read_errors(str(tmp_path))) == {"bad": "HTTP 400"}
 
 
 def test_an_output_in_the_old_layout_resumes(tmp_path):
@@ -1810,13 +1853,13 @@ def test_an_output_in_the_old_layout_resumes(tmp_path):
 
 
 def test_an_output_with_manifests_in_both_layouts_resumes(tmp_path):
-    """An old output resumed by 0.3 holds manifests in _manifest/ and __saturate/manifest/."""
+    """An old output resumed by 0.5 holds manifests in _manifest/ and __saturate/manifest/."""
     from saturate import ParquetSink
 
     _finished_output(tmp_path)
     old = tmp_path / "_manifest"
     old.mkdir()
-    moved = sorted((tmp_path / "__saturate" / "manifest").glob("ids-*.parquet"))[:2]
+    moved = sorted((tmp_path / "__saturate" / "manifest").glob("ids-*.parquet"))[:1]
     for path in moved:
         path.rename(old / path.name)
     assert moved and list((tmp_path / "__saturate" / "manifest").glob("ids-*.parquet"))
@@ -1826,20 +1869,27 @@ def test_an_output_with_manifests_in_both_layouts_resumes(tmp_path):
 
 
 def test_an_inferred_schema_that_grows_is_read_whole_by_read_output_only(tmp_path):
-    """The documented limit (CONTRACT §1): with an inferred schema, a column first seen in a
-    later part is dropped by pq.read_table and fails load_dataset; read_output keeps it.
-    If a pyarrow or datasets release changes either behaviour, this test says so."""
+    """Error-first dynamic outputs now load cleanly (no error-only Parquet part), while a
+    dynamic schema that adds a new success column in a later part still needs read_output()."""
     datasets = pytest.importorskip("datasets")
 
     from saturate import ParquetSink
 
-    sink = ParquetSink(str(tmp_path), flush_every=1)
-    sink.append({"id": "bad", "error": "HTTP 500"})  # the first part has {id, error} only
-    sink.append({"id": "ok", "text": "hi", "error": None})
-    assert sorted(pq.read_table(str(tmp_path)).column_names) == ["error", "id"]  # text dropped
+    err_first = tmp_path / "err_first"
+    ef_sink = ParquetSink(str(err_first), flush_every=1)
+    ef_sink.append({"id": "bad", "error": "HTTP 500"})  # writes JSONL only, zero Parquet parts
+    ef_sink.append({"id": "ok", "text": "hi", "error": None})
+    assert sorted(pq.read_table(str(err_first)).column_names) == ["id", "text"]
+    assert datasets.load_dataset(str(err_first), split="train")["text"] == ["hi"]
+
+    growing = tmp_path / "growing"
+    sink = ParquetSink(str(growing), flush_every=1)
+    sink.append({"id": "a", "base": 1, "error": None})
+    sink.append({"id": "b", "base": 2, "text": "hi", "error": None})
+    assert sorted(pq.read_table(str(growing)).column_names) == ["base", "id"]  # text dropped
     with pytest.raises(datasets.exceptions.DatasetGenerationError):
-        datasets.load_dataset(str(tmp_path), split="train")
-    assert dict(read_output(str(tmp_path))) == {"ok": {"text": "hi"}}
+        datasets.load_dataset(str(growing), split="train")
+    assert dict(read_output(str(growing))) == {"a": {"base": 1}, "b": {"base": 2, "text": "hi"}}
 
 
 def test_an_output_in_a_subdirectory_loads_with_data_dir(tmp_path):
@@ -1848,7 +1898,7 @@ def test_an_output_in_a_subdirectory_loads_with_data_dir(tmp_path):
 
     from saturate import ParquetSink
 
-    schema = pa.schema([("id", pa.string()), ("text", pa.string()), ("error", pa.string())])
+    schema = pa.schema([("id", pa.string()), ("text", pa.string())])
     sink = ParquetSink(str(tmp_path / "data"), flush_every=1, schema=schema)
     sink.append({"id": "r0", "text": "row 0", "error": None})
     sink.write_marker((0, 1))
@@ -1930,20 +1980,24 @@ def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
         sink.append({"id": "r1", "text": None, "error": "http 400"})
         assert len(batch_calls) == 1
         bucket_id, add, delete = batch_calls[0]
-        assert bucket_id == "owner/buck" and delete is None and len(add) == 2
-        (part_bytes, part_key), (man_bytes, man_key) = add
+        assert bucket_id == "owner/buck" and delete is None and len(add) == 3
+        (part_bytes, part_key), (man_bytes, man_key), (err_bytes, err_key) = add
         assert part_key.startswith(f"{expected_prefix}part-") and part_key.endswith(".parquet")
         part_name = part_key.rsplit("/", 1)[-1]
         assert man_key == f"{expected_prefix}__saturate/manifest/ids-{part_name}"
+        assert err_key.startswith(f"{expected_prefix}__saturate/errors/err-") and err_key.endswith(".jsonl")
+        err_name = err_key.rsplit("/", 1)[-1]
         part_table = pq.read_table(pa.BufferReader(part_bytes))
         man_table = pq.read_table(pa.BufferReader(man_bytes))
-        assert part_table.to_pylist() == [
-            {"id": "r0", "text": "a", "error": None},
-            {"id": "r1", "text": None, "error": "http 400"},
+        assert part_table.column_names == ["id", "text"]
+        assert part_table.to_pylist() == [{"id": "r0", "text": "a"}]
+        assert man_table.column_names == ["id"]
+        assert man_table.to_pylist() == [{"id": "r0"}]
+        assert err_bytes == b'{"id":"r1","error":"http 400"}\n'
+        assert invalidated == [
+            f"{sink.root}/__saturate/manifest/ids-{part_name}",
+            f"{sink.root}/__saturate/errors/{err_name}",
         ]
-        assert man_table.column_names == ["id", "error"]
-        assert man_table.to_pylist() == [{"id": "r0", "error": None}, {"id": "r1", "error": "http 400"}]
-        assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"]
         assert sink.rows_written == 2
 
 
@@ -2080,11 +2134,9 @@ def test_hf_dataset_flush_uses_single_create_commit(monkeypatch):
     part_name = ops_second[0].path_in_repo.rsplit("/", 1)[-1]
     assert ops_second[1].path_in_repo == f"data/__saturate/manifest/ids-{part_name}"
     assert pq.read_table(pa.BufferReader(ops_second[0].path_or_fileobj)).to_pylist() == [
-        {"id": "r0", "text": "hello", "error": None}
+        {"id": "r0", "text": "hello"}
     ]
-    assert pq.read_table(pa.BufferReader(ops_second[1].path_or_fileobj)).to_pylist() == [
-        {"id": "r0", "error": None}
-    ]
+    assert pq.read_table(pa.BufferReader(ops_second[1].path_or_fileobj)).to_pylist() == [{"id": "r0"}]
     assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"] and sink.rows_written == 1
 
     # Persistent failure exhausts retries, invalidates cache (falling back to full clear on error),
@@ -2236,7 +2288,6 @@ def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
     schema = pa.schema(
         [
             ("id", pa.string()),
-            ("error", pa.string()),
             ("img", pa.struct([("bytes", pa.binary()), ("path", pa.string())])),
         ],
         metadata=meta,
@@ -2257,23 +2308,22 @@ def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
     assert isinstance(sink, ParquetSink)
     assert carrier.calls == 1
     # Mutating the carrier after construction cannot change the sink's resolved schema.
-    carrier._arrow = pa.schema([("id", pa.string()), ("error", pa.string())])
+    carrier._arrow = pa.schema([("id", pa.string())])
     sink.append({"id": "r1", "img": {"bytes": b"\x89PNG", "path": "a.png"}, "error": None})
     sink.append({"id": "r2", "error": "http 400"})
     assert carrier.calls == 1
 
     parts = sorted((tmp_path / "out").glob("part-*.parquet"))
-    assert len(parts) == 2
-    for part in parts:
-        part_schema = pq.read_schema(part)
-        assert part_schema.metadata is not None
-        assert part_schema.metadata.get(b"huggingface") == meta[b"huggingface"]
+    assert len(parts) == 1
+    part_schema = pq.read_schema(parts[0])
+    assert part_schema.metadata is not None
+    assert part_schema.metadata.get(b"huggingface") == meta[b"huggingface"]
 
     manifests = sorted((tmp_path / "out" / "__saturate" / "manifest").glob("ids-*.parquet"))
-    assert len(manifests) == 2
-    for man in manifests:
-        man_schema = pq.read_schema(man)
-        assert not (man_schema.metadata and b"huggingface" in man_schema.metadata)
+    assert len(manifests) == 1
+    man_schema = pq.read_schema(manifests[0])
+    assert not (man_schema.metadata and b"huggingface" in man_schema.metadata)
+    assert dict(read_errors(tmp_path / "out")) == {"r2": "http 400"}
 
     # Invalid schema carriers raise TypeError before creating the output directory.
     class BadCarrier:
@@ -2303,7 +2353,6 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
     features = datasets.Features(
         {
             "id": datasets.Value("string"),
-            "error": datasets.Value("string"),
             "img": datasets.Image(),
             "label": datasets.ClassLabel(names=["cat", "dog"]),
         }
@@ -2324,24 +2373,24 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
 
     loaded = datasets.load_dataset(str(out), split="train")
     assert loaded.features["label"].names == ["cat", "dog"]
+    assert set(loaded.column_names) == {"id", "img", "label"}
     by_id = {row["id"]: row for row in loaded}
-    assert set(by_id) == {"ok-1", "bad-extra", "err-1"}
+    assert set(by_id) == {"ok-1"}
     assert isinstance(by_id["ok-1"]["img"], pil_image.Image)
     assert by_id["ok-1"]["img"].size == (6, 4)
     assert by_id["ok-1"]["label"] == 1
-    assert by_id["err-1"]["img"] is None and by_id["err-1"]["label"] is None
-    assert by_id["bad-extra"]["error"] is not None and by_id["bad-extra"]["img"] is None
+    errs = dict(read_errors(out))
+    assert set(errs) == {"bad-extra", "err-1"} and errs["err-1"] == "http 500"
 
     # Fixed-length datasets.List(..., length=1) maps to pa.FixedSizeListType: on PyArrow >= 26
-    # same-part mixed good + error rows must round-trip through read_output() and load_dataset(),
-    # while undeclared nested keys are rejected. On PyArrow < 26, ParquetSink rejects declared
-    # fixed-size lists at construction before creating the output directory (Arrow #35692).
+    # mixed good + error runs round-trip cleanly through read_output(), read_errors(), and
+    # load_dataset(), while undeclared nested keys are rejected. On PyArrow < 26, ParquetSink
+    # rejects declared fixed-size lists at construction before creating the output directory.
     from saturate.schema import pyarrow_version
 
     fixed_features = datasets.Features(
         {
             "id": datasets.Value("string"),
-            "error": datasets.Value("string"),
             "fixed_items": datasets.List({"k": datasets.Value("string")}, length=1),
         }
     )
@@ -2359,18 +2408,13 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
         ]
         fixed_stats = asyncio.run(drain(iter_async(fixed_rows), fixed_sink))
         assert (fixed_stats.rows_processed, fixed_stats.rows_failed) == (1, 2)
-        assert len(list(fixed_out.glob("part-*.parquet"))) == 1  # same-part mixed good + error
+        assert len(list(fixed_out.glob("part-*.parquet"))) == 1
         assert fixed_sink.existing_ids() == {"ok-1", "bad-fixed-list", "err-1"}
         assert fixed_sink.existing_ids(retry_errors=True) == {"ok-1"}
         assert list(read_output(fixed_out)) == [("ok-1", {"fixed_items": [{"k": "v"}]})]
+        assert set(dict(read_errors(fixed_out))) == {"bad-fixed-list", "err-1"}
         loaded_mixed = datasets.load_dataset(str(fixed_out), split="train")
-        mixed_by_id = {row["id"]: row for row in loaded_mixed}
-        assert mixed_by_id["ok-1"]["fixed_items"] == [{"k": "v"}]
-        assert (
-            mixed_by_id["bad-fixed-list"]["error"] is not None
-            and mixed_by_id["bad-fixed-list"]["fixed_items"] is None
-        )
-        assert mixed_by_id["err-1"]["fixed_items"] is None
+        assert loaded_mixed.to_list() == [{"id": "ok-1", "fixed_items": [{"k": "v"}]}]
 
         with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
             fixed_sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
@@ -2409,16 +2453,13 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
     # ParquetSink rejects duplicate nested struct field names upfront before creating output dir.
     dup_out = tmp_path / "dup_out"
     with pytest.raises(ValueError, match="repeated field name"):
-        ParquetSink(
-            dup_out, schema=pa.schema([("id", pa.string()), ("error", pa.string()), ("dup", dup_nested)])
-        )
+        ParquetSink(dup_out, schema=pa.schema([("id", pa.string()), ("dup", dup_nested)]))
     assert not dup_out.exists()
 
     # Build a version-safe ParquetSink schema covering all supported compound containers.
     ver = pyarrow_version()
     fields: list[tuple[str, pa.DataType]] = [
         ("id", pa.string()),
-        ("error", pa.string()),
         ("nested_tup", pa.struct([("inner", pa.struct([("a", pa.int64())]))])),
         ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
     ]
@@ -2508,7 +2549,7 @@ def test_hf_flushes_preserve_part_metadata_and_strip_manifest_metadata(monkeypat
     import huggingface_hub
 
     meta = {b"huggingface": b'{"info": {"features": {"img": {"_type": "Image"}}}}'}
-    schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("text", pa.string())], metadata=meta)
+    schema = pa.schema([("id", pa.string()), ("text", pa.string())], metadata=meta)
 
     class Carrier:
         @property
@@ -2581,7 +2622,7 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     from saturate import ParquetSink
     from saturate.sink import _estimate_bytes
 
-    rec = {"id": "r0", "blob": b"x" * 1024, "error": None}
+    rec = {"id": "r0", "blob": b"x" * 1024}
     weight = _estimate_bytes(rec)
     assert weight > 1024
 
@@ -2868,7 +2909,7 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         )
 
     @initialize(
-        mode=st.sampled_from(["dynamic", "declared_schema", "declared_carrier"]),
+        mode=st.sampled_from(["dynamic", "declared_schema", "declared_carrier", "declared_nonnull"]),
         flush_every=st.sampled_from([3, 5, 1]),
         flush_bytes=st.sampled_from([600, 1200, None]),
     )
@@ -2880,8 +2921,16 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
             self.declared_schema = pa.schema(
                 [
                     ("id", pa.string()),
-                    ("error", pa.string()),
                     ("score", pa.float64()),
+                    ("blob", pa.binary()),
+                ]
+            )
+            self.schema_arg = self.declared_schema
+        elif mode == "declared_nonnull":
+            self.declared_schema = pa.schema(
+                [
+                    pa.field("id", pa.string(), nullable=False),
+                    pa.field("score", pa.float64(), nullable=False),
                     ("blob", pa.binary()),
                 ]
             )
@@ -2891,7 +2940,6 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
             schema = pa.schema(
                 [
                     ("id", pa.string()),
-                    ("error", pa.string()),
                     ("score", pa.float64()),
                     ("blob", pa.binary()),
                 ],
@@ -2974,7 +3022,8 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
     @rule(rid=st.sampled_from(["r0", "r1", "r2", "r3", "r4", "r5"]))
     def append_large_blob(self, rid: str) -> None:
         """Valid schema-compatible row exceeding small flush_bytes thresholds."""
-        self._append_via_probe(rid, {"score": None, "blob": b"B" * 1300})
+        score = 1.0 if self.mode == "declared_nonnull" else None
+        self._append_via_probe(rid, {"score": score, "blob": b"B" * 1300})
 
     @rule(
         rid=st.sampled_from(["r0", "r1", "r2", "r3", "r4", "r5"]),
@@ -3028,8 +3077,9 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
     def heal_error_row(self) -> None:
         assert self.sink is not None
         rid = sorted(self.durable_err - set(self.durable_ok))[0]
-        # Use a schema-compatible payload (float/None fits declared; None fits any dynamic pin).
-        fields: dict[str, Any] = {"score": None, "blob": b"healed"}
+        # Use a schema-compatible payload (float fits declared_nonnull; None fits any dynamic pin).
+        score = 1.0 if self.mode == "declared_nonnull" else None
+        fields: dict[str, Any] = {"score": score, "blob": b"healed"}
         self._append_via_probe(rid, fields)
         if self.buffered:
             self.sink.flush()
@@ -3042,6 +3092,7 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         corrupt_manifest=st.booleans(),
         plant_orphan=st.booleans(),
         plant_truncated_part=st.booleans(),
+        plant_corrupt_error=st.booleans(),
         new_flush_every=st.sampled_from([3, 5, 1]),
         new_flush_bytes=st.sampled_from([600, 1200, None]),
     )
@@ -3051,6 +3102,7 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         corrupt_manifest: bool,
         plant_orphan: bool,
         plant_truncated_part: bool,
+        plant_corrupt_error: bool,
         new_flush_every: int,
         new_flush_bytes: int | None,
     ) -> None:
@@ -3070,11 +3122,17 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         if plant_orphan:
             mdir.mkdir(parents=True, exist_ok=True)
             orphan = mdir / "ids-part-9999999999999-999999-deadbeef.parquet"
-            pq.write_table(pa.Table.from_pylist([{"id": "orphan-id", "error": None}]), orphan)
+            pq.write_table(pa.Table.from_pylist([{"id": "orphan-id"}]), orphan)
         if plant_truncated_part and self.out.exists():
             bad_name = "part-9999999999999-999999-badc0ffe.parquet"
             (self.out / bad_name).write_bytes(b"not parquet")
             self.planted_corrupt_parts.add(bad_name)
+        if plant_corrupt_error and self.out.exists():
+            edir = self.out / "__saturate" / "errors"
+            edir.mkdir(parents=True, exist_ok=True)
+            (edir / "err-9999999999999-999999-deadbeef-0000-n2-b999.jsonl").write_bytes(
+                b'{"id":"ghost","error":"partial"}\n'
+            )
 
         self.flush_every = new_flush_every
         self.flush_bytes = new_flush_bytes
@@ -3088,7 +3146,7 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
 
     @invariant()
     def sink_invariants(self) -> None:
-        from saturate import ParquetSink
+        from saturate import ParquetSink, read_errors
 
         assert self.sink is not None
         if not self.buffered:
@@ -3107,6 +3165,7 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
 
         got = dict(read_output(self.out))
         assert set(got) == set(self.durable_ok)
+        assert set(dict(read_errors(self.out))) == self.durable_err - set(self.durable_ok)
         for rid, expected in self.durable_ok.items():
             for key, val in expected.items():
                 if val is not None:
@@ -3120,6 +3179,7 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
             )
             schemas = [pq.read_schema(p) for p in valid_parts]
             for schema in schemas:
+                assert "error" not in schema.names
                 assert [p for f in schema for p in _null_typed_paths(f.type, f.name)] == []
                 if self.declared_schema is not None:
                     assert schema == self.declared_schema
@@ -3183,12 +3243,12 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
         (
             "struct_opt_tensor",
             pa.struct([("v", tensor2)]),
-            "cannot construct an error row|<26",
+            "cannot materialize rows|<26",
         ),
         (
             "perm_tensor",
             pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=[1, 0]),
-            "cannot construct an error row|<26",
+            "cannot materialize rows|<26",
         ),
         (
             "map_dup_names",
@@ -3205,7 +3265,7 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
     ]
     for name, dtype, pattern in always_bad:
         out = tmp_path / f"bad-{name}"
-        schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])
+        schema = pa.schema([("id", pa.string()), ("col", dtype)])
         with pytest.raises(ValueError, match=pattern):
             ParquetSink(out, schema=schema)
         assert not out.exists(), f"{name}: directory must not be created on rejected schema"
@@ -3229,7 +3289,7 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
     monkeypatch.setattr(pa, "__version__", "26.0.0.dev0")
     for name, dtype in (("fsl2", fsl2), ("tensor2", tensor2), ("dict_fsl2", pa.dictionary(pa.int32(), fsl2))):
         out = tmp_path / f"pa25-{name}"
-        schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])
+        schema = pa.schema([("id", pa.string()), ("col", dtype)])
         with pytest.raises(ValueError, match="<26"):
             ParquetSink(out, schema=schema)
         assert not out.exists()
@@ -3238,7 +3298,7 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
     monkeypatch.setattr(pa, "__version__", "25.0.0rc1")
     for name, dtype in (("lv", pa.list_view(pa.int64())), ("llv", pa.large_list_view(pa.int64()))):
         out = tmp_path / f"pa24-{name}"
-        schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("col", dtype)])
+        schema = pa.schema([("id", pa.string()), ("col", dtype)])
         with pytest.raises(ValueError, match="<25"):
             ParquetSink(out, schema=schema)
         assert not out.exists()
@@ -3303,16 +3363,22 @@ def test_parquet_schema_guards_inferred_scalars_and_legacy_footer_seed(tmp_path,
     )
     resumed = ParquetSink(legacy_dir, flush_every=10)
     assert resumed.existing_ids(retry_errors=True) == {"old"}
+    # An error-only flush writes JSONL only (no Parquet part).
     resumed.append({"id": "new-err", "error": "http 500"})
+    resumed.flush()
+    assert len(list(legacy_dir.glob("part-*.parquet"))) == 1
+    assert resumed.existing_ids() == {"old", "new-err"}
+    # Writing a new success row that requires padding the legacy FixedSizeList pin fails explicitly on <26.
+    resumed.append({"id": "new-ok", "other": 1, "error": None})
     with pytest.raises(ValueError, match="<26"):
         resumed.flush()
     assert len(list(legacy_dir.glob("part-*.parquet"))) == 1
 
 
 def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(tmp_path):
-    """Same-part mixed good + error rows work cleanly on PyArrow >=26 (and fail fast at
-    construction on <26), with manifest-deleted scan fallback agreeing with read_output().
-    Non-Python-materializable temporal values are caught before writing."""
+    """Same-flush mixed good + error rows with FixedSizeList work cleanly on PyArrow >=26 (and
+    fail fast at construction on <26), with manifest-deleted scan fallback agreeing with
+    read_output(). Non-Python-materializable temporal values are caught before writing."""
     import datetime
 
     from saturate.schema import pyarrow_version
@@ -3321,7 +3387,6 @@ def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(t
         arrow_schema = pa.schema(
             [
                 ("id", pa.string()),
-                ("error", pa.string()),
                 ("vec", pa.list_(pa.float32(), 2)),
                 ("nested", pa.struct([("v", pa.list_(pa.float32(), 2))])),
                 ("list_vec", pa.list_(pa.list_(pa.float32(), 2))),
@@ -3359,7 +3424,7 @@ def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(t
         assert ParquetSink(out_fsl, create=False).existing_ids(retry_errors=True) == {"good"}
 
     # Temporal materialization: valid datetime round-trips; out-of-range values fail before write.
-    ts_schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("ts", pa.timestamp("us"))])
+    ts_schema = pa.schema([("id", pa.string()), ("ts", pa.timestamp("us"))])
     out_ts = tmp_path / "ts_declared"
     ts_sink = ParquetSink(out_ts, flush_every=10, schema=ts_schema)
     ok_dt = datetime.datetime(2026, 12, 20, 12, 0, 0)

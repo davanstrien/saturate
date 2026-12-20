@@ -8,23 +8,28 @@ re-processing it is safe. Any object satisfying `existing_ids/append/flush`
 (periodically from a worker thread, once more at exit): implement it as a whole-file
 rewrite, never an append, and keep it independent of the append/flush state.
 
-ParquetSink — the full storage CONTRACT (parts + manifest sidecar + error rows
-+ healing). FileSink lives in saturate.file_sink and is re-exported here for
-compatibility.
+ParquetSink — the full storage CONTRACT (success-only parts + [id] manifest sidecar
++ authoritative JSONL error sidecar + healing). FileSink lives in saturate.file_sink
+and is re-exported here for compatibility.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import errno
+import itertools
+import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -41,10 +46,12 @@ from .file_sink import (
 )
 from .schema import (
     cast_columns,
+    check_non_nullable,
     check_python_materializable,
     check_storable,
     check_temporal_array,
     fit,
+    has_non_nullable,
     is_nested,
     is_untyped,
     outside_declared,
@@ -62,23 +69,57 @@ log = logging.getLogger(__name__)
 
 # Everything saturate writes beside the data parts lives under one directory whose name starts
 # with "__": datasets' loader and pyarrow's dataset reader both skip such paths, so
-# load_dataset(out) and pq.read_table(out) see the parts alone (CONTRACT §1).
+# load_dataset(out) and pq.read_table(out) see the success parts alone (CONTRACT §1).
 SIDECAR_DIR = "__saturate"
 MANIFEST_DIR = f"{SIDECAR_DIR}/manifest"
 OLD_MANIFEST_DIR = "_manifest"  # outputs written before 0.3: read on resume, never written
+ERRORS_DIR = f"{SIDECAR_DIR}/errors"
 COMPLETIONS_DIR = f"{SIDECAR_DIR}/completions"
 TELEMETRY_DIR = f"{SIDECAR_DIR}/telemetry"
 
+MAX_ERROR_BYTES = 8 * 1024  # 8 KiB UTF-8 cap per diagnostic string
+_TRUNCATION_MARKER = "... [truncated]"
+ERROR_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB actual encoded JSONL bytes per error file
+_ERR_META_RE = re.compile(r"-n(?P<count>\d+)-b(?P<nbytes>\d+)\.jsonl$")
 
 LOCAL_FLUSH_INTERVAL_S = 10.0  # a local output's oldest buffered row is written within this
 REMOTE_FLUSH_INTERVAL_S = 60.0  # a remote output's: each write there is a slow commit or upload
 DEFAULT_FLUSH_BYTES = 128 * 1024 * 1024  # 128 MiB soft part-size threshold (not a process RAM bound)
 _FLUSH_BYTES_SETTING = Setting("flush_bytes", whole=True, low=1, optional=True)
+_FLUSH_INTERVAL_SETTING = settings.seconds("flush_interval_s", optional=True)
 _ESTIMATE_MAX_NODES = 4096  # caps traversal work per record
 _SEQ_BATCH = 256  # max sequence elements scanned per turn so wide lists cannot starve siblings
 _SEQ_CONTAINER_BATCH = 32  # pause container sequences so nested dicts/structs score before siblings
 _UNVISITED_SEQ_SAMPLES = 8  # probe points for sequences still unentered at traversal cap
 _TAIL_PROBE_NODES = 32  # bounded one-level budget when probing a sampled tail container at cap
+
+_NON_RETRYABLE_ERRNOS = frozenset(
+    code
+    for name in ("ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "ENAMETOOLONG")
+    if (code := getattr(errno, name, None)) is not None
+)
+_NON_RETRYABLE_HTTP = frozenset({400, 401, 403, 413, 422})
+_PARQUET_CORRUPT_ERRORS = (
+    pa.ArrowInvalid,
+    pa.ArrowTypeError,
+    pa.ArrowNotImplementedError,
+    pa.ArrowSerializationError,
+    EOFError,
+)
+_DECODE_ERRORS = (
+    *_PARQUET_CORRUPT_ERRORS,
+    ValueError,
+    TypeError,
+    OverflowError,
+    NotImplementedError,
+)
+
+
+class _CorruptErrorFile(ValueError):
+    """Raised strictly for malformed JSONL bytes, schema violations, or framing mismatches."""
+
+
+_SOURCE_TS_RE = re.compile(r"^(?:part|err)-(\d+)-(\d+)-")
 
 
 Shard = tuple[int, int]  # (rank, world): this run's shard of a fan-out
@@ -89,6 +130,73 @@ class ArrowSchemaLike(Protocol):
 
     @property
     def arrow_schema(self) -> pa.Schema: ...
+
+
+def cap_error(error: str, max_bytes: int = MAX_ERROR_BYTES) -> str:
+    """Cap a diagnostic string to `max_bytes` UTF-8 bytes with a truncation marker.
+
+    Preserves the leading failure class and context, avoids splitting multi-byte UTF-8
+    sequences, handles lone UTF-16 surrogates safely, and never truncates row IDs."""
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+    marker = _TRUNCATION_MARKER[:max_bytes]
+    if error.isascii():
+        if len(error) <= max_bytes:
+            return error
+        keep = max_bytes - len(marker)
+        return error[:keep] + marker
+    raw = error.encode("utf-8", "surrogatepass")
+    if len(raw) <= max_bytes:
+        return error
+    keep = max_bytes - len(marker)
+    if keep < len(raw) and (raw[keep] & 0xC0) == 0x80:
+        while keep > 0 and (raw[keep] & 0xC0) == 0x80:
+            keep -= 1
+    return raw[:keep].decode("utf-8", "surrogatepass") + marker
+
+
+def _is_non_retryable_write_error(exc: Exception) -> bool:
+    """True for deterministic storage failures (disk full, permission denied, HTTP 413/4xx)
+    that should fail fast instead of burning retry backoff sleeps."""
+    if isinstance(exc, OSError) and exc.errno in _NON_RETRYABLE_ERRNOS:
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        resp = getattr(exc, "response", None)
+        status = getattr(resp, "status_code", None)
+    return status in _NON_RETRYABLE_HTTP
+
+
+def _validate_id(id_: object) -> str:
+    """Require a non-empty valid UTF-8 string ID (matching CONTRACT §2 sharding)."""
+    if not isinstance(id_, str) or not id_:
+        raise ValueError(f"ParquetSink: record id must be a non-empty string, got {id_!r}")
+    try:
+        id_.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ValueError(f"ParquetSink: record id is not valid UTF-8: {e}") from e
+    return id_
+
+
+def _validate_record_keys(record: dict[str, Any]) -> tuple[str, str | None]:
+    """Validate top-level key types, `id`, and `error` at the ParquetSink boundary."""
+    if not isinstance(record, dict):
+        raise TypeError(f"ParquetSink: record must be a dict, got {type(record).__name__}")
+    for key in record:
+        if not isinstance(key, str):
+            raise TypeError(f"ParquetSink: record keys must be str, got {type(key).__name__} ({key!r})")
+    id_ = _validate_id(record.get("id"))
+    err = record.get("error")
+    if err is not None and not isinstance(err, str):
+        raise TypeError(f"ParquetSink: record error must be str or None, got {type(err).__name__}")
+    return id_, err
+
+
+def _success_payload(record: dict[str, Any]) -> dict[str, Any]:
+    """Return a success record without the reserved `error` key (without mutating `record`)."""
+    if "error" not in record:
+        return record
+    return {k: v for k, v in record.items() if k != "error"}
 
 
 def _resolve_schema(schema: pa.Schema | ArrowSchemaLike | None) -> pa.Schema | None:
@@ -109,38 +217,29 @@ def _resolve_schema(schema: pa.Schema | ArrowSchemaLike | None) -> pa.Schema | N
     dups = sorted({name for name in declared.names if declared.names.count(name) > 1})
     if dups:
         raise ValueError(f"declared schema: duplicate field names: {dups}")
-    missing = [name for name in ("id", "error") if name not in declared.names]
-    if missing:
+    if "error" in declared.names:
         raise ValueError(
-            f"declared schema: missing {' and '.join(missing)}. Include id and error, e.g. "
-            'pa.schema([("id", pa.string()), ("error", pa.string()), ("label", pa.string())]). '
-            "parse() returns only your fields; saturate supplies id and error."
+            "declared schema: remove the 'error' column — in saturate 0.5+, "
+            "part-*.parquet stores successes only and failures live in "
+            "__saturate/errors/*.jsonl (read them with read_errors())."
+        )
+    if "id" not in declared.names:
+        raise ValueError(
+            "declared schema: missing id. Include id as a string column, e.g. "
+            'pa.schema([("id", pa.string()), ("label", pa.string())]). '
+            "parse() returns only your fields; saturate supplies id."
         )
     id_type = declared.field("id").type
     if id_type != pa.string():
         raise ValueError(f"declared schema: id must be string (pa.string()), got {id_type}")
-    error = declared.field("error")
-    if error.type != pa.string() or not error.nullable:
-        raise ValueError(
-            f"declared schema: error must be nullable string, got {error}. "
-            'Use pa.field("error", pa.string()).'
-        )
-    bad = [f.name for f in declared if f.name != "id" and not f.nullable]
-    if bad:
-        raise ValueError(
-            f"declared schema: error rows leave these fields null: {bad}. "
-            "Use nullable=True (the default in pa.field(name, type))."
-        )
     validate_parquet_schema(declared, exc_type=ValueError, prefix="declared schema: ")
-    # Preflight error-row construction: catches extension/tensor schemas PyArrow cannot even
-    # materialize from_pylist for a null-payload error row (e.g. nested/permuted FixedShapeTensor).
+    # Preflight empty-table construction: catches extension/tensor schemas PyArrow cannot
+    # materialize via from_pylist (e.g. nested/permuted FixedShapeTensor) while allowing
+    # non-nullable user fields.
     try:
-        pa.Table.from_pylist(
-            [{n: ("" if n == "id" else "x" if n == "error" else None) for n in declared.names}],
-            schema=declared,
-        )
+        pa.Table.from_pylist([], schema=declared)
     except (pa.ArrowException, NotImplementedError, TypeError, ValueError) as e:
-        raise ValueError(f"declared schema: cannot construct an error row for this schema: {e}") from e
+        raise ValueError(f"declared schema: cannot materialize rows for this schema: {e}") from e
     return declared
 
 
@@ -565,6 +664,10 @@ def _parquet_bytes(table: pa.Table) -> bytes:
     return buf.getvalue().to_pybytes()
 
 
+def _is_string_type(dtype: pa.DataType) -> bool:
+    return pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
+
+
 def _read_table(f, columns: list[str] | None = None) -> pa.Table:
     # Arrow #50482: a dataset scan over a Python handle can hang at interpreter exit.
     # Keep each file's I/O and decoding synchronous; resume still parallelizes across files.
@@ -578,9 +681,353 @@ def _read_table(f, columns: list[str] | None = None) -> pa.Table:
     return table
 
 
+def _validate_part_table(table: pa.Table) -> bool:
+    """Validate required columns of a full Parquet part table; return True if legacy `error` col exists."""
+    names = table.column_names
+    if "id" not in names:
+        raise pa.ArrowInvalid("missing required 'id' column")
+    id_type = table.schema.field("id").type
+    if not _is_string_type(id_type):
+        raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
+    has_error = "error" in names
+    if has_error:
+        err_type = table.schema.field("error").type
+        if not (_is_string_type(err_type) or pa.types.is_null(err_type)):
+            raise pa.ArrowInvalid(f"legacy 'error' column must be string or null, got {err_type}")
+    return has_error
+
+
+def _read_done_and_errors_from_pf(
+    pf: pq.ParquetFile, *, manifest: bool = False, errors_only: bool = False
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """Read `(done_ids, legacy_error_pairs)` synchronously from an open `ParquetFile`."""
+    schema = pf.schema_arrow
+    names = schema.names
+    if len(set(names)) != len(names):
+        raise pa.ArrowInvalid("duplicate column names in Parquet part")
+    if "id" not in names:
+        raise pa.ArrowInvalid("missing required 'id' column")
+    id_type = schema.field("id").type
+    if not _is_string_type(id_type):
+        raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
+    has_error = "error" in names
+    if manifest:
+        allowed = {"id", "error"} if has_error else {"id"}
+        if set(names) != allowed:
+            raise pa.ArrowInvalid(f"unexpected manifest columns {names}")
+    cols = ["id", "error"] if has_error else ["id"]
+    table = pf.read(columns=cols, use_threads=False)
+    if table.column_names != cols:
+        raise pa.ArrowInvalid(f"expected columns {cols}, got {table.column_names}")
+    done: set[str] = set()
+    errors: list[tuple[str, str]] = []
+    if not has_error:
+        for id_ in table["id"].to_pylist():
+            if not isinstance(id_, str) or not id_:
+                raise pa.ArrowInvalid(f"invalid id value {id_!r}")
+            if not errors_only:
+                done.add(id_)
+        return done, errors
+    err_type = table.schema.field("error").type
+    if not (_is_string_type(err_type) or pa.types.is_null(err_type)):
+        raise pa.ArrowInvalid(f"legacy 'error' column must be string or null, got {err_type}")
+    for id_, err in zip(table["id"].to_pylist(), table["error"].to_pylist(), strict=True):
+        if not isinstance(id_, str) or not id_:
+            raise pa.ArrowInvalid(f"invalid id value {id_!r}")
+        if err is not None:
+            if not isinstance(err, str):
+                raise pa.ArrowInvalid(f"invalid error value {err!r}")
+            errors.append((id_, err))
+        elif not errors_only:
+            done.add(id_)
+    return done, errors
+
+
+def _read_done_and_errors_from_file(
+    f, *, manifest: bool = False, errors_only: bool = False
+) -> tuple[set[str], list[tuple[str, str]]]:
+    """Read `(done_ids, legacy_error_pairs)` synchronously from a 0.5+ `[id]` or legacy
+    `[id, error]` Parquet manifest or part file. Validates ID projections on manifests even when
+    `errors_only=True` (without retaining the `done` set in memory) so corrupt manifests always
+    fall back to the underlying part consistently with resume."""
+    return _read_done_and_errors_from_pf(
+        pq.ParquetFile(f, pre_buffer=False), manifest=manifest, errors_only=errors_only
+    )
+
+
+def _read_id_error_from_file(f, *, manifest: bool = False) -> tuple[set[str], set[str]]:
+    """Read `(done_ids, failed_ids)` synchronously from a 0.5+ `[id]` or legacy `[id, error]`
+    Parquet manifest or part file."""
+    done, errors = _read_done_and_errors_from_file(f, manifest=manifest)
+    return done, {id_ for id_, _ in errors}
+
+
+def _read_file_with_retry(
+    fs,
+    path: str,
+    reader,
+    corrupt_errors: tuple[type[BaseException], ...],
+    *,
+    attempts: int = 3,
+    propagate_io: bool = True,
+    log_prefix: str = "",
+):
+    """Open `path` and run `reader(file)`. Demonstrably corrupt bytes (`corrupt_errors`) warn
+    and return None immediately. Transient operational errors retry up to `attempts`; when
+    exhausted (or non-retryable like PermissionError), either raise (`propagate_io=True` for
+    authoritative files) or warn and return None (`propagate_io=False` for manifest fallback)."""
+    prefix = f"{log_prefix}: " if log_prefix else ""
+    for i in range(attempts):
+        try:
+            with fs.open(path, "rb") as f:
+                return reader(f)
+        except corrupt_errors as e:
+            log.warning(f"{prefix}skipping unreadable {path}: {e}")
+            return None
+        except Exception as e:
+            if _is_non_retryable_write_error(e) or i + 1 >= attempts:
+                if propagate_io:
+                    raise
+                log.warning(f"{prefix}skipping unreadable {path}: {e}")
+                return None
+            time.sleep(0.5 * 2**i)
+    return None
+
+
+def _group_manifests_by_part(
+    fs,
+    root: str,
+    part_names: set[str],
+    *,
+    warn_orphans: bool = False,
+    log_many: bool = False,
+) -> dict[str, list[str]]:
+    """Map each existing part basename to its matching current/legacy manifest path(s)."""
+    raw = sorted(
+        _glob_or_empty(fs, f"{root}/{MANIFEST_DIR}/ids-*.parquet")
+        + _glob_or_empty(fs, f"{root}/{OLD_MANIFEST_DIR}/ids-*.parquet")
+    )
+    by_part: dict[str, list[str]] = {}
+    orphans = 0
+    kept = 0
+    for m in raw:
+        pname = m.rsplit("/", 1)[-1][4:]
+        if pname not in part_names:
+            orphans += 1
+            continue
+        by_part.setdefault(pname, []).append(m)
+        kept += 1
+    if warn_orphans and orphans:
+        log.warning(f"resume: ignoring {orphans} orphan manifest(s) with no matching part")
+    if log_many and kept > 1000:
+        log.info(
+            f"resume: reading {kept} manifest files "
+            "(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
+        )
+    return by_part
+
+
+def _resolve_part_done_and_errors(
+    fs,
+    part_path: str,
+    manifest_paths: list[str],
+    *,
+    errors_only: bool = False,
+    attempts: int = 3,
+    log_prefix: str = "resume",
+) -> tuple[set[str], list[tuple[str, str]]] | None:
+    """Resolve `(done_ids, legacy_errors)` for one part via its manifest(s), falling back to the
+    authoritative part if manifests are missing, unreadable, or conflicting across layouts."""
+    full_check = len(manifest_paths) > 1 or not errors_only
+    if manifest_paths:
+        readable: list[tuple[set[str], list[tuple[str, str]]]] = []
+        for mpath in manifest_paths:
+            got = _read_file_with_retry(
+                fs,
+                mpath,
+                lambda f: _read_done_and_errors_from_file(f, manifest=True, errors_only=not full_check),
+                _PARQUET_CORRUPT_ERRORS,
+                attempts=attempts,
+                propagate_io=False,
+                log_prefix=log_prefix,
+            )
+            if got is not None:
+                readable.append(got)
+        if len(readable) == 1:
+            done, errs = readable[0]
+            return (set(), errs) if errors_only else (done, errs)
+        if len(readable) > 1:
+            first_done, first_errs = readable[0]
+            if all(d == first_done and e == first_errs for d, e in readable[1:]):
+                return (set(), first_errs) if errors_only else (first_done, first_errs)
+            log.warning(
+                f"{log_prefix}: conflicting duplicate manifests for {part_path}; falling back to part"
+            )
+    return _read_file_with_retry(
+        fs,
+        part_path,
+        lambda f: _read_done_and_errors_from_file(f, manifest=False, errors_only=errors_only),
+        _PARQUET_CORRUPT_ERRORS,
+        attempts=attempts,
+        propagate_io=True,
+        log_prefix=log_prefix,
+    )
+
+
+def _error_source_key(kind: str, path: str) -> tuple[int, int, int, int, str]:
+    """Chronological sort key across legacy `part-*.parquet` and `err-*.jsonl` files."""
+    base = path.rsplit("/", 1)[-1]
+    match = _SOURCE_TS_RE.match(base)
+    if match is not None:
+        return (0, int(match.group(1)), int(match.group(2)), 0 if kind == "part" else 1, base)
+    return (-1 if kind == "part" else 1, 0, 0, 0 if kind == "part" else 1, base)
+
+
+def _open_error_stream(raw_file, path: str):
+    """Suffix dispatch for error sidecar streams (reserves `.jsonl.gz` for future extension)."""
+    if path.endswith(".jsonl"):
+        return raw_file
+    raise _CorruptErrorFile(f"unsupported error sidecar format: {path}")
+
+
+def _parse_error_stream(raw_file, path: str, on_record: Callable[[str, str], None]) -> None:
+    """Stream one JSONL error file, validating every line and framing before returning.
+
+    Raises `_CorruptErrorFile` strictly for malformed bytes, invalid JSON/fields, or framing
+    mismatches; operational I/O errors from `raw_file` iteration propagate untouched."""
+    stream = _open_error_stream(raw_file, path)
+    meta = _ERR_META_RE.search(path.rsplit("/", 1)[-1])
+    count = 0
+    total_bytes = 0
+    for raw_line in stream:
+        if not raw_line.endswith(b"\n"):
+            raise _CorruptErrorFile("missing trailing newline (truncated error file)")
+        total_bytes += len(raw_line)
+        count += 1
+        try:
+            obj = json.loads(raw_line.decode("utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError("error record is not a JSON object")
+            id_ = _validate_id(obj.get("id"))
+            err = obj.get("error")
+            if not isinstance(err, str):
+                raise ValueError("error record missing string 'error' field")
+        except (ValueError, TypeError, UnicodeDecodeError) as exc:
+            raise _CorruptErrorFile(str(exc)) from exc
+        on_record(id_, err)
+    if count == 0:
+        raise _CorruptErrorFile("empty error file")
+    if meta is not None:
+        exp_count, exp_bytes = int(meta.group("count")), int(meta.group("nbytes"))
+        if count != exp_count or total_bytes != exp_bytes:
+            raise _CorruptErrorFile(
+                f"error file framing mismatch: got {count} records / {total_bytes} bytes, "
+                f"expected {exp_count} / {exp_bytes}"
+            )
+
+
+def _parse_error_stream_ids(raw_file, path: str) -> set[str]:
+    """Stream one JSONL error file, validate framing, and retain only IDs (dropping diagnostics)."""
+    seen: set[str] = set()
+    _parse_error_stream(raw_file, path, lambda id_, _err: seen.add(id_))
+    return seen
+
+
+def _parse_error_stream_records(raw_file, path: str) -> list[tuple[str, str]]:
+    """Stream one JSONL error file, validate framing, and return `(id, error)` pairs."""
+    records: list[tuple[str, str]] = []
+    _parse_error_stream(raw_file, path, lambda id_, err: records.append((id_, err)))
+    return records
+
+
+def _strict_glob(fs, pattern: str) -> list[str]:
+    """Call `fs.glob(pattern, on_error='raise')` so directory permission/I/O failures surface
+    instead of silently returning `[]` (fsspec defaults to `on_error='omit'`)."""
+    try:
+        return sorted(fs.glob(pattern, on_error="raise"))
+    except TypeError as e:
+        if "on_error" not in str(e) and "unexpected keyword" not in str(e):
+            raise
+        return sorted(fs.glob(pattern))
+
+
 def _list_parts(fs, root: str) -> list[str]:
     """The data parts of an output dir, in write order (the CONTRACT part-name pattern)."""
-    return sorted(fs.glob(f"{root}/part-*.parquet"))
+    return _strict_glob(fs, f"{root}/part-*.parquet")
+
+
+def _glob_or_empty(fs, pattern: str) -> list[str]:
+    """Sorted strict glob results, treating only a missing sidecar subdirectory as empty."""
+    try:
+        return _strict_glob(fs, pattern)
+    except FileNotFoundError:
+        return []
+
+
+def _list_error_files(fs, root: str) -> list[str]:
+    """The error sidecar files of an output dir, in write order."""
+    return _glob_or_empty(fs, f"{root}/{ERRORS_DIR}/err-*.jsonl")
+
+
+@dataclasses.dataclass
+class _ErrorChunk:
+    name: str
+    data: bytes
+    written: bool = False
+
+
+@dataclasses.dataclass
+class _PendingFlush:
+    """Immutable prepared flush with stable filenames so retries (including `_Writer._finish()`)
+    never duplicate successes or regenerate keys."""
+
+    row_count: int
+    part_name: str | None
+    part_bytes: bytes | None
+    manifest_name: str | None
+    manifest_bytes: bytes | None
+    error_chunks: list[_ErrorChunk]
+    pinned_schema: pa.Schema | None
+    label: str
+    part_written: bool = False
+    manifest_written: bool = False
+
+
+def _encode_error_chunks(
+    errors: list[tuple[str, str]],
+    ms: int,
+    seq: int,
+    uid: str,
+    *,
+    max_chunk_bytes: int | None = None,
+) -> list[_ErrorChunk]:
+    """Encode `(id, error)` failures as compact pure-ASCII JSONL chunks capped at
+    `ERROR_CHUNK_BYTES` actual encoded bytes, splitting cleanly between complete lines."""
+    limit = ERROR_CHUNK_BYTES if max_chunk_bytes is None else max_chunk_bytes
+    chunks: list[_ErrorChunk] = []
+    buf = bytearray()
+    count = 0
+
+    def _finish() -> None:
+        nonlocal buf, count
+        if not count:
+            return
+        data = bytes(buf)
+        name = f"err-{ms}-{seq:06d}-{uid}-{len(chunks):04d}-n{count}-b{len(data)}.jsonl"
+        chunks.append(_ErrorChunk(name=name, data=data))
+        buf = bytearray()
+        count = 0
+
+    for rid, err in errors:
+        line = (
+            json.dumps({"id": rid, "error": err}, separators=(",", ":"), ensure_ascii=True) + "\n"
+        ).encode("ascii")
+        if count and len(buf) + len(line) > limit:
+            _finish()
+        buf.extend(line)
+        count += 1
+    _finish()
+    return chunks
 
 
 # what a value that cannot be stored raises: Python's conversion errors, and Arrow's own (an
@@ -590,26 +1037,26 @@ UNSTORABLE = (TypeError, ValueError, OverflowError, pa.ArrowException)
 
 def error_row(id_, exc: BaseException) -> dict:
     """The record a row that cannot be stored leaves behind (CONTRACT §4)."""
-    return {"id": str(id_), "error": f"parse output not storable: {exc}"}
+    return {"id": str(id_), "error": cap_error(f"parse output not storable: {exc}")}
 
 
 class ParquetSink:
-    """Append Parquet parts and resume manifests to a local directory or fsspec URI.
+    """Append success-only Parquet parts, `[id]` manifests, and JSONL error sidecars to a local
+    directory or fsspec URI.
 
-    This is pump()'s default sink for paths and URIs. By default, types are fixed as
-    fields appear. A declared `schema` accepts a `pyarrow.Schema` or any object exposing
-    `.arrow_schema` (such as `datasets.Features`, preserving Arrow metadata), and must
-    include string `id` and `error` columns; only `id` may be non-nullable (see pump() for
-    an example). Construction validates top-level nullability, nested struct field uniqueness,
-    and Parquet/PyArrow read-back compatibility (e.g. fixed-size lists require positive length,
-    PyArrow >=26, and nullable fields inside nullable containers); remaining nested non-null
-    value constraints surface at probe/flush time. Flushes are triggered inside `append()` by
-    `flush_every` rows (default 1000), `flush_bytes` estimated buffered payload bytes (default
-    128 MiB, a soft per-part threshold checked after each append, not a process RAM bound;
-    `None` disables), or the oldest buffered row reaching `flush_interval_s` (`None` uses the
-    local/remote default interval of 10 s / 60 s; `0` disables the writer's quiet-stream timer
-    while `_flush_due()` flushes on every append). The writer also enforces the age trigger with
-    no new arrivals.
+    This is pump()'s default sink for paths and URIs. `part-*.parquet` stores successes only
+    (`id` + user fields, no `error` column); failures are written to
+    `__saturate/errors/err-*.jsonl` (zero error files on clean runs; read them with
+    `read_errors()`). By default, types are fixed as fields appear. A declared `schema` accepts
+    a `pyarrow.Schema` or any object exposing `.arrow_schema` (such as `datasets.Features`,
+    preserving Arrow metadata), must include string `id`, must NOT include `error`, and allows
+    non-nullable user fields. Flushes are triggered inside `append()` by `flush_every` rows
+    (default 1000), `flush_bytes` estimated buffered payload bytes (default 128 MiB, a soft
+    per-part threshold checked after each append, not a process RAM bound; `None` disables), or
+    the oldest buffered row reaching `flush_interval_s` (`None` uses the local/remote default
+    interval of 10 s / 60 s; `0` disables age-based flushing consistently in both `append()` and
+    the writer — use `flush_every=1` for per-row durability). The writer also enforces the age
+    trigger with no new arrivals.
     """
 
     def __init__(
@@ -627,6 +1074,10 @@ class ParquetSink:
         checked_bytes = settings.coerce("ParquetSink", (_FLUSH_BYTES_SETTING,), {"flush_bytes": flush_bytes})[
             "flush_bytes"
         ]
+        settings.check("ParquetSink", (_FLUSH_INTERVAL_SETTING,), {"flush_interval_s": flush_interval_s})
+        checked_interval = settings.native(
+            "ParquetSink", _FLUSH_INTERVAL_SETTING, flush_interval_s, allow_zero_underflow=False
+        )
         declared = _resolve_schema(schema)
 
         import fsspec
@@ -644,19 +1095,11 @@ class ParquetSink:
                 self._hf_fs = isinstance(self.fs, HfFileSystem)
             except ImportError:
                 pass
-        # a flush writes a part and its manifest (one batch upload on hf://buckets, one commit on
-        # hf://datasets, two files elsewhere), and 10-row local flushes capped a fast run
-        # (embeddings) at ~1,100 rows/s. Outputs flush by rows (1000), buffered bytes (128 MiB
-        # soft part cap), or age (10 s locally, 60 s remotely, where every write is slow); all
-        # three are checked inside append(), counted from the oldest buffered row whether or not
-        # rows keep arriving (the writer also flushes a quiet buffer on the same clock): a crash
-        # loses at most the sink's unflushed buffer (plus any rows still queued in the
-        # writer/pipeline), which a resume re-requests.
         self.flush_every = flush_every if flush_every is not None else 1000
         self.flush_bytes: int | None = checked_bytes
-        self.flush_interval_s = (
-            flush_interval_s
-            if flush_interval_s is not None
+        self.flush_interval_s: float = (
+            float(checked_interval)
+            if checked_interval is not None
             else (LOCAL_FLUSH_INTERVAL_S if local else REMOTE_FLUSH_INTERVAL_S)
         )
         self.read_workers = read_workers  # resume read concurrency; 1 = sequential
@@ -664,16 +1107,19 @@ class ParquetSink:
         self._buf: list[dict[str, Any]] = []
         self._buf_bytes: int = 0
         self._buf_since: float | None = None  # monotonic time of the oldest buffered row
+        self._extra_since: float | None = None  # oldest row appended after an in-flight failed flush
+        self._pending: _PendingFlush | None = None  # stable pending flush for idempotent retries
         self._declared: pa.Schema | None = declared
+        self._has_non_nullable: bool = has_non_nullable(declared) if declared is not None else False
         # dynamic mode: pinned at first sight, extended by new columns and new nested fields
         self._schema: pa.Schema | None = None
         self._pinned: dict[str, pa.DataType] = {}  # name -> pinned type (empty until pinned)
-        self._fits: dict[tuple[str, pa.DataType], pa.DataType | None] = {}  # (column, value type) -> fit()
+        self._fits: dict[tuple[pa.DataType, pa.DataType], pa.DataType | None] = {}  # (val, pin) -> fit()
         if declared is not None:
             self._pin(declared)
         self._seeded = declared is not None  # dynamic mode reads its pin back from existing parts
-        self.rows_demoted = 0  # rows flush turned into error rows (type conflicts, cumulative)
-        self._seq = 0  # per-sink flush counter: sorted(part names) == write order on ms collisions
+        self.rows_demoted = 0  # rows flush turned into error records (type conflicts, cumulative)
+        self._seq = 0  # per-sink flush counter: sorted(names) == write order on ms collisions
         self._telemetry_names: dict[int, str] = {}  # shard rank -> this run's telemetry file
         self._buf_schema: pa.Schema | None = None  # types of the rows buffered so far (dynamic mode)
         self._parts: list[str] | None = None  # part listing from existing_ids(), reused by the seed
@@ -682,12 +1128,6 @@ class ParquetSink:
         # on a remote store every rewrite is a commit, so about five minutes there
         self.telemetry_every_ticks = 30 if local else 150
         self.rows_written = 0
-        # hf:// outputs: ensure the dataset repo / bucket exists (private) at
-        # construction — a fresh output path must not crash existing_ids()
-        # (live failure: RepositoryNotFoundError on a never-created repo). A
-        # typo'd path becomes an empty private repo instead of a hard crash;
-        # exist_ok makes re-runs no-ops. Failure here is logged, not fatal —
-        # the later glob raises with the real story if the repo truly can't exist.
         if create and "hf" in protos and self.root.startswith(("datasets/", "buckets/")):
             parts = self.root.split("/")
             if len(parts) >= 3:
@@ -710,110 +1150,137 @@ class ParquetSink:
             except Exception:
                 pass  # HfFileSystem: directories are implicit beyond the repo itself
 
-    def _read_parquet(self, path: str, reader, attempts: int = 3):
-        """`reader(file)` on an opened path, or None if the file is unreadable. A remote read can
-        fail transiently (a 429 under concurrent reads, a reset), and an unreadable file re-pays a
-        whole flush, so I/O errors are retried; bytes that are not parquet (crash-truncated) are
-        not."""
-        for i in range(attempts):
-            try:
-                with self.fs.open(path, "rb") as f:
-                    return reader(f)
-            except pa.ArrowException as e:
-                log.warning(f"skipping unreadable {path}: {e}")
-                return None
-            except Exception as e:
-                if i + 1 < attempts:
-                    time.sleep(0.5 * 2**i)
-                else:
-                    log.warning(f"skipping unreadable {path}: {e}")
-        return None
+    def _read_parquet(self, path: str, reader, attempts: int = 3, *, propagate_io: bool = False):
+        return _read_file_with_retry(
+            self.fs,
+            path,
+            reader,
+            _PARQUET_CORRUPT_ERRORS,
+            attempts=attempts,
+            propagate_io=propagate_io,
+        )
 
-    def _read_id_error(self, path: str) -> tuple[set[str], set[str]] | None:
-        """(done ids, failed ids) of one manifest or part; None if the file is unreadable."""
-        t = self._read_parquet(path, lambda f: _read_table(f, columns=["id", "error"]))
-        if t is None:
-            return None
+    def _read_error_file_ids(self, path: str) -> set[str] | None:
+        """Failed IDs from one JSONL error sidecar, streaming and discarding diagnostic text."""
+        return _read_file_with_retry(
+            self.fs,
+            path,
+            lambda f: _parse_error_stream_ids(f, path),
+            (_CorruptErrorFile,),
+            propagate_io=True,
+        )
+
+    def _map_reads(self, paths: list[str], fn: Callable[[str], _T]) -> Iterator[tuple[str, _T]]:
+        """Yield `(path, result)` across `paths` using bounded thread parallelism when configured."""
+        yield from _parallel_map(paths, fn, workers=self.read_workers)
+
+    def _scan_parts_and_manifests(self, parts: list[str]) -> tuple[set[str], set[str], list[str]]:
+        """Manifest-first scan of `parts`: returns `(done_ids, legacy_failed_ids, valid_parts)`."""
+        part_names = {p.rsplit("/", 1)[-1] for p in parts}
+        by_part = _group_manifests_by_part(self.fs, self.root, part_names, warn_orphans=True, log_many=True)
         done: set[str] = set()
         failed: set[str] = set()
-        for id_, err in zip(t["id"].to_pylist(), t["error"].to_pylist(), strict=True):
-            (failed if err is not None else done).add(id_)
-        return done, failed
-
-    def _read_many(self, paths: list[str]) -> dict[str, tuple[set[str], set[str]]]:
-        """{path: (done, failed)} for every readable file, in path order. Remote resume is
-        bound by per-file round-trips, not parsing, so the files are read on a thread pool;
-        fsspec is synchronous."""
-        if self.read_workers <= 1 or len(paths) <= 1:
-            got = [self._read_id_error(p) for p in paths]
-        else:
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(min(self.read_workers, len(paths))) as ex:
-                got = list(ex.map(self._read_id_error, paths))
-        return {p: g for p, g in zip(paths, got, strict=True) if g is not None}
+        valid_parts: list[str] = []
+        for path, got in self._map_reads(
+            parts,
+            lambda p: _resolve_part_done_and_errors(
+                self.fs, p, by_part.get(p.rsplit("/", 1)[-1], []), log_prefix="resume"
+            ),
+        ):
+            if got is not None:
+                valid_parts.append(path)
+                d, errs = got
+                done |= d
+                for id_, _ in errs:
+                    failed.add(id_)
+        return done, failed, valid_parts
 
     def existing_ids(self, retry_errors: bool = False) -> set[str]:
-        """Manifest-first, exact: any part lacking its manifest sidecar is
-        scanned individually (kill-safe), and any manifest whose part is absent
-        is ignored so an orphan sidecar can never hide missing rows.
-        Returns all recorded ids, or just successful ids with `retry_errors=True`.
-        Either way, `error_only_ids` holds the ids with errors but no success."""
+        """Manifest-first, exact: scans `[id]` (and legacy `[id, error]`) manifests, falls back
+        to individual parts lacking a readable manifest (or with conflicting duplicate manifests),
+        ignores orphan manifests, and reads `__saturate/errors/err-*.jsonl` independently
+        (including when there are zero Parquet parts). Corrupt uncovered parts and corrupt JSONL
+        files are warned and skipped; exhausted operational I/O failures on authoritative files
+        raise instead of silently forgetting durable records. Returns all recorded ids, or just
+        successful ids with `retry_errors=True`. Either way, `error_only_ids` holds the ids with
+        errors but no success."""
         try:
-            self._parts = _list_parts(self.fs, self.root)  # one listing serves the seed too
-            manifests = sorted(
-                self.fs.glob(f"{self.root}/{MANIFEST_DIR}/ids-*.parquet")
-                + self.fs.glob(f"{self.root}/{OLD_MANIFEST_DIR}/ids-*.parquet")
-            )
+            parts = _list_parts(self.fs, self.root)
         except FileNotFoundError:  # an output that does not exist yet (a repo never created)
+            self._parts = []
             self.error_only_ids = set()
             return set()
-        part_names = {p.rsplit("/", 1)[-1] for p in self._parts}
-        orphan = [m for m in manifests if m.rsplit("/", 1)[-1][4:] not in part_names]
-        if orphan:
-            log.warning(f"resume: ignoring {len(orphan)} orphan manifest(s) with no matching part")
-            manifests = [m for m in manifests if m.rsplit("/", 1)[-1][4:] in part_names]
-        if len(manifests) > 1000:
+        done, failed, valid_parts = self._scan_parts_and_manifests(parts)
+        self._parts = valid_parts  # exclude corrupt parts rejected during resume from schema seeding
+        error_files = _list_error_files(self.fs, self.root)
+        if len(error_files) > 1000:
             log.info(
-                f"resume: reading {len(manifests)} manifest files "
-                "(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
+                f"resume: reading {len(error_files)} error files "
+                "(fewer, larger flushes: raise flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
             )
-        read = self._read_many(manifests)
-        covered = {path.rsplit("/", 1)[-1][4:] for path in read}
-        read.update(self._read_many([p for p in self._parts if p.rsplit("/", 1)[-1] not in covered]))
-        done: set[str] = set()
-        failed: set[str] = set()
-        for d, f in read.values():
-            done |= d
-            failed |= f
+        for _path, err_ids in self._map_reads(error_files, self._read_error_file_ids):
+            if err_ids is not None:
+                failed |= err_ids
+
         if self._declared is None and not self._seeded:
             self._seed_schema()  # now, before any request is in flight, not at the first probe
         self.error_only_ids = failed - done  # skipped unless retry_errors: resume says how many
-        return done if retry_errors else done | failed
+        if not retry_errors:
+            done |= self.error_only_ids
+        return done
 
     def _pin(self, schema: pa.Schema) -> pa.Schema:
         """Pins the typed part of `schema` (`without_untyped`): an untyped column or nested field
-        never pins, so its first typed value is free to set it."""
+        never pins, so its first typed value is free to set it. Dynamic mode normalizes inherited
+        fields to nullable so resuming a declared non-nullable output dynamically never fails on
+        absent fields."""
         if self._declared is None:
-            schema = without_untyped_schema(schema)
+            schema = without_untyped_schema(schema, force_nullable=True)
         self._schema = schema
         self._pinned = {f.name: f.type for f in schema if not is_untyped(f.type)}
         self._fits = {}  # the cached verdicts were for the old pin
         return schema
 
+    @staticmethod
+    def _validate_seed_schema(schema: pa.Schema) -> pa.Schema:
+        """Validate required footer columns before seeding a dynamic pin; strip legacy `error`."""
+        names = schema.names
+        if len(set(names)) != len(names):
+            raise pa.ArrowInvalid("duplicate column names in Parquet part")
+        if "id" not in names:
+            raise pa.ArrowInvalid("missing required 'id' column")
+        id_type = schema.field("id").type
+        if not _is_string_type(id_type):
+            raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
+        if "error" in names:
+            err_type = schema.field("error").type
+            if not (_is_string_type(err_type) or pa.types.is_null(err_type)):
+                raise pa.ArrowInvalid(f"legacy 'error' column must be string or null, got {err_type}")
+            schema = schema.remove(schema.get_field_index("error"))
+        return schema
+
     def _seed_schema(self) -> None:
         """Dynamic mode, once per sink, before the first probe/flush: read the pin back from
-        the newest existing part (footer only), so a resumed run keeps the on-disk types.
-        Otherwise a run whose first row is one the previous run error-rowed (a float into an
-        int column) would pin the other type and write a part unreadable beside the old ones."""
+        the newest valid existing part, so a resumed run keeps the on-disk types. When
+        `existing_ids()` has not already validated the part listing, validate the candidate
+        part's ID projection on the same open handle so malformed parts never poison the pin."""
         self._seeded = True
+        validate_ids = self._parts is None
         try:
             parts = self._parts if self._parts is not None else _list_parts(self.fs, self.root)
         except Exception as e:
             log.warning(f"could not list existing parts, starting unpinned: {e}")
             return
-        for path in reversed(parts):  # newest first; a crash-truncated newest part is skipped
-            schema = self._read_parquet(path, lambda f: pq.read_schema(f).remove_metadata())
+
+        def _read_seed(f) -> pa.Schema:
+            pf = pq.ParquetFile(f, pre_buffer=False)
+            schema = self._validate_seed_schema(pf.schema_arrow.remove_metadata())
+            if validate_ids:
+                _read_done_and_errors_from_pf(pf, manifest=False, errors_only=True)
+            return schema
+
+        for path in reversed(parts):  # newest first; a crash-truncated or malformed part is skipped
+            schema = self._read_parquet(path, _read_seed)
             if schema is not None:
                 self._pin(schema)
                 return
@@ -821,20 +1288,23 @@ class ParquetSink:
         if parts:
             log.warning("no existing part has a readable schema, starting unpinned")
 
-    def _conform_type(self, name: str, value_type: pa.DataType) -> pa.DataType | None:
+    def _effective_pinned(self) -> dict[str, pa.DataType]:
+        """Active column pins, including an already-serialized `_pending` flush's schema so rows
+        probed after a failed flush cannot widen types frozen into `_pending`'s Parquet bytes."""
+        if self._pending is not None and self._pending.pinned_schema is not None:
+            return {f.name: f.type for f in self._pending.pinned_schema if not is_untyped(f.type)}
+        return self._pinned
+
+    def _conform_type(
+        self, name: str, value_type: pa.DataType, pinned: dict[str, pa.DataType] | None = None
+    ) -> pa.DataType | None:
         """The type that values of type `value_type` in column `name` are cast to before they are
-        stored; None when `value_type` already is the pinned type. The rules are `fit`'s: int64 ->
-        double, int64 -> int32 (the cast checks the value), list<int64> -> list<double>,
-        struct<a> -> struct<a, b>, all-null -> anything, and struct<a, c> -> struct<a, b, c>
-        when the pin is struct<a, b> (a struct field the pin lacks is appended). Everything
-        else raises, at any depth: a float into an int column, an int into a string column.
-        This only reads the pin: an extension joins the pin when a flush writes a part that
-        carries it."""
-        pinned_type = self._pinned[name]
+        stored; None when `value_type` already is the pinned type."""
+        pinned_type = (self._pinned if pinned is None else pinned)[name]
         if value_type == pinned_type:
             return None
         check_storable(name, value_type)
-        key = (name, value_type)
+        key = (value_type, pinned_type)
         if key not in self._fits:
             self._fits[key] = fit(value_type, pinned_type)
         stored_type = self._fits[key]
@@ -848,7 +1318,7 @@ class ParquetSink:
                 else ""
             )
             raise TypeError(f"{name}: {value_type} does not fit the pinned type {pinned_type}{hint}")
-        return stored_type  # the caller's safe cast refuses values that do not fit (0.5 -> int64, overflow)
+        return stored_type
 
     def _conform(self, table: pa.Table) -> pa.Table:
         """Cast the columns the table shares with the pin to the types they are stored as;
@@ -866,52 +1336,54 @@ class ParquetSink:
 
     def probe(self, record: dict) -> None:
         """Raise (TypeError/ValueError/OverflowError) if this record cannot serialize into
-        THIS sink's schema — drain turns that into an error row before buffering, with the
-        row's tokens still counted. probe is the early check that keeps stats exact. Without
-        a declared schema, flush() is the guarantee: a row it cannot store becomes an error row
-        there too. With one, flush() raises for a row that was appended without this check."""
+        THIS sink's schema — drain turns that into a durable error record before buffering,
+        with the row's tokens still counted. probe is the early check that keeps stats exact.
+        Without a declared schema, flush() is the guarantee: a row it cannot store becomes an
+        error record there too. With one, flush() raises for a row that was appended without
+        this check."""
+        _, err = _validate_record_keys(record)
+        if err is not None:
+            return
+        payload = _success_payload(record)
         try:
             if self._declared is None:
                 if not self._seeded:
                     self._seed_schema()
-                stored = self._stored_types(pa.array([record]))  # one serialisation
-                # and against the rows already buffered: two types for one not-yet-pinned column
-                # (or nested field) inside one batch cannot both be stored — the newcomer is the row
-                # that does not fit
+                stored = self._stored_types(pa.array([payload]))  # one serialisation
                 self._widen_buffer(stored)
                 self._probe_cache = (record, stored)  # append() reuses the types without re-serialising
                 return
-            outside = outside_declared(record, self._declared)
+            outside = outside_declared(payload, self._declared)
             if outside:
                 raise ValueError(
                     f"fields outside the declared schema: {outside}; declare them or omit them from parse()"
                 )
             probed = pa.Table.from_pylist(
-                [{n: record.get(n) for n in self._declared.names}], schema=self._declared
+                [{n: payload.get(n) for n in self._declared.names}], schema=self._declared
             )
+            if self._has_non_nullable:
+                check_non_nullable(probed)
             check_python_materializable(probed)
         except (pa.ArrowException, NotImplementedError) as e:
             raise ValueError(str(e)) from e
 
     def _stored_types(self, row: pa.StructArray) -> pa.Schema:
         """The types one row (`row`, a struct array of length 1) is stored as, as flush would
-        conform it: a pinned column takes its conformed type (`_conform_type`), so a nested
-        field with no type yet is left out exactly as flush leaves it out. Raises
-        (TypeError/ValueError) when the row does not fit the pin. Only reads the pin, so a
-        rejected row leaves no trace on it."""
+        conform it. Only reads the pin, so a rejected row leaves no trace on it."""
+        pinned = self._effective_pinned()
         fields = []
-        for i, field in enumerate(row.type):  # equal types (the common case) cost a dict lookup
-            if field.name in self._pinned and not pa.types.is_null(field.type):  # a null fits any pin
-                stored_type = self._conform_type(field.name, field.type)
+        for i, field in enumerate(row.type):
+            if field.name in pinned and not pa.types.is_null(field.type):
+                stored_type = self._conform_type(field.name, field.type, pinned)
                 if stored_type is not None:
-                    casted = row.field(i).cast(stored_type)  # values must fit too (0.5 -> int64, overflow)
+                    casted = row.field(i).cast(stored_type)
                     check_temporal_array(field.name, casted)
                     fields.append(pa.field(field.name, stored_type))
                     continue
             check_storable(field.name, field.type)
             check_temporal_array(field.name, row.field(i))
             typed = without_untyped(field.type)
-            if typed is not None:  # what has no type yet is never written, so it cannot clash
+            if typed is not None:
                 fields.append(pa.field(field.name, typed))
         return pa.schema(fields)
 
@@ -921,21 +1393,55 @@ class ParquetSink:
             return stored
         return pa.unify_schemas([self._buf_schema, stored], promote_options="permissive")
 
-    def append(self, record: dict) -> None:
-        if self._declared is None:  # track the buffer's types so probe() can see the whole batch
-            cached = self._probe_cache
-            self._probe_cache = None
+    def _recompute_buf_schema(self) -> None:
+        """Recompute `_buf_schema` from surviving success rows in `_buf` (dynamic mode)."""
+        if self._declared is not None:
+            self._buf_schema = None
+            return
+        buf_schema: pa.Schema | None = None
+        for rec in self._buf:
+            if rec.get("error") is not None:
+                continue
             try:
-                stored = (
-                    cached[1] if cached and cached[0] is record else self._stored_types(pa.array([record]))
+                stored = self._stored_types(pa.array([rec]))
+                buf_schema = (
+                    stored
+                    if buf_schema is None
+                    else pa.unify_schemas([buf_schema, stored], promote_options="permissive")
                 )
-                self._buf_schema = self._widen_buffer(stored)
             except UNSTORABLE:
-                pass  # a direct append of a row that does not fit: flush demotes it (the guarantee)
-        est = _safe_estimate_bytes(record) if self.flush_bytes is not None else 0
+                pass
+        self._buf_schema = buf_schema
+
+    def append(self, record: dict) -> None:
+        id_, err = _validate_record_keys(record)
+        cached = self._probe_cache
+        self._probe_cache = None
+        if err is not None:
+            stored_rec: dict[str, Any] = {"id": id_, "error": cap_error(err)}
+        else:
+            stored_rec = _success_payload(record)
+            if self._declared is None:
+                try:
+                    stored = (
+                        cached[1]
+                        if cached and cached[0] is record
+                        else self._stored_types(pa.array([stored_rec]))
+                    )
+                    self._buf_schema = self._widen_buffer(stored)
+                except UNSTORABLE:
+                    pass  # direct append of a row that does not fit: flush demotes it to error sidecar
+        est = _safe_estimate_bytes(stored_rec) if self.flush_bytes is not None else 0
+        now = time.monotonic()
         if not self._buf:
-            self._buf_since = time.monotonic()
-        self._buf.append(record)
+            self._buf_since = now
+        elif (
+            self._pending is not None
+            and self._extra_since is None
+            and len(self._buf) == self._pending.row_count
+        ):
+            self._extra_since = now
+        self._buf.append(stored_rec)
         self._buf_bytes += est
         if self._flush_due():
             self.flush()
@@ -946,82 +1452,179 @@ class ParquetSink:
 
     def _flush_due(self) -> bool:
         """Enough rows buffered, enough estimated bytes buffered, or the oldest buffered row
-        older than the flush interval."""
+        older than the flush interval (`flush_interval_s <= 0` disables age-based flushing)."""
         if len(self._buf) >= self.flush_every:
             return True
         if self.flush_bytes is not None and self._buf_bytes >= self.flush_bytes:
             return True
-        if self.flush_interval_s is None or self._buf_since is None:
+        if self.flush_interval_s <= 0 or self._buf_since is None:
             return False
         return time.monotonic() - self._buf_since >= self.flush_interval_s
 
     def flush(self) -> None:
-        if not self._buf:
-            return
-        name = f"part-{int(time.time() * 1000)}-{self._seq:06d}-{uuid.uuid4().hex[:8]}.parquet"
-        self._seq += 1
+        while self._pending is not None or self._buf:
+            if self._pending is None:
+                self._pending = self._prepare_flush()
+                self._buf_schema = None
+                self._probe_cache = None
+            self._write_pending(self._pending)
+            self._commit_pending()
+
+    def _prepare_flush(self) -> _PendingFlush:
+        """Partition `_buf` before Arrow construction, salvage only candidate successes, and
+        materialize an immutable `_PendingFlush` with stable filenames."""
+        success_indices: list[int] = []
+        successes: list[dict[str, Any]] = []
+        errors_by_idx: list[tuple[int, str, str]] = []
+        for idx, rec in enumerate(self._buf):
+            err = rec.get("error")
+            if err is not None:
+                errors_by_idx.append((idx, rec["id"], cap_error(err)))
+            else:
+                success_indices.append(idx)
+                successes.append(rec)
+
+        table: pa.Table | None = None
         pinned_schema: pa.Schema | None = None
-        if self._declared is not None:  # declared mode: exact frame — missing fields null, extras raise
-            extra = set()
-            for r in self._buf:
-                extra.update(outside_declared(r, self._declared))
-            if extra:
-                raise ValueError(
-                    f"fields outside the declared schema: {sorted(extra)}; declare them or omit them"
+        if successes:
+            if self._declared is not None:
+                extra: set[str] = set()
+                for r in successes:
+                    extra.update(outside_declared(r, self._declared))
+                if extra:
+                    raise ValueError(
+                        f"fields outside the declared schema: {sorted(extra)}; declare them or omit them"
+                    )
+                table = pa.Table.from_pylist(
+                    [{n: r.get(n) for n in self._declared.names} for r in successes],
+                    schema=self._declared,
                 )
-            table = pa.Table.from_pylist(
-                [{n: r.get(n) for n in self._declared.names} for r in self._buf], schema=self._declared
-            )
-            check_python_materializable(table)
-        else:
-            if not self._seeded:
-                self._seed_schema()
-            try:  # the batch as a whole: infer over the union of keys, conform pinned columns
-                table = self._conform(self._batch(self._buf))
+                if self._has_non_nullable:
+                    check_non_nullable(table)
                 check_python_materializable(table)
-            except UNSTORABLE:  # some row does not fit: find it
-                table = self._salvage()
-            table = self._drop_untyped(table)
-            if pa.types.is_null(table.schema.field("error").type):  # error is required: pin to string
-                i = table.schema.get_field_index("error")
-                table = table.set_column(i, pa.field("error", pa.string()), table["error"].cast(pa.string()))
-            # compute the next pin without mutating self._schema yet: a failed write must not
-            # leave unlanded columns pinned on the sink
-            schema = without_untyped_schema(
-                table.schema if self._schema is None else pa.unify_schemas([self._schema, table.schema])
+            else:
+                if not self._seeded:
+                    self._seed_schema()
+                try:
+                    table = self._conform(self._batch(successes))
+                    check_python_materializable(table)
+                except UNSTORABLE:
+                    table, demoted = self._salvage(successes, success_indices)
+                    if demoted:
+                        for buf_idx, rid, err_msg in demoted:
+                            self._buf[buf_idx] = {"id": rid, "error": err_msg}
+                            errors_by_idx.append((buf_idx, rid, err_msg))
+                        self.rows_demoted += len(demoted)
+                        if self.flush_bytes is not None:
+                            self._buf_bytes = sum(_safe_estimate_bytes(r) for r in self._buf)
+                        log.warning(
+                            f"{len(demoted)} of {len(successes)} rows do not fit the pinned schema: "
+                            "written to error sidecar"
+                        )
+                if table is not None:
+                    table = self._drop_untyped(table)
+                    # compute the next pin without mutating self._schema yet: a failed write must
+                    # not leave unlanded columns pinned on the sink
+                    schema = without_untyped_schema(
+                        table.schema
+                        if self._schema is None
+                        else pa.unify_schemas([self._schema, table.schema]),
+                        force_nullable=True,
+                    )
+                    # every part carries the FULL pinned schema — absent or all-null columns become
+                    # typed all-null arrays (#12)
+                    for f in schema:
+                        if f.name not in table.schema.names:
+                            table = table.append_column(f, pa.nulls(len(table), type=f.type))
+                    table = cast_columns(table.select(schema.names), schema).cast(schema)
+                    validate_parquet_schema(table.schema, exc_type=ValueError)
+                    check_python_materializable(table)
+                    pinned_schema = schema
+
+        ms = int(time.time() * 1000)
+        seq = self._seq
+        self._seq += 1
+        uid = uuid.uuid4().hex[:8]
+
+        part_name: str | None = None
+        part_bytes: bytes | None = None
+        manifest_name: str | None = None
+        manifest_bytes: bytes | None = None
+        if table is not None and len(table) > 0:
+            if "error" in table.column_names or table.column_names.count("id") != 1:
+                raise ValueError(f"invalid success table columns: {table.column_names}")
+            part_name = f"part-{ms}-{seq:06d}-{uid}.parquet"
+            part_bytes = _parquet_bytes(table)
+            manifest_name = f"ids-{part_name}"
+            manifest_bytes = _parquet_bytes(table.select(["id"]).replace_schema_metadata())
+
+        errors_by_idx.sort(key=lambda item: item[0])
+        errors = [(rid, err_msg) for _, rid, err_msg in errors_by_idx]
+        error_chunks = _encode_error_chunks(errors, ms, seq, uid) if errors else []
+        label = part_name or (error_chunks[0].name if error_chunks else f"flush-{seq:06d}")
+        return _PendingFlush(
+            row_count=len(self._buf),
+            part_name=part_name,
+            part_bytes=part_bytes,
+            manifest_name=manifest_name,
+            manifest_bytes=manifest_bytes,
+            error_chunks=error_chunks,
+            pinned_schema=pinned_schema,
+            label=label,
+        )
+
+    def _commit_pending(self) -> None:
+        """Advance sink state once all authoritative components of `_pending` are durable."""
+        pending = self._pending
+        assert pending is not None
+        if pending.pinned_schema is not None:
+            self._pin(pending.pinned_schema)
+        self.rows_written += pending.row_count
+        del self._buf[: pending.row_count]
+        self._pending = None
+        self._probe_cache = None
+        if not self._buf:
+            self._buf_bytes = 0
+            self._buf_since = None
+            self._extra_since = None
+            self._buf_schema = None
+        else:
+            self._buf_since = self._extra_since if self._extra_since is not None else time.monotonic()
+            self._extra_since = None
+            self._buf_bytes = (
+                sum(_safe_estimate_bytes(r) for r in self._buf) if self.flush_bytes is not None else 0
             )
-            # every part carries the FULL pinned schema — absent or all-null columns become
-            # typed all-null arrays (#12): pyarrow.dataset takes the FIRST fragment's schema
-            # by default, so any part missing a pinned column loses that column for the
-            # whole cross-part read whenever it sorts first
-            for f in schema:
-                if f.name not in table.schema.names:
-                    table = table.append_column(f, pa.nulls(len(table), type=f.type))
-            table = cast_columns(table.select(schema.names), schema).cast(schema)
-            validate_parquet_schema(table.schema, exc_type=ValueError)
-            check_python_materializable(table)
-            pinned_schema = schema
+            self._recompute_buf_schema()
+
+    def _write_pending(self, pending: _PendingFlush) -> None:
+        """Publish all remaining components of `pending` under their stable keys."""
         target = self._hf_target()
         if target is not None:
-            self._write_hf_flush(target, name, table)
-        else:
-            self._write(f"{self.root}/{name}", table)
-            try:  # manifest second: a crash in between leaves an uncovered part -> scanned
-                self.fs.makedirs(f"{self.root}/{MANIFEST_DIR}", exist_ok=True)
-                self._write(
-                    f"{self.root}/{MANIFEST_DIR}/ids-{name}",
-                    table.select(["id", "error"]).replace_schema_metadata(),
-                )
-            except Exception as e:
-                log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
-        if pinned_schema is not None:
-            self._pin(pinned_schema)
-        self.rows_written += len(self._buf)
-        self._buf.clear()
-        self._buf_bytes = 0
-        self._buf_schema = None
-        self._buf_since = None
-        self._probe_cache = None
+            self._write_hf_flush(target, pending)
+            return
+        try:
+            if pending.part_name is not None and not pending.part_written:
+                assert pending.part_bytes is not None
+                self._write(f"{self.root}/{pending.part_name}", pending.part_bytes)
+                pending.part_written = True
+            if any(not chunk.written for chunk in pending.error_chunks):
+                self.fs.makedirs(f"{self.root}/{ERRORS_DIR}", exist_ok=True)
+                for chunk in pending.error_chunks:
+                    if not chunk.written:
+                        # Error files are authoritative: never downgrade write failures to warnings.
+                        self._write(f"{self.root}/{ERRORS_DIR}/{chunk.name}", chunk.data)
+                        chunk.written = True
+            if pending.manifest_name is not None and not pending.manifest_written:
+                assert pending.manifest_bytes is not None
+                try:  # manifest last: a crash before it leaves an uncovered part -> scanned on resume
+                    self.fs.makedirs(f"{self.root}/{MANIFEST_DIR}", exist_ok=True)
+                    self._write(f"{self.root}/{MANIFEST_DIR}/{pending.manifest_name}", pending.manifest_bytes)
+                    pending.manifest_written = True
+                except Exception as e:
+                    log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
+        finally:
+            if self._hf_fs:
+                self._invalidate_hf_cache(pending)
 
     def _hf_target(self) -> tuple[str, str, str] | None:
         """`(kind, repo_id, prefix)` for a real HfFileSystem bucket or dataset root, else None.
@@ -1035,58 +1638,108 @@ class ParquetSink:
             return None
         return parts[0], f"{parts[1]}/{parts[2]}", "/".join(parts[3:])
 
-    def _invalidate_hf_cache(self, name: str) -> None:
-        """Drop cached directory listings for this output's part and manifest paths via the public
-        fsspec API without clearing unrelated Hub inputs on the process-shared HfFileSystem."""
-        try:
-            self.fs.invalidate_cache(f"{self.root}/{MANIFEST_DIR}/ids-{name}")
-        except Exception:
-            self.fs.invalidate_cache()
+    def _invalidate_hf_cache(self, pending: _PendingFlush) -> None:
+        """Drop cached directory listings for this output's part, manifest, and error paths via
+        the public fsspec API without clearing unrelated Hub inputs on the shared HfFileSystem."""
+        paths: list[str] = []
+        if pending.manifest_name is not None:
+            paths.append(f"{self.root}/{MANIFEST_DIR}/{pending.manifest_name}")
+        elif pending.part_name is not None:
+            paths.append(f"{self.root}/{pending.part_name}")
+        for chunk in pending.error_chunks:
+            paths.append(f"{self.root}/{ERRORS_DIR}/{chunk.name}")
+        for path in paths:
+            try:
+                self.fs.invalidate_cache(path)
+            except Exception:
+                self.fs.invalidate_cache()
+                return
 
     def _write_hf_flush(
-        self, target: tuple[str, str, str], name: str, table: pa.Table, attempts: int = 4
+        self, target: tuple[str, str, str], pending: _PendingFlush, attempts: int = 4
     ) -> None:
-        """Land part + manifest in one Hub call: `batch_bucket_files` for buckets (avoids fsspec
-        temp files, per-file metadata checks, and the second round-trip) and `create_commit` for
-        dataset repos (one commit instead of two). Because both files travel together, a flush
-        failure raises after retries rather than continuing without a manifest."""
+        """Land part + manifest + error chunks in one Hub call: `batch_bucket_files` for buckets
+        and `create_commit` for dataset repos (one commit instead of many)."""
         from huggingface_hub import CommitOperationAdd, HfApi
 
         kind, repo_id, prefix = target
         api = HfApi()
-        part_key = f"{prefix}/{name}" if prefix else name
-        man_key = f"{prefix}/{MANIFEST_DIR}/ids-{name}" if prefix else f"{MANIFEST_DIR}/ids-{name}"
-        part_bytes = _parquet_bytes(table)
-        man_bytes = _parquet_bytes(table.select(["id", "error"]).replace_schema_metadata())
+
+        def _repo_key(rel: str) -> str:
+            return f"{prefix}/{rel}" if prefix else rel
+
+        items: list[tuple[str | Path | bytes, str]] = []
+        man_keys: list[str] = []
+        err_keys: list[str] = []
+        part_keys: list[str] = []
+        if pending.part_name is not None and not pending.part_written:
+            assert pending.part_bytes is not None
+            part_key = _repo_key(pending.part_name)
+            items.append((pending.part_bytes, part_key))
+            part_keys.append(part_key)
+        if pending.manifest_name is not None and not pending.manifest_written:
+            assert pending.manifest_bytes is not None
+            man_key = _repo_key(f"{MANIFEST_DIR}/{pending.manifest_name}")
+            items.append((pending.manifest_bytes, man_key))
+            man_keys.append(man_key)
+        for chunk in pending.error_chunks:
+            if not chunk.written:
+                err_key = _repo_key(f"{ERRORS_DIR}/{chunk.name}")
+                items.append((chunk.data, err_key))
+                err_keys.append(err_key)
+        delete_keys = [*man_keys, *err_keys, *part_keys]
+
+        if not items:
+            return
 
         if kind == "buckets":
+            uploaded = False
             try:
                 for i in range(attempts):
                     if i:
                         time.sleep(2 ** (i - 1))
                     try:
-                        api.batch_bucket_files(
-                            repo_id,
-                            add=[(part_bytes, part_key), (man_bytes, man_key)],
-                        )
-                        self._invalidate_hf_cache(name)
-                        return
+                        api.batch_bucket_files(repo_id, add=items)
+                        uploaded = True
+                        break
                     except Exception as e:
-                        if i + 1 == attempts:
+                        if _is_non_retryable_write_error(e) or i + 1 == attempts:
                             raise
                         log.warning(
-                            f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{name}: {e}"
+                            f"write failed, retrying ({i + 1}/{attempts - 1}): "
+                            f"{self.root}/{pending.label}: {e}"
                         )
             except BaseException:
-                # batch_bucket_files is non-transactional: clean up best-effort on failure
-                # (existing_ids() also ignores any manifest whose part is missing).
+                # batch_bucket_files is non-transactional: clean up only when the upload did NOT
+                # succeed, and reset acknowledgement flags so a subsequent retry uploads all keys.
+                if not uploaded:
+                    pending.part_written = False
+                    pending.manifest_written = False
+                    for chunk in pending.error_chunks:
+                        chunk.written = False
+                    try:
+                        api.batch_bucket_files(repo_id, delete=delete_keys)
+                    except Exception as cleanup_err:
+                        log.warning(
+                            f"cleanup of {delete_keys[0]} after failed flush also failed: {cleanup_err}"
+                        )
                 try:
-                    api.batch_bucket_files(repo_id, delete=[man_key, part_key])
-                except Exception as cleanup_err:
-                    log.warning(f"cleanup of {man_key} after failed flush also failed: {cleanup_err}")
-                self._invalidate_hf_cache(name)
+                    self._invalidate_hf_cache(pending)
+                except Exception as inv_err:
+                    log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
                 raise
+            # Upload succeeded and is durable: acknowledge first, then invalidate cache best-effort.
+            pending.part_written = pending.part_name is not None
+            pending.manifest_written = pending.manifest_name is not None
+            for chunk in pending.error_chunks:
+                chunk.written = True
+            try:
+                self._invalidate_hf_cache(pending)
+            except Exception as inv_err:
+                log.warning(f"cache invalidation after bucket flush failed (non-fatal): {inv_err}")
+            return
 
+        committed = False
         try:
             for i in range(attempts):
                 if i:
@@ -1095,50 +1748,67 @@ class ParquetSink:
                     # fresh CommitOperationAdd objects per attempt: huggingface_hub mutates internal
                     # upload-state fields on them during create_commit()
                     ops = [
-                        CommitOperationAdd(path_in_repo=part_key, path_or_fileobj=part_bytes),
-                        CommitOperationAdd(path_in_repo=man_key, path_or_fileobj=man_bytes),
+                        CommitOperationAdd(path_in_repo=key, path_or_fileobj=payload)
+                        for payload, key in items
                     ]
                     api.create_commit(
                         repo_id=repo_id,
                         repo_type="dataset",
                         operations=ops,
-                        commit_message=f"saturate: flush {name}",
+                        commit_message=f"saturate: flush {pending.label}",
                     )
-                    self._invalidate_hf_cache(name)
-                    return
+                    committed = True
+                    break
                 except Exception as e:
-                    if i + 1 == attempts:
+                    if _is_non_retryable_write_error(e) or i + 1 == attempts:
                         raise
-                    log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{name}: {e}")
+                    log.warning(
+                        f"write failed, retrying ({i + 1}/{attempts - 1}): {self.root}/{pending.label}: {e}"
+                    )
         except BaseException:
-            self._invalidate_hf_cache(name)
+            if not committed:
+                try:
+                    self._invalidate_hf_cache(pending)
+                except Exception as inv_err:
+                    log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
             raise
+        pending.part_written = pending.part_name is not None
+        pending.manifest_written = pending.manifest_name is not None
+        for chunk in pending.error_chunks:
+            chunk.written = True
+        try:
+            self._invalidate_hf_cache(pending)
+        except Exception as inv_err:
+            log.warning(f"cache invalidation after dataset flush failed (non-fatal): {inv_err}")
 
-    def _write(self, path: str, table: pa.Table, attempts: int = 4) -> None:
-        """Write one parquet file. A remote write can fail transiently (a 503, a reset); failing
-        the run for it re-pays every request in flight, so I/O errors are retried under the
-        SAME name — a retry of a write that did land overwrites it, never duplicates it."""
+    def _write(self, path: str, data: bytes, attempts: int = 4) -> None:
+        """Write one file atomically (local temp + os.replace) or directly (remote object stores).
+        Transient I/O errors are retried under the SAME key; deterministic errors (ENOSPC, 413,
+        permission denied) fail fast."""
         for i in range(attempts):
             try:
-                if self._local:  # a kill mid-write must not leave a truncated part under its real
-                    tmp = f"{path.rsplit('/', 1)[0]}/.{path.rsplit('/', 1)[1]}.{uuid.uuid4().hex[:8]}.tmp"
-                    try:  # name (dot-prefixed temp names match no reader's glob)
+                if self._local:  # a kill mid-write must not leave a truncated file under its real name
+                    parent, base = os.path.split(path)
+                    tmp_name = f".{base}.{uuid.uuid4().hex[:8]}.tmp"
+                    tmp = f"{parent}/{tmp_name}" if parent else tmp_name
+                    try:
                         with self.fs.open(tmp, "wb") as f:
-                            pq.write_table(table, f, compression="zstd")
-                        self.fs.mv(tmp, path)
+                            f.write(data)
+                        os.replace(tmp, path)
                     finally:
                         if self.fs.exists(tmp):
                             self.fs.rm(tmp)
                 else:  # remote object stores publish a file only when it is closed
                     with self.fs.open(path, "wb") as f:
-                        pq.write_table(table, f, compression="zstd")
+                        f.write(data)
                 return
-            except BaseException as e:  # never leave a partial file behind (a scan on every resume)
-                try:
-                    self.fs.rm(path)
-                except Exception:
-                    pass
-                if not isinstance(e, Exception) or i + 1 == attempts:
+            except BaseException as e:
+                if not self._local:
+                    try:
+                        self.fs.rm(path)
+                    except Exception:
+                        pass
+                if not isinstance(e, Exception) or _is_non_retryable_write_error(e) or i + 1 == attempts:
                     raise
                 log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {path}: {e}")
                 time.sleep(2**i)
@@ -1146,14 +1816,8 @@ class ParquetSink:
     def _drop_untyped(self, table: pa.Table) -> pa.Table:
         """`table` with its untyped columns and untyped nested fields removed: a user column
         with no pinned type whose values are all null (or empty lists) is dropped, and struct
-        fields only ever seen as None are cast out of their column (`without_untyped`).
-        Guessing a type there would conflict with a later real value (a float, a list) on
-        disk, and writing the null type makes the parts unreadable together once a later part
-        types it. Residual gap (§8): such a column or
-        field is absent from the parts written before its first typed value arrives."""
+        fields only ever seen as None are cast out of their column (`without_untyped`)."""
         for field in list(table.schema):
-            if field.name == "error":
-                continue
             typed = without_untyped(field.type)
             if typed is None:
                 if field.name not in self._pinned:  # a pinned column is materialized by the caller
@@ -1165,63 +1829,56 @@ class ParquetSink:
 
     @staticmethod
     def _batch(rows: list[dict]) -> pa.Table:
-        keys = {k for r in rows for k in r}  # union: row 0 alone must not set the schema
+        seen = dict.fromkeys(k for r in rows for k in r)  # union in first-seen order; id first
+        keys = ["id", *(k for k in seen if k != "id")] if "id" in seen else list(seen)
         return pa.Table.from_pylist([{k: r.get(k) for k in keys} for r in rows])
 
-    def _salvage(self) -> pa.Table:
-        """Per-row fallback when the batch does not build or conform as a whole. Each row is
-        built alone and conformed to the pin; a row that does not conform, or whose types clash
-        with an earlier row's in this batch (first typed value wins, as batch inference would),
-        is demoted in place to an error row. The rows kept are then cast to the types they
-        share; a row whose VALUES do not fit those (2**60 into a double column that a later
-        row's 0.5 made) is demoted too, and the shared types are worked out again without it,
-        so a demoted row never shapes the part, nor the pin taken from it. A type conflict
-        costs one row, never the buffer, and flush never raises for it."""
+    def _salvage(
+        self, successes: list[dict[str, Any]], buf_indices: list[int]
+    ) -> tuple[pa.Table | None, list[tuple[int, str, str]]]:
+        """Per-row fallback over candidate successes only when the batch does not build or conform
+        as a whole. Demoted rows are returned separately for the error sidecar and never enter
+        Arrow; if every candidate row is demoted, returns `(None, demoted)`."""
         running = self._schema
         conformed: list[pa.Table | None] = []
-        bad = 0
-        for i, rec in enumerate(self._buf):
+        demoted: list[tuple[int, str, str]] = []
+        for rec, buf_idx in zip(successes, buf_indices, strict=True):
             try:
-                # without what has no type yet: it is never written, so it cannot clash
                 t = self._drop_untyped(self._conform(pa.Table.from_pylist([rec])))
                 check_python_materializable(t)
-                # THE check for not-yet-pinned columns: the unify raises (ArrowTypeError, a
-                # TypeError) when this row's type clashes with an earlier row's in the batch
                 running = (
                     t.schema
                     if running is None
                     else pa.unify_schemas([running, t.schema], promote_options="permissive")
                 )
             except UNSTORABLE as e:
-                self._buf[i] = error_row(rec.get("id"), e)
+                demoted.append((buf_idx, rec["id"], cap_error(f"parse output not storable: {e}")))
                 t = None
-                bad += 1
             conformed.append(t)
-        tables = self._cast_to_shared_types(conformed)
-        bad += sum(1 for c, t in zip(conformed, tables, strict=True) if c is not None and t is None)
-        tables = [pa.Table.from_pylist([self._buf[i]]) if t is None else t for i, t in enumerate(tables)]
-        self.rows_demoted += bad
-        if self.flush_bytes is not None:
-            # Demoted rows replaced larger payloads in place: refresh byte accounting so a
-            # failed write after salvage does not retain stale pre-demotion weights.
-            self._buf_bytes = sum(_safe_estimate_bytes(r) for r in self._buf)
-        log.warning(f"{bad} of {len(self._buf)} rows do not fit the pinned schema: written as error rows")
-        return pa.concat_tables(tables, promote_options="permissive")
+        tables, cast_demoted = self._cast_to_shared_types(conformed, successes, buf_indices)
+        demoted.extend(cast_demoted)
+        surviving = [t for t in tables if t is not None]
+        if not surviving:
+            return None, demoted
+        return pa.concat_tables(surviving, promote_options="permissive"), demoted
 
-    def _cast_to_shared_types(self, conformed: list[pa.Table | None]) -> list[pa.Table | None]:
-        """Each kept row cast to the types the kept rows share. The first row whose values do
-        not fit is demoted in place (None in the result, an error row in the buffer), and the
-        shared types are worked out again from the rows still kept before any other row is
-        checked: a type only the demoted row brought (a double that 2**60 does not fit) must
-        not cost another row. Repeats until every kept row fits."""
+    def _cast_to_shared_types(
+        self,
+        conformed: list[pa.Table | None],
+        successes: list[dict[str, Any]],
+        buf_indices: list[int],
+    ) -> tuple[list[pa.Table | None], list[tuple[int, str, str]]]:
+        """Cast surviving candidate rows to the types they share, re-computing shared types after
+        each value-level demotion so a demoted row never shapes the part or pin."""
         kept = list(conformed)
+        demoted: list[tuple[int, str, str]] = []
         while True:
             schemas = [t.schema for t in kept if t is not None]
             if not schemas:
-                return kept
+                return kept, demoted
             shared = pa.unify_schemas(schemas, promote_options="permissive")
             cast: list[pa.Table | None] = []
-            demoted = False
+            dropped = False
             for i, t in enumerate(kept):
                 if t is None:
                     cast.append(None)
@@ -1231,12 +1888,14 @@ class ParquetSink:
                     check_python_materializable(casted)
                     cast.append(casted)
                 except UNSTORABLE as e:
-                    self._buf[i] = error_row(self._buf[i].get("id"), e)
+                    demoted.append(
+                        (buf_indices[i], successes[i]["id"], cap_error(f"parse output not storable: {e}"))
+                    )
                     kept[i] = None
-                    demoted = True
+                    dropped = True
                     break  # the shared types may change without this row: work them out again
-            if not demoted:
-                return cast
+            if not dropped:
+                return cast, demoted
 
     def begin_run(self, shard: Shard) -> None:
         """A new run on this shard: its telemetry lands in a new file (a crashed run's partial
@@ -1253,13 +1912,11 @@ class ParquetSink:
         """Console-facing run summary beside the marker (CONTRACT §5): exact
         final counts + shard geometry, so a storage-only reader never has to
         approximate from telemetry ticks or open parquet."""
-        import json as _json
-
-        payload = _json.loads(stats_json)
+        payload = json.loads(stats_json)
         payload["rank"], payload["world"] = shard[0], shard[1]
         self.fs.makedirs(f"{self.root}/{COMPLETIONS_DIR}", exist_ok=True)
         with self.fs.open(f"{self.root}/{COMPLETIONS_DIR}/stats-{shard[0]}.json", "wb") as f:
-            f.write(_json.dumps(payload).encode())
+            f.write(json.dumps(payload).encode())
 
     def write_telemetry(self, shard: Shard, lines: list[str]) -> None:
         """One telemetry file per run and shard: the name is chosen on the first call and every
@@ -1300,24 +1957,187 @@ if not TYPE_CHECKING:
         raise AttributeError(f"module 'saturate.sink' has no attribute {name!r}")
 
 
+def _part_durability_reason(fs, root: str, part_path: str) -> str | None:
+    """Called only when full reading/decoding of `part_path` failed with a decode error.
+    Returns a reason string if resume considers `part_path` durable (a matching consistent
+    current/legacy manifest is readable, or the part's own ID projection is readable), or None
+    when the part is demonstrably corrupt and uncovered. Conflicting duplicate manifests fall
+    through to the part projection check just like resume. Ambiguous I/O errors propagate."""
+    part_name = part_path.rsplit("/", 1)[-1]
+    readable_manifests: list[tuple[str, set[str], list[tuple[str, str]]]] = []
+    for man_dir in (MANIFEST_DIR, OLD_MANIFEST_DIR):
+        man_path = f"{root}/{man_dir}/ids-{part_name}"
+        try:
+            with fs.open(man_path, "rb") as mf:
+                done, errs = _read_done_and_errors_from_file(mf, manifest=True)
+            readable_manifests.append((man_path, done, errs))
+        except FileNotFoundError:
+            continue
+        except _PARQUET_CORRUPT_ERRORS:
+            continue
+    if len(readable_manifests) == 1:
+        return f"covered by readable manifest {readable_manifests[0][0]}"
+    if len(readable_manifests) > 1:
+        _, first_done, first_errs = readable_manifests[0]
+        if all(d == first_done and e == first_errs for _, d, e in readable_manifests[1:]):
+            return f"covered by readable manifest {readable_manifests[0][0]}"
+    try:
+        with fs.open(part_path, "rb") as pf:
+            _read_id_error_from_file(pf, manifest=False)
+        return "part id projection is readable by resume"
+    except _PARQUET_CORRUPT_ERRORS:
+        return None
+
+
 def read_output(out_uri: str | Path) -> Iterator[tuple[str, dict[str, Any]]]:
-    """Read a saturate output dir back as an (id, row) source, applying the
-    CONTRACT §4 reader rule: the error-IS-NULL record wins; error-only ids
-    are skipped. Holds every successful id -> record in memory before it yields
-    (comfortable to about 1M rows)."""
+    """Read successful rows from a saturate output dir as `(id, row)` pairs.
+
+    Reads 0.5+ success-only `part-*.parquet` files and legacy 0.4 inline-error parts alike
+    (for legacy parts, `error IS NULL` wins and error-only IDs are skipped; last success in
+    part-file order wins for each ID). Holds every successful `id -> record` in memory before
+    yielding (~1M-row comfort).
+
+    No-split-brain guarantee: demonstrably corrupt, uncovered parts are logged and skipped
+    (matching resume), but any part that resume can establish as durable — via a readable
+    matching manifest or readable ID projection — raises `RuntimeError` with the part path,
+    PyArrow version, and cause instead of silently dropping rows. Ambiguous I/O failures also
+    raise."""
     import fsspec
 
     fs, root = fsspec.url_to_fs(os.fspath(out_uri))
-    best: dict[str, dict] = {}
-    for path in _list_parts(fs, root):
+    try:
+        parts = _list_parts(fs, root)
+    except FileNotFoundError:
+        return
+    best: dict[str, dict[str, Any]] = {}
+    for path in parts:
         try:
             with fs.open(path, "rb") as f:
-                rows = _read_table(f).to_pylist()
-        except Exception as e:
-            log.warning(f"read_output: skipping unreadable {path}: {e}")
+                table = _read_table(f)
+                has_error = _validate_part_table(table)
+                rows = table.to_pylist()
+            part_best: dict[str, dict[str, Any]] = {}
+            for rec in rows:
+                id_ = rec.get("id")
+                if not isinstance(id_, str) or not id_:
+                    raise pa.ArrowInvalid(f"invalid id value {id_!r}")
+                if has_error and rec.get("error") is not None:
+                    if not isinstance(rec["error"], str):
+                        raise pa.ArrowInvalid(f"invalid error value {rec['error']!r}")
+                    continue
+                part_best[id_] = rec
+            best.update(part_best)
+        except _DECODE_ERRORS as exc:
+            durable_reason = _part_durability_reason(fs, root, path)
+            if durable_reason is not None:
+                raise RuntimeError(
+                    f"read_output: cannot decode durable part {path} ({durable_reason}; "
+                    f"pyarrow {pa.__version__}): {exc}. Upgrade PyArrow or rewrite this part "
+                    "so read_output() and resume agree."
+                ) from exc
+            log.warning(f"read_output: skipping unreadable {path}: {exc}")
             continue
-        for rec in rows:
-            if rec.get("error") is None:
-                best[rec["id"]] = rec
     for id_, rec in best.items():
         yield id_, {k: v for k, v in rec.items() if k not in ("id", "error")}
+
+
+_T = TypeVar("_T")
+_U = TypeVar("_U")
+
+
+def _parallel_map(
+    items: list[_U], fn: Callable[[_U], _T], workers: int = 16
+) -> Generator[tuple[_U, _T], None, None]:
+    """Yield `(item, fn(item))` in input order with bounded in-flight submissions."""
+    if not items:
+        return
+    if workers <= 1 or len(items) <= 1:
+        for item in items:
+            yield item, fn(item)
+        return
+    pool_size = min(workers, len(items))
+    window = pool_size * 2
+    it = iter(items)
+    with ThreadPoolExecutor(pool_size) as ex:
+        pending: deque[tuple[_U, Future[_T]]] = deque()
+        for item in itertools.islice(it, window):
+            pending.append((item, ex.submit(fn, item)))
+        try:
+            while pending:
+                item, fut = pending.popleft()
+                result = fut.result()
+                for next_item in itertools.islice(it, 1):
+                    pending.append((next_item, ex.submit(fn, next_item)))
+                yield item, result
+        finally:
+            for _, fut in pending:
+                fut.cancel()
+
+
+def read_errors(out_uri: str | Path, *, unresolved_only: bool = True) -> Iterator[tuple[str, str]]:
+    """Read failure diagnostics from a saturate output dir as `(id, error)` pairs.
+
+    Reads both 0.5+ `__saturate/errors/err-*.jsonl` sidecars and legacy 0.4 inline error rows
+    in `part-*.parquet` (manifest-first, bounded-concurrency streaming in chronological filename
+    order, skipping 0.5+ parts whose `[id]` manifest confirms no inline errors).
+
+    - `unresolved_only=True` (default): yields each failed ID that has no durable success once,
+      with its latest diagnostic message (`set(dict(read_errors(out))) == existing_ids(out) -
+      existing_ids(out, retry_errors=True)`).
+    - `unresolved_only=False`: streams every historical failure attempt in chronological file
+      order (and append order within each flush) with bounded memory, including IDs later healed
+      by `retry_errors=True` and repeated failures for the same ID."""
+    import fsspec
+
+    fs, root = fsspec.url_to_fs(os.fspath(out_uri))
+    try:
+        parts = _list_parts(fs, root)
+    except FileNotFoundError:
+        return
+    part_names = {p.rsplit("/", 1)[-1] for p in parts}
+    by_part = _group_manifests_by_part(fs, root, part_names)
+    error_files = _list_error_files(fs, root)
+
+    sources: list[tuple[str, str]] = [
+        *[("part", p) for p in parts],
+        *[("err", p) for p in error_files],
+    ]
+    sources.sort(key=lambda item: _error_source_key(item[0], item[1]))
+
+    def _load_source(item: tuple[str, str]) -> tuple[set[str], list[tuple[str, str]]] | None:
+        kind, path = item
+        if kind == "part":
+            return _resolve_part_done_and_errors(
+                fs,
+                path,
+                by_part.get(path.rsplit("/", 1)[-1], []),
+                errors_only=not unresolved_only,
+                log_prefix="read_errors",
+            )
+        recs = _read_file_with_retry(
+            fs,
+            path,
+            lambda f: _parse_error_stream_records(f, path),
+            (_CorruptErrorFile,),
+            propagate_io=True,
+            log_prefix="read_errors",
+        )
+        return None if recs is None else (set(), recs)
+
+    if not unresolved_only:
+        for _src, got in _parallel_map(sources, _load_source):
+            if got is not None:
+                yield from got[1]
+        return
+
+    succeeded: set[str] = set()
+    latest: dict[str, str] = {}
+    for _src, got in _parallel_map(sources, _load_source):
+        if got is not None:
+            done, errs = got
+            succeeded |= done
+            for id_, err in errs:
+                latest[id_] = err
+    for id_, err in latest.items():
+        if id_ not in succeeded:
+            yield id_, err

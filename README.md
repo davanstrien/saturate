@@ -150,7 +150,8 @@ owns the parts that break at 10k–1M rows, so every task script stays short and
 **Why not just…**
 
 - **a semaphore loop?** You pick the number, a crash loses the work, and failed rows leave gaps.
-  `saturate` picks the number, resumes exactly, and records each failure as an error row.
+  `saturate` picks the number, resumes exactly, and records each failure durably in
+  `__saturate/errors/`.
 - **vLLM's offline `LLM.generate`?** That is one engine library inside one process. `saturate`
   talks HTTP to any OpenAI-compatible server, including one that is shared or already running,
   and resumes across separate Jobs.
@@ -201,8 +202,9 @@ stdout). That JSON reports what actually limited or degraded the run:
   or spot output loops on a small sample before running 50k rows.
 - **Error & retry guidance (`error_counts`, `rows_errored_prior`, `hints`):** groups failures
   by cause and emits `RETRY-ERRORS` with the exact recovery rule — for Parquet outputs, a
-  plain re-run skips error rows, so inspect the `error` column, fix the cause, and re-run with
-  `retry_errors=True` (or switch to a new output directory if the prompt or model changed).
+  plain re-run skips saved errors, so inspect them with `read_errors(output)`, fix the cause,
+  and re-run with `retry_errors=True` (or switch to a new output directory if the prompt or
+  model changed).
 
 Illustrative excerpt of the stdout `Stats` JSON fields an agent reads back:
 
@@ -218,7 +220,7 @@ Illustrative excerpt of the stdout `Stats` JSON fields an agent reads back:
   "hints": [
     "PREP-BOUND: to_request took 42 ms/row on average; if it releases the GIL (Pillow, ffmpeg, I/O) set pump(prepare_workers=4), otherwise prepare rows ahead of the pump with prepare_ahead(rows, fn, executor=ProcessPoolExecutor())",
     "TRUNCATED: 6 completions stopped with finish_reason='length' (hit max_tokens); ignore if intentional, otherwise raise max_tokens or check for output loops",
-    "RETRY-ERRORS: 3 rows failed this run. Failures are recorded as error rows; a plain re-run skips them. Inspect the error column, fix the cause, then re-run with retry_errors=True."
+    "RETRY-ERRORS: 3 rows failed this run. Failures are recorded in __saturate/errors/; a plain re-run skips them. Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
   ]
 }
 ```
@@ -234,51 +236,49 @@ What lands on disk (real rows from a live run):
 
 ```
 out/
-├── part-1785318644693-000000-5b670c82.parquet   # append-only parts
+├── part-1785318644693-000000-5b670c82.parquet   # append-only success parts (no error col)
 └── __saturate/                                  # saturate's own files; loaders skip them
-    ├── manifest/ids-part-…parquet               # [id, error] sidecar per part
+    ├── errors/err-1785318644693-….jsonl         # failure diagnostics (omitted on clean runs)
+    ├── manifest/ids-part-…parquet               # [id] sidecar per part
     ├── completions/shard-0.done                 # marker when a shard finishes
     ├── completions/stats-0.json                 # the shard's exact run summary (Stats)
     └── telemetry/telemetry-shard0-….jsonl       # per-tick controller records
 ```
 
-`read_output("out")` yields `(id, row)` pairs for successful rows only, one per id (it holds
-successful rows in memory — comfortable to ~1M rows — and logs/skips unreadable parts). With a
-declared `schema=` (including `id: string`, nullable `error: string`, and nullable output
-fields), every part has the same columns and `load_dataset("out")` and `pq.read_table("out")`
-load the directory raw — error rows included, and a healed row appears twice. Without `schema=`,
-a column that first appears in a later part can break raw loaders. `saturate` writes no dataset
-card; the Hub finds the parts. Everything on disk is specified in
+`part-*.parquet` holds successes only (`id` plus your output columns — no `error` column).
+`read_output("out")` yields `(id, row)` pairs for successful rows, one per id (holding successes
+in memory — comfortable to ~1M rows — and raising loudly if a resume-durable part cannot be
+decoded). `read_errors("out")` yields `(id, error)` pairs for unresolved failures
+(`unresolved_only=False` streams every historical failure attempt). With a declared `schema=`
+(including `id: string` and your output fields — non-nullable fields allowed, no `error` column),
+every part has the exact same columns so `load_dataset("out")` and `pq.read_table("out")` load
+clean success rows directly (see
+[Publishing outputs](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#publishing-outputs-buckets-vs-datasets)
+for private Bucket → `push_to_hub` and dataset-card `configs:`). Without `schema=`, a column that
+first appears in a later success part can break raw loaders. Everything on disk is specified in
 [CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md): any tool that reads
-Parquet can consume or resume `saturate` output without importing `saturate`.
+Parquet and JSONL can consume or resume `saturate` output without importing `saturate`.
 
 ```python
-# a success row and an error row from one live run (its parse() kept token counts and category):
+# a success row in part-*.parquet and a failure record in __saturate/errors/err-*.jsonl:
 {
     "id": "c5c71ae175e872ab",
-    "error": None,
     "instruction": "Why mobile is bad for human",
     "response": "As an AI language model, I do not have personal opinions or …",
     "prompt_tokens": 35,
     "completion_tokens": 150,
     "category": "brainstorming",
 }
-{
-    "id": "2d5c520f7b45877e",
-    "error": "http 409: …",
-    "instruction": None,
-    "response": None,
-    "prompt_tokens": None,
-    "completion_tokens": None,
-    "category": None,
-}
+# __saturate/errors/err-….jsonl:
+{"id": "2d5c520f7b45877e", "error": "http 409: …"}
 ```
 
-A failed row is a durable *error row*, never a gap (one guard: by default `fail_fast=32` stops
-a misconfigured run with `FatalTransportError` and writes nothing if the first 32 completed rows
-all fail; `fail_fast=0` or `retry_errors=True` disables it). A normal re-run skips done ids —
-including prior errors — and `retry_errors=True` retries error-only ids. When a retry succeeds,
-readers let the `error IS NULL` row win (**healing**).
+A failed row is a durable record in `__saturate/errors/*.jsonl`, never a gap (one guard: by
+default `fail_fast=32` stops a misconfigured run with `FatalTransportError` and writes nothing if
+the first 32 completed rows all fail; `fail_fast=0` or `retry_errors=True` disables it). A normal
+re-run skips done ids — including prior errors — and `retry_errors=True` retries error-only ids.
+When a retry succeeds, the new success lands in `part-*.parquet` and `read_errors()` omits the
+healed id (**healing**).
 
 Except for run-fatal errors (`FatalTransportError` on `fail_fast` or a dead circuit breaker, and
 `RowsLostError` if row accounting doesn't balance), `pump()` records row failures and returns
@@ -288,7 +288,9 @@ treating an output as complete:
 ```python
 unresolved = stats.rows_failed + stats.rows_errored_prior
 if unresolved:
-    raise SystemExit(f"{unresolved} unresolved error(s); inspect the error column before retrying")
+    raise SystemExit(
+        f"{unresolved} unresolved error(s); inspect read_errors(output) before retrying"
+    )
 # or reconcile against expected ids across runs:
 missing = expected_ids - existing_ids(output, retry_errors=True)
 ```
@@ -473,7 +475,7 @@ def to_request(row):
 
 A multipart request whose files are bytes (or a `BytesIO`) is retried like any other; one
 holding an open file is sent once, so a closed-circuit failure (or a non-breaker trial response
-such as `422`/`429`, which closes the breaker) becomes an error row that `retry_errors=True`
+such as `422`/`429`, which closes the breaker) becomes a durable failure that `retry_errors=True`
 retries next run, while a breaker-failing open-circuit recovery trial raises
 `FatalTransportError` instead so the consumed row stays resumable.
 

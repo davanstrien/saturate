@@ -1130,7 +1130,8 @@ def test_a_row_whose_attempts_fail_differently_keeps_the_first_failure(stub, tmp
         fail_fast=0,
     )
     assert stats.rows_failed == 1
-    (error,) = [e for e in pq.read_table(next(tmp_path.glob("part-*.parquet")))["error"].to_pylist() if e]
+    assert list(tmp_path.glob("part-*.parquet")) == []
+    ((_, error),) = list(saturate.read_errors(tmp_path))
     assert error.startswith("http 400") and "(first attempt: http 503" in error
 
 

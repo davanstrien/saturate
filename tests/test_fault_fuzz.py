@@ -14,7 +14,7 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.transport
-from saturate import FatalTransportError, Fixed, pump
+from saturate import FatalTransportError, Fixed, pump, read_errors
 
 # what the server does with a row: (status of the first attempt, whether later attempts succeed)
 FAULTS = {
@@ -68,11 +68,12 @@ def text_of(request: dict) -> str:
 
 
 def records(out: str) -> list[dict]:
-    """Every record in the parts, error rows and repeats included (read_output hides both, and
-    the test counts them)."""
+    """Every success record in the parts (repeats included; read_output deduplicates)."""
     found = []
     for path in sorted(glob.glob(f"{out}/part-*.parquet")):
-        found += pq.read_table(path).to_pylist()
+        table = pq.read_table(path)
+        assert "error" not in table.column_names
+        found += table.to_pylist()
     return found
 
 
@@ -113,22 +114,25 @@ def test_any_mix_of_faults_ends_with_every_row_accounted_and_resumable(quick, fa
             # With route-agnostic half-open recovery (zero synthetic probes), a run can only
             # abort via the breaker when persistent "500 always" rows hold every remaining slot.
             assert "500 always" in faults
-            stored = {r["id"]: r for r in records(out)}
-            for row_id, rec in stored.items():
-                i = int(row_id[1:])
-                assert (rec["error"] is None) == (faults[i] in RECOVERS), (faults[i], rec["error"])
+            ok_ids = {r["id"] for r in records(out)}
+            err_ids = dict(read_errors(out))
+            assert ok_ids.isdisjoint(err_ids)
+            for row_id in ok_ids:
+                assert faults[int(row_id[1:])] in RECOVERS
+            for row_id in err_ids:
+                assert faults[int(row_id[1:])] not in RECOVERS
         else:
             assert stats.rows_unaccounted == 0
-            stored = {r["id"]: r for r in records(out)}
-            assert sorted(stored) == sorted(id_ for id_, _ in rows)  # every row, once
+            ok_ids = {r["id"] for r in records(out)}
+            err_ids = dict(read_errors(out))
+            assert ok_ids.isdisjoint(err_ids)
+            assert sorted(ok_ids | set(err_ids)) == sorted(id_ for id_, _ in rows)  # every row, once
             for i, fault in enumerate(faults):
-                succeeded = stored[f"r{i}"]["error"] is None
-                assert succeeded == (fault in RECOVERS), (fault, stored[f"r{i}"]["error"])
+                assert (f"r{i}" in ok_ids) == (fault in RECOVERS), (fault, err_ids.get(f"r{i}"))
 
         server.plan = {}  # the server is healthy again
         run(stub, out, rows, retry_errors=True)
-        best = collections.defaultdict(list)
-        for r in records(out):
-            best[r["id"]].append(r["error"] is None)
-        assert all(sum(oks) == 1 for oks in best.values())  # each row succeeded exactly once
-        assert sorted(best) == sorted(id_ for id_, _ in rows)
+        counts = collections.Counter(r["id"] for r in records(out))
+        assert all(c == 1 for c in counts.values())  # each row succeeded exactly once
+        assert sorted(counts) == sorted(id_ for id_, _ in rows)
+        assert list(read_errors(out)) == []

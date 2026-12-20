@@ -13,7 +13,7 @@ endpoint=http://localhost:8000/v1
 uv run examples/classify.py --endpoint "$endpoint" --limit 2
 ```
 
-The script pins `saturate[hf]==0.4.1` and defaults to `Qwen/Qwen2.5-0.5B-Instruct`. If your
+The script requires `saturate[hf]>=0.5.0` and defaults to `Qwen/Qwen2.5-0.5B-Instruct`. If your
 server uses another model name, pass it with `--model` on each command. Only send data to a
 server you trust.
 
@@ -35,29 +35,27 @@ snapshot changes**: resume looks only at ids, not at what you asked about them.
 
 ## If a label is missing
 
-A truncated reply, missing content or unexpected label becomes an error row. A normal rerun
-skips saved errors too. Suppose `r3` was never written and `r4` failed. Here's what each
-command sends to the model, starting from the same output:
+A truncated reply, missing content or unexpected label is recorded in `__saturate/errors/`. A
+normal rerun skips saved errors too. Suppose `r3` was never written and `r4` failed. Here's what
+each command sends to the model, starting from the same output:
 
 ```text
                            r1      r2      r3       r4
-Saved in Parquet           label   label   no row   error
-                           ─────   ─────   ──────   ─────
+Saved on disk              label   label   no row   error sidecar
+                           ─────   ─────   ──────   ─────────────
 --limit 4                  skip    skip    send     skip
 --limit 4 --retry-errors   skip    skip    send     retry
 ```
 
 The script exits nonzero if any id in the requested sample lacks a successful label, even if
-this run had no new failures. Inspect error rows across parts for diagnostics:
+this run had no new failures. Inspect unresolved errors with `read_errors()` (or read
+`saturate-reviews-v1/__saturate/errors/err-*.jsonl` directly):
 
 ```bash
-uv run --no-project --with pyarrow python -c '
-import glob, pyarrow.parquet as pq
-for p in sorted(glob.glob("saturate-reviews-v1/part-*.parquet")):
-    t = pq.ParquetFile(p, pre_buffer=False).read(columns=["id", "error"], use_threads=False)
-    for r in t.to_pylist():
-        if r["error"] is not None:
-            print(r)
+uv run python -c '
+from saturate import read_errors
+for row_id, err in read_errors("saturate-reviews-v1"):
+    print(row_id, err)
 '
 ```
 
@@ -68,13 +66,14 @@ a two-row retry won't visit a failed fourth row. For a failure in the four-row r
 uv run examples/classify.py --endpoint "$endpoint" --limit 4 --retry-errors
 ```
 
-This passes `retry_errors=True` to `pump`. If the retry succeeds, the old error stays in
-Parquet alongside the new label. Once an ID has a successful result, subsequent runs skip
-it, even with `--retry-errors`.
+This passes `retry_errors=True` to `pump`. If the retry succeeds, the new label lands in
+`part-*.parquet` while the historical error stays in `__saturate/errors/` (and `read_errors()`
+omits healed ids by default). Once an ID has a successful result, subsequent runs skip it, even
+with `--retry-errors`.
 
-The example declares a schema so every part has the same columns, even if all rows in the
-first part failed. Both local and Hub runs use `read_output`, which keeps one row per id
-where `error` is null and skips error-only ids.
+The example declares a clean success-only schema (`id` + `label`, no `error` column) so every
+Parquet part has identical columns and loads directly with `datasets` or PyArrow. Both local and
+Hub runs use `read_output`, which yields one successful row per id.
 
 ## Instead, run on HF Jobs
 

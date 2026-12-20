@@ -506,8 +506,9 @@ its own window (80/80/72/32; settled values, not claimed as equilibria).
 
 > Receipt: RESULTS.md §Fan-out.
 
-**Why the manifest sidecar rather than scanning the parts.** The done-set is assembled
-manifest-first from `[id, error]` sidecars; only a part whose sidecar is missing is scanned
+**Why the manifest and error sidecars rather than scanning the parts.** The done-set is assembled
+manifest-first from `[id]` sidecars (and legacy `[id, error]` manifests) plus
+`__saturate/errors/*.jsonl`; only a part whose manifest sidecar is missing is scanned
 individually. A crash between part-write and manifest-write therefore costs one part of rework,
 never duplicates, and never the whole output.
 
@@ -517,16 +518,16 @@ never duplicates, and never the whole output.
 read parquet, without importing saturate, from a laptop, a Job, or DuckDB. A database is a
 service to run, a schema to migrate, and a credential to pass into every Job.
 
-**Sharp edge, stated rather than hidden.** Error rows are sparse — `{id, error}` with no user
-columns — so parts written before the first success carry only `id` and `error`. A
-whole-directory `pq.read_table(dir)` takes the first part's schema and silently drops columns
-that first appear in later parts. Readers doing strict schema unions must expect nullable user
-columns, and a declared `schema=` gives every part the same columns. This is a real cost of "error rows, not lost rows" and it is in
-the contract, not a surprise, but it does qualify the "any parquet reader" promise above.
+**Sharp edge, narrowed in 0.5.** Prior to 0.5, inline error rows (`{id, error}`) polluted
+`part-*.parquet` with nullable user columns and broke raw readers when early parts held only
+errors. In 0.5, failures moved to `__saturate/errors/*.jsonl` so `part-*.parquet` holds clean
+successes only (non-nullable user columns allowed). The remaining sharp edge applies only to
+dynamic schemas where a later success part introduces a brand-new column: `pq.read_table(dir)`
+takes the first part's schema and drops later columns, and `load_dataset` fails on mismatched
+columns — pass a declared `schema=` for direct raw-loader consumption, or read dynamic outputs
+with `read_output()`.
 
-> Receipt: `CONTRACT.md` §1 required-columns note; observed live on the shape-matrix run
-> (job `6a6867146026358f64019236`), partially mitigated since by pinning the `error` column to
-> string with a mixed-parts test (commit `4044793`).
+> Receipt: `CONTRACT.md` §1.
 
 **The escape hatch is a protocol, not a fork.** Resume is one invariant — *an id in
 `existing_ids()` means its record is durable; an id absent means re-processing it is safe* — and

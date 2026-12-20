@@ -26,6 +26,7 @@ from saturate import (
     make_json_request,
     make_multipart_request,
     pump,
+    read_errors,
     read_output,
     stream,
     through,
@@ -70,6 +71,8 @@ assert_type(stats, Stats)
 assert_type(stats.rows_processed, int)
 assert_type(existing_ids(out), set[str])
 read_output(out)
+assert_type(read_errors(out), Iterator[tuple[str, str]])
+assert_type(read_errors(out, unresolved_only=False), Iterator[tuple[str, str]])
 
 carrier: ArrowSchemaLike = FeaturesLike()
 sink = ParquetSink(out, create=False, flush_bytes=64 * 1024 * 1024, schema=carrier)

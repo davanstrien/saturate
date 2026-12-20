@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from stub_server import StubServer
 
-from saturate import read_output
+from saturate import read_errors, read_output
 
 SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "classify.py"
 
@@ -49,9 +49,10 @@ def test_classify_sample_resume_retry_and_extend(classify, capsys):
         assert json.loads(captured.out)["rows_failed"] == 1
         assert "r1: positive" in captured.err
         table = pq.read_table("labels")
-        assert table.schema == pa.schema({"id": pa.string(), "error": pa.string(), "label": pa.string()})
-        failed = next(row for row in table.to_pylist() if row["id"] == "r2")
-        assert failed["label"] is None and "finish_reason" in failed["error"]
+        assert table.schema == pa.schema({"id": pa.string(), "label": pa.string()})
+        assert table.to_pylist() == [{"id": "r1", "label": "positive"}]
+        errors = dict(read_errors("labels"))
+        assert set(errors) == {"r2"} and "finish_reason" in errors["r2"]
 
         stub.body_for = lambda req: answer("negative")
         with pytest.raises(SystemExit, match="r2"):
@@ -63,6 +64,8 @@ def test_classify_sample_resume_retry_and_extend(classify, capsys):
         assert json.loads(capsys.readouterr().out)["rows_processed"] == 1
         assert stub.requests == 3
         assert dict(read_output("labels")) == {"r1": {"label": "positive"}, "r2": {"label": "negative"}}
+        assert list(read_errors("labels")) == []
+        assert len(list(read_errors("labels", unresolved_only=False))) == 1
         classify("--endpoint", stub.endpoint, "--run-name", "labels", "--limit", "4")
         assert stub.requests == 5
         assert set(dict(read_output("labels"))) == {"r1", "r2", "r3", "r4"}

@@ -55,37 +55,54 @@ def is_untyped(arrow_type: pa.DataType) -> bool:
     return False
 
 
-def without_untyped(arrow_type: pa.DataType) -> pa.DataType | None:
+def without_untyped(arrow_type: pa.DataType, *, force_nullable: bool = False) -> pa.DataType | None:
     """`arrow_type` with every untyped field removed, or None when nothing typed is left: a
     struct field only ever seen as None (or as empty lists) is dropped, and so is a struct left
     with no field. This is the type a parquet file stores and the pin holds. A null type is never
     written, because a later file that types the field cannot be read beside it
-    (pq.read_table(dir) cannot cast string to null)."""
+    (pq.read_table(dir) cannot cast string to null). With `force_nullable=True` (dynamic mode),
+    every field that Arrow permits to be nullable is normalized to `nullable=True` so resuming a
+    declared non-nullable output dynamically never fails when padding absent fields."""
     if pa.types.is_null(arrow_type):
         return None
     if is_list(arrow_type):
-        item = without_untyped(arrow_type.value_type)
+        item = without_untyped(arrow_type.value_type, force_nullable=force_nullable)
         if item is None:
             return None
-        return pa.large_list(item) if pa.types.is_large_list(arrow_type) else pa.list_(item)
+        vf = arrow_type.value_field
+        item_field = pa.field(vf.name, item, nullable=True if force_nullable else vf.nullable)
+        return pa.large_list(item_field) if pa.types.is_large_list(arrow_type) else pa.list_(item_field)
     if pa.types.is_struct(arrow_type):
         fields = []
         for field in arrow_type:
-            typed = without_untyped(field.type)
+            typed = without_untyped(field.type, force_nullable=force_nullable)
             if typed is not None:
-                fields.append(pa.field(field.name, typed, field.nullable))
+                fields.append(
+                    pa.field(field.name, typed, nullable=True if force_nullable else field.nullable)
+                )
         return pa.struct(fields) if fields else None
+    if force_nullable:
+        if pa.types.is_fixed_size_list(arrow_type):
+            item = without_untyped(arrow_type.value_type, force_nullable=True)
+            if item is not None:
+                vf = arrow_type.value_field
+                return pa.list_(pa.field(vf.name, item, nullable=True), arrow_type.list_size)
+        if pa.types.is_map(arrow_type):
+            item = without_untyped(arrow_type.item_type, force_nullable=True)
+            if item is not None:
+                itf = arrow_type.item_field
+                return pa.map_(arrow_type.key_field, pa.field(itf.name, item, nullable=True))
     return arrow_type
 
 
-def without_untyped_schema(schema: pa.Schema) -> pa.Schema:
+def without_untyped_schema(schema: pa.Schema, *, force_nullable: bool = False) -> pa.Schema:
     """`schema` with its untyped columns dropped and the untyped fields removed from the rest
     (`without_untyped`)."""
     fields = []
     for field in schema:
-        typed = without_untyped(field.type)
+        typed = without_untyped(field.type, force_nullable=force_nullable)
         if typed is not None:
-            fields.append(pa.field(field.name, typed, field.nullable))
+            fields.append(pa.field(field.name, typed, nullable=True if force_nullable else field.nullable))
     return pa.schema(fields)
 
 
@@ -139,7 +156,7 @@ def parquet_type_issue(
             )
         if ver < (26, 0):
             return (
-                f"{path}: {arrow_type} cannot be read back from Parquet with null/error rows "
+                f"{path}: {arrow_type} cannot be read back from Parquet with null values "
                 f"on PyArrow {pa.__version__} (<26); use variable-length pa.list_(T) "
                 "(or datasets.List without length) or upgrade to PyArrow >=26"
             )
@@ -272,6 +289,85 @@ def check_python_materializable(table: pa.Table) -> None:
     for i, field in enumerate(table.schema):
         if has_temporal_leaf(field.type):
             check_temporal_array(field.name, table.column(i))
+
+
+def _field_has_non_nullable(field: pa.Field) -> bool:
+    if not field.nullable:
+        return True
+    dtype = field.type
+    if isinstance(dtype, pa.BaseExtensionType):
+        return _field_has_non_nullable(pa.field(field.name, dtype.storage_type, nullable=True))
+    if pa.types.is_dictionary(dtype):
+        return _field_has_non_nullable(pa.field(field.name, dtype.value_type, nullable=True))
+    return any(_field_has_non_nullable(dtype.field(i)) for i in range(dtype.num_fields))
+
+
+def has_non_nullable(schema: pa.Schema) -> bool:
+    """Whether `schema` declares any non-nullable field at top level or nested depth."""
+    return any(_field_has_non_nullable(field) for field in schema)
+
+
+def _check_non_nullable_array(path: str, field: pa.Field, arr: pa.Array) -> None:
+    if not field.nullable and arr.null_count > 0:
+        raise ValueError(f"{path}: declared non-nullable but contains null")
+    if len(arr) == 0 or arr.null_count == len(arr):
+        return
+    dtype = field.type
+    if isinstance(dtype, pa.BaseExtensionType):
+        assert isinstance(arr, pa.ExtensionArray)
+        _check_non_nullable_array(path, pa.field(field.name, dtype.storage_type, nullable=True), arr.storage)
+        return
+    if pa.types.is_dictionary(dtype):
+        assert isinstance(arr, pa.DictionaryArray)
+        valid = arr.drop_null() if arr.null_count > 0 else arr
+        _check_non_nullable_array(
+            path,
+            pa.field(field.name, dtype.value_type, nullable=field.nullable),
+            valid.dictionary_decode(),
+        )
+        return
+    if pa.types.is_struct(dtype):
+        assert isinstance(arr, pa.StructArray)
+        valid = arr.filter(arr.is_valid()) if arr.null_count > 0 else arr
+        if len(valid) == 0:
+            return
+        for i, child_field in enumerate(dtype):
+            _check_non_nullable_array(f"{path}.{child_field.name}", child_field, valid.field(i))
+        return
+    if pa.types.is_map(dtype):
+        assert isinstance(arr, pa.MapArray)
+        valid = arr.drop_null() if arr.null_count > 0 else arr
+        if len(valid) == 0:
+            return
+        start = valid.offsets[0].as_py()
+        end = valid.offsets[len(valid)].as_py()
+        entries = valid.values.slice(start, end - start)
+        if len(entries) == 0:
+            return
+        _check_non_nullable_array(f"{path}[].{dtype.key_field.name}", dtype.key_field, entries.field(0))
+        _check_non_nullable_array(f"{path}[].{dtype.item_field.name}", dtype.item_field, entries.field(1))
+        return
+    if (
+        is_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+        or pa.types.is_list_view(dtype)
+        or pa.types.is_large_list_view(dtype)
+    ):
+        valid = arr.drop_null() if arr.null_count > 0 else arr
+        if len(valid) == 0:
+            return
+        child_field = dtype.value_field
+        _check_non_nullable_array(f"{path}[]", child_field, valid.flatten())
+
+
+def check_non_nullable(table: pa.Table) -> None:
+    """Verify non-nullable fields in `table` contain no nulls (PyArrow `from_pylist` defers
+    this check until `pq.write_table`)."""
+    for i, field in enumerate(table.schema):
+        if not _field_has_non_nullable(field):
+            continue
+        for chunk in table.column(i).chunks:
+            _check_non_nullable_array(field.name, field, chunk)
 
 
 def check_storable(column: str, arrow_type: pa.DataType) -> None:

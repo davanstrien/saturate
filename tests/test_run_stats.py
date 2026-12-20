@@ -233,7 +233,7 @@ def test_error_counts_covers_http_client_probe_and_flush_demotion(stub, tmp_path
             return {"val": "not-an-int"}
         return {"val": 42}
 
-    schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("val", pa.int64())])
+    schema = pa.schema([("id", pa.string()), ("val", pa.int64())])
     data = [
         {"id": "ok-1", "kind": "ok"},
         {"id": "http-1", "kind": "bad-http"},

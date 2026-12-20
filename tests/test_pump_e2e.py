@@ -16,7 +16,17 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.transport
-from saturate import Auto, FatalTransportError, Fixed, RowsLostError, Stats, existing_ids, pump, read_output
+from saturate import (
+    Auto,
+    FatalTransportError,
+    Fixed,
+    RowsLostError,
+    Stats,
+    existing_ids,
+    pump,
+    read_errors,
+    read_output,
+)
 from saturate.source import content_id
 from saturate.telemetry import Tick, tick_record
 from saturate.transport import Breaker
@@ -482,15 +492,12 @@ def test_error_rows_and_heal(stub, tmp_path):
 
     stats = pump(data, to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
     assert (stats.rows_processed, stats.rows_failed) == (25, 5)
-    assert existing_ids(str(tmp_path)) == poisoned | healthy  # error rows are durable...
+    assert existing_ids(str(tmp_path)) == poisoned | healthy  # errors are durable...
     assert existing_ids(str(tmp_path), retry_errors=True) == healthy  # ...and healable
-    errors = [
-        e
-        for p in tmp_path.glob("part-*.parquet")
-        for e in pq.read_table(p, columns=["error"])["error"].to_pylist()
-        if e
-    ]
-    assert len(errors) == 5 and all(e.startswith("http 400") for e in errors)
+    for p in tmp_path.glob("part-*.parquet"):
+        assert "error" not in pq.read_schema(p).names
+    errors = dict(read_errors(str(tmp_path)))
+    assert set(errors) == poisoned and all(e.startswith("http 400") for e in errors.values())
     assert set(dict(read_output(str(tmp_path)))) == healthy
 
     stub.status_for = lambda request: 200
@@ -565,12 +572,12 @@ def test_agent_reports_unresolved_errors_until_healed(stub, tmp_path, monkeypatc
             return
         (hint,) = hints
         assert hint.startswith(f"RETRY-ERRORS: {counts}.")
-        assert "run finished with unresolved error rows" in err
+        assert "run finished with unresolved errors" in err
         assert "re-run the same command to resume" not in err
         for text in (
-            "recorded as error rows",
+            "__saturate/errors/",
             "plain re-run skips",
-            "Inspect the error column",
+            "read_errors(output)",
             "fix the cause",
             "retry_errors=True",
         ):

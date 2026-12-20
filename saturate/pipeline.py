@@ -23,7 +23,9 @@ from typing import Any, cast
 import anyio
 from anyio.abc import TaskGroup
 
+from saturate import settings
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
+from saturate.settings import Setting
 from saturate.transport import (
     FatalTransportError,
     Request,
@@ -36,6 +38,9 @@ from saturate.transport import (
 log = logging.getLogger(__name__)
 
 READ_AHEAD = 64  # rows the reader may read before the feeder has taken them
+_PREPARE_WORKERS = Setting("prepare_workers", whole=True, low=0)
+_FAIL_FAST = Setting("fail_fast", whole=True)
+_BACKLOG = Setting("backlog", whole=True, low=1, optional=True)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -66,15 +71,17 @@ class _Sentinel:
     pass
 
 
-_END = _Sentinel()  # put in the queue after the last finished row
+_END = _Sentinel()  # end sentinel in the queue after the last finished row (the queue is never closed)
 
 
 class Results:
     """The finished rows, in the order they finished. Taking one makes room for another row to
     start (the backlog limit), so read it to the end, or leave the `async with` to stop the run.
 
-    The rows travel in an asyncio.Queue: a row handed to a reader that is cancelled before it
-    resumes stays in the queue, so a cancel never loses a finished row."""
+    The rows travel in an asyncio.Queue, which is never closed: `_END` is put after the last
+    finished row and re-queued on read so every later read sees the end too. A row handed to a
+    reader that is cancelled before it resumes stays in the queue, so a cancel never loses a
+    finished row."""
 
     def __init__(self, run: _Run):
         self._run = run
@@ -106,7 +113,8 @@ class Results:
 
     async def stop(self) -> None:
         """Stop the run and wait until it has: no row starts or finishes after this returns, and
-        rows already finished (fail_fast's held errors included) can still be taken."""
+        rows already finished can still be taken (fail_fast's held errors are released unless the
+        run failed with a FatalTransportError or fail_fast gave up)."""
         self._run.stop()
         await self._run.finished.wait()
 
@@ -168,7 +176,9 @@ class _Run:
         self.results.put_nowait(done)
 
     def publish_held(self) -> None:
-        """The input ended before fail_fast rows finished: the held errors are this run's results."""
+        """The run ended without a fatal transport error: the held errors are this run's results.
+        A fatal transport error or a fail_fast trip never hands them to the sink, for a re-run to
+        retry."""
         for held in self.held:
             self.results.put_nowait(held)
         self.held.clear()
@@ -232,11 +242,27 @@ async def through(
     rows all failed, the run stops without storing them and raises. `backlog` caps rows started
     but not yet read from `results` (at least `fail_fast`: the held failures keep their
     places); by default room for the largest window, the fail_fast hold-back and 2048 rows for
-    the sink to buffer.
+    the sink to buffer. `prepare_workers` and `backlog` outside their ranges (`prepare_workers >=
+    0`, `backlog >= 1` or None) and a non-integer `fail_fast` (0 or less disables the check) raise
+    ValueError before the run starts.
 
-    Leaving the `async with` early stops the run. When the run fails (the input raised, the
-    endpoint is gone, fail_fast), every row that already finished can still be read, and the
-    failure is raised when the `async with` is left."""
+    Leaving the `async with` early stops the run. When the run fails, finished rows can still
+    be read before the failure is raised on leaving the `async with`. Early error rows held by
+    `fail_fast` are released on a normal end, an input error, a sink error or a caller cancel:
+    they are yielded to `drain()` and handed to the sink, unless it failed (`ParquetSink` writes
+    them durably as error rows; `FileSink` ignores them and retries them by absence). A
+    FatalTransportError (breaker gave up, a one-shot multipart trial failed, or the controller
+    loop died) or a fail_fast trip never hands them to the sink, so a re-run retries them."""
+    fail_fast = settings.coerce("through()", (_FAIL_FAST,), {"fail_fast": fail_fast})["fail_fast"]
+    fail_fast = max(0, fail_fast)
+    prepare_workers = settings.coerce("through()", (_PREPARE_WORKERS,), {"prepare_workers": prepare_workers})[
+        "prepare_workers"
+    ]
+    if backlog is not None:
+        try:
+            backlog = settings.coerce("through()", (_BACKLOG,), {"backlog": backlog})["backlog"]
+        except ValueError as e:
+            raise ValueError(f"{e}; backlog must be at least 1") from None
     limiter = client.limiter
     if not getattr(limiter, "running", True):  # a stand-in limiter without one is trusted
         raise RuntimeError("through() needs the client entered: `async with AdaptiveClient(...) as client:`")
@@ -246,10 +272,7 @@ async def through(
             "ResponseParser requires a client implementing send() -> (Response | None, Failure | None); "
             "a legacy post()-only client cannot supply status_code or headers"
         )
-    fail_fast = max(0, fail_fast)
     room = backlog if backlog is not None else _default_backlog(limiter, fail_fast)
-    if room < 1:
-        raise ValueError(f"backlog={room} must be at least 1")
     if room < fail_fast:
         raise ValueError(
             f"backlog={room} is smaller than fail_fast={fail_fast}: the failures held "
@@ -314,8 +337,10 @@ async def _produce(run: _Run) -> None:
             async with anyio.create_task_group() as row_tasks:
                 await _feed(run, row_tasks)
     finally:
+        # Ordinary exits (normal end, input error, sink error, caller cancel) release fail_fast's
+        # held errors; a fatal transport error or fail_fast trip leaves them for a re-run.
         if not run.discarding and not isinstance(run.failure, FatalTransportError):
-            run.publish_held()  # the input ended (or raised, or the run stopped) before fail_fast rows
+            run.publish_held()
         run.results.put_nowait(_END)
         run.finished.set()
 

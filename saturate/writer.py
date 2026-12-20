@@ -40,7 +40,7 @@ log = logging.getLogger(__name__)
 _PROBE_REJECTED = (TypeError, ValueError, OverflowError)
 
 WRITER_QUEUE = 256  # finished rows waiting for the writer; a full queue makes drain wait
-_END = object()  # put in the writer's queue after the last row
+_END = object()  # sentinel put in the writer's queue after the last row (the queue is never closed)
 
 
 async def drain(
@@ -133,8 +133,10 @@ async def _wait_out(task: asyncio.Future, cancelled_before: bool) -> None:
 
 class _Writer:
     """One thread owns the sink. Rows arrive on a queue; the writer task takes every row
-    waiting and appends them in one call to the thread; when none arrive for the sink's flush
-    interval, what the sink holds is flushed."""
+    waiting and appends them in one call to the thread. A sink flushes inside `append` on its
+    own row, byte or age triggers (`ParquetSink._flush_due`); when none arrive for the sink's
+    flush interval, the writer calls `flush()` itself. The queue is never closed: `finish()`
+    puts the `_END` sentinel after the last row."""
 
     def __init__(self, sink: Sink, stats: Stats):
         self.sink, self.stats = sink, stats
@@ -162,7 +164,8 @@ class _Writer:
         await self._queue.put(done)
 
     async def finish(self, failed: bool) -> None:
-        """No more rows: let the writer write what it holds, flush, and stop."""
+        """No more rows: put the `_END` sentinel (the queue is not closed), let the writer write
+        what it holds, flush, and stop."""
         self._run_failed = self._run_failed or failed
         await self._queue.put(_END)
         if self._task is not None:
@@ -196,7 +199,7 @@ class _Writer:
 
     async def _next_batch(self) -> list[Done] | None:
         """Every row waiting now (at least one); [] once the oldest buffered row has waited the
-        sink's flush interval; None once drain has said there are no more."""
+        sink's flush interval; None once `finish()` has put `_END` after the last row."""
         if self._ended:
             return None
         if self._next_row is None:  # kept across quiet intervals, so no row is ever dropped
@@ -238,7 +241,7 @@ class _Writer:
         for done in batch:
             self.sink.append(_record(done, self.hooks.probe, self.stats))
         if self.hooks.buffered_since is not None:
-            # ParquetSink can flush internally on flush_every or flush_bytes during append():
+            # ParquetSink checks flush_every, flush_bytes and flush_interval_s inside append():
             # mirror its real buffer clock so the quiet-buffer timer does not fire early.
             self._oldest_unflushed = self.hooks.buffered_since()
 

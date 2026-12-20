@@ -514,18 +514,28 @@ def slow_to_request(row):
 
 
 class CountingOverlap:
-    """Wraps a to_request and records the most calls that ran at the same time."""
+    """Wraps a to_request; records peak concurrency and threads; `overlap` waits for two at once.
+    A timed-out barrier marks the wrapper failed so later calls return without waiting again."""
 
-    def __init__(self, fn):
-        self.fn = fn
-        self.running = 0
-        self.peak = 0
+    def __init__(self, fn, overlap: threading.Event | None = None, timeout: float = 0.5):
+        self.fn, self.overlap, self.timeout = fn, overlap, timeout
+        self.running = self.peak = 0
+        self.threads: set[int] = set()
+        self.failed = False
         self._lock = threading.Lock()
 
     def __call__(self, row):
+        overlap = self.overlap
         with self._lock:
             self.running += 1
             self.peak = max(self.peak, self.running)
+            self.threads.add(threading.get_ident())
+            if self.running >= 2 and overlap is not None:
+                overlap.set()
+            wait = overlap is not None and not self.failed
+        if overlap is not None and wait and not overlap.wait(self.timeout):
+            with self._lock:
+                self.failed = True
         try:
             return self.fn(row)
         finally:
@@ -536,20 +546,20 @@ class CountingOverlap:
 @pytest.mark.internals
 def test_prepare_stage_offloads_to_request_and_the_verdict_names_it(stub, tmp_path, monkeypatch):
     """to_request at 50 ms/row on the loop serialises the pump: the endpoint idles and the
-    ticks say `prep`. prepare_workers=4 runs it ahead in threads, the window fills, the run is
-    at least 1.5x faster, and the ticks stop blaming prep. The calls themselves overlap in the
-    threads and never on the loop: a direct check that does not depend on the clock. The bar is
-    1.5x: a working offload measures about 3x (about 3.8 s against 1.2 s, run to run), an
-    offload that does nothing about 1x; the gap absorbs a loaded machine."""
+    ticks say `prep`. prepare_workers=4 runs it ahead in threads, the window fills and the
+    ticks stop blaming prep. Threads are proved by a barrier (two calls run at once) and by
+    thread identity (off the loop with workers, on the loop without): no clock margin."""
     stub.latency_s = 0.2
-    timings, peak_calls = {}, {}
+    loop_thread = threading.get_ident()
+    overlap = threading.Event()
+    peak_calls, call_threads = {}, {}
     for workers in (0, 4):
-        prepare = CountingOverlap(slow_to_request)
+        prepare = CountingOverlap(slow_to_request, overlap if workers else None)
 
         # on the loop a tick must span many 50 ms calls; threaded, the run is short: tick often
-        monkeypatch.setattr(saturate.core, "TICK_S", 0.25 if workers == 0 else 0.1)
+        # enough that a startup `prep` tick is a small share (no flaky PREP-BOUND verdict)
+        monkeypatch.setattr(saturate.core, "TICK_S", 0.25 if workers == 0 else 0.05)
         out = tmp_path / f"w{workers}"
-        t = time.monotonic()
         stats = pump(
             rows(60),
             prepare,
@@ -559,8 +569,7 @@ def test_prepare_stage_offloads_to_request_and_the_verdict_names_it(stub, tmp_pa
             window=Fixed(14),
             prepare_workers=workers,
         )
-        timings[workers] = time.monotonic() - t
-        peak_calls[workers] = prepare.peak
+        peak_calls[workers], call_threads[workers] = prepare.peak, prepare.threads
         assert (stats.rows_processed, stats.rows_failed) == (60, 0)
         ticks = read_ticks(out)
         prep_ticks = sum(t["bound_by"] == "prep" for t in ticks)
@@ -574,12 +583,10 @@ def test_prepare_stage_offloads_to_request_and_the_verdict_names_it(stub, tmp_pa
         else:
             assert prep_ticks <= len(ticks) / 2, [t["bound_by"] for t in ticks]
             assert not any(h.startswith("PREP-BOUND") for h in stats.hints), stats.hints
-    print(
-        f"prepare_workers=0: {timings[0]:.2f}s  prepare_workers=4: {timings[4]:.2f}s  "
-        f"speedup {timings[0] / timings[4]:.1f}x  peak calls {peak_calls}"
-    )
     assert peak_calls[0] == 1 and peak_calls[4] >= 2, peak_calls
-    assert timings[0] >= 1.5 * timings[4], timings
+    assert overlap.is_set()  # the barrier saw two calls running at once
+    assert call_threads[0] == {loop_thread}
+    assert call_threads[4] and loop_thread not in call_threads[4]
 
 
 def test_window_ramps_and_endpoint_sees_concurrency(stub, tmp_path):

@@ -34,6 +34,7 @@ import gc
 import random
 import threading
 import time
+from types import SimpleNamespace
 from typing import ClassVar, cast
 
 import fsspec
@@ -44,6 +45,7 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.pipeline
+import saturate.sink
 import saturate.transport
 import saturate.writer
 from saturate import (
@@ -990,48 +992,86 @@ def test_a_flush_error_on_a_run_that_did_not_fail_is_raised(stub):
     assert len(sink.appended) == 20
 
 
-def test_a_buffered_row_is_flushed_by_age_without_new_arrivals(tmp_path):
+def test_a_later_row_does_not_restart_the_flush_interval(tmp_path, monkeypatch):
+    """Actual ParquetSink clock: r1 joining r0's buffer does not reset the oldest-row age."""
+    now = [10.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+    monkeypatch.setattr(saturate.sink, "time", clock)
+    monkeypatch.setattr(saturate.writer, "time", clock)
+    sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.5)
+    buffered_since = sink_hooks(sink).buffered_since
+    assert buffered_since is not None
+    writer = saturate.writer._Writer(sink, saturate.Stats())
+    writer._append([Done("r0", {}, {"reply": "x"}, None)])
+    assert buffered_since() == 10.0
+    now[0] = 10.45
+    writer._append([Done("r1", {}, {"reply": "x"}, None)])
+    assert buffered_since() == 10.0  # r1 did not restart r0's clock
+    assert writer._flush_due_in() == pytest.approx(0.05)  # anchored to r0, not reset to 0.5
+    now[0] = 10.5
+    assert writer._flush_due_in() == 0.0
+
+
+def _flush_ids(tmp_path):
     async def go():
-        appended = asyncio.Event()
+        release = asyncio.Event()
 
-        async def one_row_then_quiet():
+        async def source():
             yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
-            appended.set()  # drain asks for the next row only after appending this one
-            await asyncio.sleep(3.0)
+            await release.wait()
 
-        sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.1)
-        task = asyncio.ensure_future(drain(one_row_then_quiet(), sink))
-        await until(appended.is_set, "the row appended")
-        await asyncio.sleep(1.0)  # ten flush intervals with no new row
-        landed = list(tmp_path.glob("part-*.parquet"))
+        sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.05)
+        task = asyncio.ensure_future(drain(source(), sink))
+        await until(lambda: bool(list(tmp_path.glob("part-*.parquet"))), "a part flushed while open")
+        release.set()
         await task
-        return landed
+        return sorted(i for p in tmp_path.glob("part-*.parquet") for i in pq.read_table(p)["id"].to_pylist())
 
-    landed = run_checked(go)
-    gap(bool(landed), "no part written while the stream was quiet")
-    assert pq.read_table(landed[0])["id"].to_pylist() == ["r0"]
+    return run_checked(go)
+
+
+def test_a_buffered_row_is_flushed_by_age_without_new_arrivals(tmp_path):
+    assert _flush_ids(tmp_path) == ["r0"]
 
 
 def test_a_trickling_stream_cannot_hold_a_row_past_the_flush_interval(tmp_path):
-    """The flush interval counts from the oldest buffered row, not the latest: a row arriving
-    just before the interval runs out does not restart it for the rows already waiting."""
+    """r0 is buffered; r1 joins 0.15 s later, before r0's 0.25 s deadline. The flush must fire on
+    r0's schedule (about 0.10 s after r1), not reset to 0.25 s after r1."""
 
     async def go():
-        async def trickle():
+        release = asyncio.Event()
+        flushed = asyncio.Event()
+        flush_times: list[float] = []
+        loop = asyncio.get_running_loop()
+        r1_at = 0.0
+
+        async def source():
+            nonlocal r1_at
             yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
-            await asyncio.sleep(0.45)  # just under the interval
+            await until(lambda: sink.buffered_since() is not None, "r0 buffered")
+            await asyncio.sleep(0.15)
+            r1_at = time.monotonic()
             yield Done("r1", {"text": "row 1"}, {"reply": "x"}, None)
-            await asyncio.sleep(3.0)
+            await release.wait()
 
-        sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.5)
-        task = asyncio.ensure_future(drain(trickle(), sink))
-        await asyncio.sleep(0.75)  # past r0's interval, well before r1's would end (0.95 s)
-        landed = list(tmp_path.glob("part-*.parquet"))
-        await task
-        return landed
+        class TimingSink(ParquetSink):
+            def flush(self):
+                flush_times.append(time.monotonic())
+                super().flush()
+                loop.call_soon_threadsafe(flushed.set)
 
-    landed = run_checked(go)
-    gap(bool(landed), "the oldest row waited past the flush interval")
+        sink = TimingSink(str(tmp_path), flush_every=1000, flush_interval_s=0.25)
+        task = asyncio.ensure_future(drain(source(), sink))
+        try:
+            await asyncio.wait_for(flushed.wait(), timeout=1.0)
+            delay = flush_times[0] - r1_at
+            assert delay < 0.18, f"flush fired {delay:.3f}s after r1, not on r0's deadline"
+        finally:
+            release.set()
+            await task
+        return sorted(i for p in tmp_path.glob("part-*.parquet") for i in pq.read_table(p)["id"].to_pylist())
+
+    assert run_checked(go) == ["r0", "r1"]
 
 
 # --- retry budget, timeouts, resume reads ----------------------------------------------------

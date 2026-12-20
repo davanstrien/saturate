@@ -27,7 +27,7 @@ import pyarrow as pa
 
 from saturate import _logs, settings
 from saturate.controller import Auto, Fixed, Obs
-from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
+from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
@@ -145,22 +145,11 @@ def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:
     return ParquetSink(out_uri, create=False).existing_ids(retry_errors=retry_errors)
 
 
-def _seconds(name: str, optional: bool = False, infinite: bool = False) -> Setting:
-    """A duration in seconds, 0 or more. Finite unless `infinite`: an infinite HTTP timeout
-    fails every request."""
-    return Setting(name, whole=False, low=0, high_open=not infinite, optional=optional)
-
-
 PUMP_SETTINGS = (
     Setting("flush_every", whole=True, low=0, optional=True),  # 0: a part per row
-    _seconds("read_timeout", optional=True),  # 0 or None: no read limit; None needs retry_budget_s
-    _seconds("retry_budget_s", optional=True, infinite=True),  # 0: the first attempt only
     Setting("prepare_workers", whole=True, low=0),  # threads; 0 runs to_request on the loop
     Setting("fail_fast", whole=True),  # 0 or less disables the check
 )
-PHASES = ("connect", "write", "pool")
-TIMEOUT_PHASES = {phase: _seconds(f"timeouts[{phase!r}]", optional=True) for phase in PHASES}
-SIGNAL_SOURCES = ("auto", "none")
 
 
 def _check_pump_settings(
@@ -170,40 +159,18 @@ def _check_pump_settings(
     the range and the value given. Negative counts and durations, fractional counts and infinite
     timeouts (an infinite HTTP timeout fails every request: 0 or None means no timer) are
     refused even where a run would have gone on. Returns the numbers as Python ints and floats."""
-    numbers_given = dict(
-        flush_every=flush_every,
-        read_timeout=read_timeout,
-        retry_budget_s=retry_budget_s,
-        prepare_workers=prepare_workers,
-        fail_fast=fail_fast,
-    )
+    numbers_given = dict(flush_every=flush_every, prepare_workers=prepare_workers, fail_fast=fail_fast)
     settings.check("pump()", PUMP_SETTINGS, numbers_given)
-    if read_timeout is None and retry_budget_s is None:  # the default budget is 2 x read_timeout
-        raise ValueError("pump() requires retry_budget_s when read_timeout is None")
-    if timeouts is not None:
-        if not isinstance(timeouts, Mapping):
-            raise ValueError(f"pump() requires timeouts to be a dict or None, not {timeouts!r}")
-        unknown = sorted(set(timeouts) - set(PHASES))
-        if unknown:
-            raise ValueError(f"pump() timeouts: unknown phase(s) {unknown}; the read timeout is read_timeout")
-        settings.check(
-            "pump()",
-            tuple(TIMEOUT_PHASES.values()),
-            {TIMEOUT_PHASES[phase].name: timeouts.get(phase) for phase in PHASES},
-        )
-        timeouts = {
-            phase: settings.native("pump()", TIMEOUT_PHASES[phase], value, allow_zero_underflow=False)
-            for phase, value in timeouts.items()
-        }
-    if signal_source not in SIGNAL_SOURCES:
-        raise ValueError(f"pump() requires signal_source in {SIGNAL_SOURCES}, not {signal_source!r}")
+    read_timeout, retry_budget_s = settings.check_durations("pump()", read_timeout, retry_budget_s)
+    timeouts = settings.check_timeouts("pump()", timeouts)
+    settings.check_signal_source("pump()", signal_source)
     native = {
         setting.name: settings.native(
             "pump()", setting, numbers_given[setting.name], allow_zero_underflow=False
         )
         for setting in PUMP_SETTINGS
     }
-    return native | dict(timeouts=timeouts)
+    return native | dict(read_timeout=read_timeout, retry_budget_s=retry_budget_s, timeouts=timeouts)
 
 
 def _run(main: Coroutine[Any, Any, Stats]) -> Stats:
@@ -348,6 +315,7 @@ def pump(
     flush_every, read_timeout = checked["flush_every"], checked["read_timeout"]
     retry_budget_s, timeouts = checked["retry_budget_s"], checked["timeouts"]
     prepare_workers, fail_fast = checked["prepare_workers"], checked["fail_fast"]
+    _check_window(window, "pump()")
     shard = check_shard(shard)
     select_shard = shard[1] > 1
     if select_shard:
@@ -515,7 +483,7 @@ async def _pump(
             parse,
             route=route,
             prepare_workers=prepare_workers,
-            fail_fast=0 if retry_errors else fail_fast,
+            fail_fast=0 if retry_errors else max(0, fail_fast),  # pump() allows <=0 as disabled
             _keep_row=False,
         ) as results:
             await drain(results, sink, shard=shard, stats=stats)
@@ -557,7 +525,8 @@ async def _pump(
             await asyncio.to_thread(hooks.write_stats, shard, stats.to_json())
         except Exception as e:
             log.warning(f"stats write failed (non-fatal): {e}")
-    if hooks.write_marker is not None:  # last: the marker certifies stats/telemetry landed
+    # last: after best-effort stats/telemetry, which the marker does not certify
+    if hooks.write_marker is not None:
         await asyncio.to_thread(hooks.write_marker, shard)
     if stats.rows_done_prior:
         log.info(

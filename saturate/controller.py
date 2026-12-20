@@ -60,9 +60,7 @@ class Fixed:
     last_reason: Reason = "hold"
 
     def __init__(self, n: int):
-        if n < 1:
-            raise ValueError(f"Fixed window must be >= 1, got {n}")  # 0 deadlocks admission
-        self.n = n
+        self.n: int = int(settings.coerce("Fixed", (Setting("n", whole=True, low=1),), {"n": n})["n"])
 
     initial = property(lambda self: self.n)
 

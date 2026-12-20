@@ -196,21 +196,72 @@ METRICS_FLAG = {
 }
 
 
+def _canonical_labels(labels: str) -> tuple[tuple[str, str], ...]:
+    """Parse a Prometheus label block (`{k="v", ...}` or `""`) into sorted `(key, raw_value)`
+    pairs so equivalent label sets match regardless of label order, spacing, or trailing commas.
+    Falls back to a raw sentinel tuple if the block is malformed."""
+    inner = labels[1:-1].strip() if labels.startswith("{") and labels.endswith("}") else labels.strip()
+    if not inner:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    i, n = 0, len(inner)
+    while i < n:
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i >= n:
+            break
+        eq = inner.find("=", i)
+        if eq == -1:
+            return ((labels, ""),)
+        key = inner[i:eq].strip(" \t")
+        if not key:
+            return ((labels, ""),)
+        i = eq + 1
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i >= n or inner[i] != '"':
+            return ((labels, ""),)
+        start = i
+        i += 1
+        escaped = False
+        while i < n:
+            ch = inner[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                break
+            i += 1
+        if i >= n or inner[i] != '"':
+            return ((labels, ""),)
+        pairs.append((key, inner[start : i + 1]))
+        i += 1
+        while i < n and inner[i] in " \t":
+            i += 1
+        if i < n:
+            if inner[i] != ",":
+                return ((labels, ""),)
+            i += 1
+    return tuple(sorted(pairs))
+
+
 def parse_gauges(text: str) -> Gauges | None:
     """Extract waiting/running/kv/hits/preempts + dialect from a /metrics body, as METRICS
     says. `preempts` is the engine's cumulative preemption count (SGLang: retractions), summed
     over its series. `kv` is the hottest finite series (`_samples` drops NaN and Inf, so they
-    never poison the max). `hits` is correlated to `kv` when their label sets overlap (both
-    published per rank): it is the minimum over the hottest rank(s), tied ranks included, and
-    None when any hottest rank lacks a hits sample — a cooler rank's hit rate is never
-    borrowed. When their label sets are disjoint (per-rank kv plus an unlabeled global hit
-    rate), `hits` is the last sample. `prefix_counts` is vLLM's cumulative prefix-cache token
-    counts per series (label set -> {"queries": n, "hits": n}): vLLM publishes no hit-rate
-    gauge, so HttpScrape derives `hits` from two readings, series by series, so that one
-    engine's reset is not hidden in a sum. None when no line is a known metric."""
+    never poison the max). `hits` is correlated to `kv` when their canonical label sets overlap
+    (both published per rank, regardless of label ordering): it is the minimum over the hottest
+    rank(s), tied ranks included, and None when any hottest rank lacks a hits sample — a cooler
+    rank's hit rate is never borrowed. When their label sets are disjoint (per-rank kv plus an
+    unlabeled global hit rate), `hits` is the last sample. `prefix_counts` is vLLM's cumulative
+    prefix-cache token counts per series (label set -> {"queries": n, "hits": n}): vLLM
+    publishes no hit-rate gauge, so HttpScrape derives `hits` from two readings, series by
+    series, so that one engine's reset is not hidden in a sum. None when no line is a known
+    metric."""
     out: dict[str, Any] = {field: None for field in FIELDS} | {"dialect": None}
-    kv_by_label: dict[str, float] = {}
-    hits_by_label: dict[str, float] = {}
+    kv_by_label: dict[tuple[tuple[str, str], ...], float] = {}
+    hits_by_label: dict[tuple[tuple[str, str], ...], float] = {}
     seen = False
     for name, labels, value in _samples(text):
         metric = _BY_NAME.get(name)
@@ -224,9 +275,9 @@ def parse_gauges(text: str) -> Gauges | None:
         if combine == "sum":
             out[metric.field] = (out[metric.field] or 0) + int(value)
         elif combine == "max":
-            kv_by_label[labels] = value  # last finite sample per label set
+            kv_by_label[_canonical_labels(labels)] = value  # last finite sample per label set
         elif combine == "last":
-            hits_by_label[labels] = value  # last finite sample per label set
+            hits_by_label[_canonical_labels(labels)] = value  # last finite sample per label set
             out[metric.field] = value
         else:
             series = out[metric.field] = out[metric.field] or {}

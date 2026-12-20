@@ -148,6 +148,19 @@ def test_unlabeled_global_hits_is_kept_with_labeled_kv():
     assert g is not None and (g["kv"], g["hits"]) == (0.99, 0.80)
 
 
+def test_hits_kv_correlation_ignores_label_order_spacing_and_escaping():
+    """Equivalent Prometheus label sets correlate even when label keys are reordered, spaced
+    differently, have trailing commas, or hold commas/quotes inside values."""
+    body = (
+        'sglang:token_usage{rank="0",model="a,b\\"c"} 0.99\n'
+        'sglang:token_usage{rank="1",model="a,b\\"c"} 0.10\n'
+        'sglang:cache_hit_rate{model="a,b\\"c", rank="0",} 0.90\n'
+        'sglang:cache_hit_rate{model="a,b\\"c", rank="1"} 0.10\n'
+    )
+    g = parse_gauges(body)
+    assert g is not None and (g["kv"], g["hits"]) == (0.99, 0.90)
+
+
 def _live_checks():
     import importlib.util
     import pathlib

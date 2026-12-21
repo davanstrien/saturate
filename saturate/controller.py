@@ -563,14 +563,10 @@ def _trial_inconclusive(auto: Auto, state: State, obs: Obs, limit: int, row_full
     return None
 
 
-def _judge_trial(auto: Auto, state: State, obs: Obs, limit: int, row_full: bool) -> Decision:
+def _judge_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
     trial = state.phase
     assert isinstance(trial, Trial)
     up = limit > trial.origin
-
-    inconc = _trial_inconclusive(auto, state, obs, limit, row_full)
-    if inconc is not None:
-        return inconc
 
     reading = auto.evidence(state, limit)
     ratio = reading.ratio(trial.ref) if reading is not None else None
@@ -708,7 +704,7 @@ def step(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
 
     # 7. Open trial: judge once settled or on clear clean gain.
     if isinstance(state.phase, Trial):
-        return _judge_trial(auto, state, obs, limit, row_full)
+        return _judge_trial(auto, state, obs, limit)
 
     # 8. Underused row window: source/backlog sets the pace.
     if not row_full:

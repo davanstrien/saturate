@@ -933,6 +933,47 @@ def open_trial(ctrl, limit, obs):
     raise AssertionError("no trial opened")
 
 
+@pytest.mark.parametrize("supply_limit", [True, False])
+def test_note_pause_discards_silent_trial_and_reverts_only_a_supplied_limit(supply_limit):
+    ctrl = Auto(initial=8)
+    limit = open_trial(ctrl, 8, healthy(8))
+    ctrl.decide(healthy(limit, successes=0, tok_s=0.0), limit)
+    assert ctrl.state.silent_s == TICK_S and ctrl.state.samples
+
+    reverted = ctrl.note_pause(limit) if supply_limit else ctrl.note_pause()
+    assert reverted == (8 if supply_limit else None)
+    assert ctrl.last_reason == "hold:breaker" and ctrl.state.phase == Steady()
+    assert ctrl.state.silent_s == 0.0 and not ctrl.state.samples
+
+
+@pytest.mark.parametrize("clean, expected", [(0, ["hold:ack", "revert"]), (1, ["hold:kept"])])
+def test_early_gain_at_ten_percent_needs_one_clean_completion_after_sample_zero(clean, expected):
+    ctrl = Auto(initial=8)
+    limit = open_trial(ctrl, 8, healthy(8, tok_s=100.0, latency_s=0.0))
+    first = healthy(limit, tok_s=110.0, latency_s=0.0)
+    assert ctrl.decide(first, limit) == limit
+    _, reasons = drive(ctrl, limit, [dict(first, clean_successes=clean)] * len(expected))
+    assert reasons == expected
+
+
+@pytest.mark.parametrize("latency, verdict", [(1.42, "hold:kept"), (1.425, "revert")])
+def test_settled_five_percent_gain_at_the_latency_efficiency_boundary(latency, verdict):
+    # Capped 1.5x widening raises the gain bar at exactly 1 + 0.85 * 0.5 times the old latency.
+    ctrl = Auto(initial=8, max_limit=12)
+    limit = open_trial(ctrl, 8, healthy(8, tok_s=100.0, latency_s=1.0))
+    _, reasons = drive(ctrl, limit, [healthy(limit, tok_s=105.0, latency_s=latency)] * 3)
+    assert reasons == ["hold:ack", "hold:ack", verdict]
+
+
+@pytest.mark.parametrize("tokens, verdict", [(100.0, "hold:kept"), (99.0, "revert")])
+def test_halving_requires_at_least_the_inverse_improvement_ratio(tokens, verdict):
+    ctrl = Auto(initial=16, max_limit=16, improve=1.05)
+    _, limit, _, _ = climb_until(ctrl, 16, "trial:down", lambda _: 105.0)
+    assert limit == 8
+    _, reasons = drive(ctrl, limit, [healthy(limit, tok_s=tokens)] * 3)
+    assert reasons[-1] == verdict
+
+
 def test_a_trial_is_judged_on_its_own_window_readings():
     """30 s requests: readings from the first two latencies after a move still describe the old
     window. A real 6% gain is kept once the trial window's own readings arrive, not averaged
@@ -1106,6 +1147,7 @@ def test_reading_metric_identity_and_mismatch_fallback():
     r_prompt_hi = Reading(7500.0, 10.0, "prompt")
     assert r_comp_hi.ratio(r_comp_lo) == pytest.approx(1.5)
     assert r_prompt_hi.ratio(r_prompt) == pytest.approx(1.5)
+    assert Reading(1.0, 1.0, "prompt").ratio(Reading(0.5, 1.0, "prompt")) == 2.0
     # Prompt vs completion must NOT compare 5000/100=50x; falls back to rows_s (10/10=1.0).
     assert r_prompt.ratio(r_comp_lo) == pytest.approx(1.0)
     assert r_comp_lo.ratio(r_prompt) == pytest.approx(1.0)
@@ -1121,6 +1163,19 @@ def test_evidence_is_dt_weighted_across_variable_ticks():
     assert isinstance(ctrl.state.phase, Trial)
     assert ctrl.state.phase.ref.tok_s == pytest.approx(19.0)
     assert ctrl.state.phase.ref.rows_s == pytest.approx(4.0 / 10.0)
+
+
+def test_evidence_needs_positive_duration_and_falls_back_to_rows_for_mixed_token_metrics():
+    from saturate.controller import Reading, Sample, State
+
+    ctrl = Auto()
+    cold = Sample(2.0, None, 1.0, 2)
+    instant = Sample(2.0, None, 0.0, 1, dt_s=0.0)
+    prompt = Sample(2.5, 10.0, 2.0, 1, dt_s=0.5, metric="prompt")
+    completion = Sample(3.0, 50.0, 4.0, 2, dt_s=0.5, metric="completion")
+    assert ctrl.evidence(State(samples=(cold, instant)), 2) is None
+    assert ctrl.evidence(State(samples=(cold, prompt)), 2) == Reading(10.0, 2.0, "prompt")
+    assert ctrl.evidence(State(samples=(cold, prompt, completion)), 2) == Reading(None, 3.0, "rows")
 
 
 def test_p90_stall_patience_prevents_bimodal_false_stall_and_cuts_real_hang():
@@ -1184,6 +1239,46 @@ def test_underused_trial_exits_inconclusive_even_across_slow_zero_ticks_and_inpu
         ib_reasons.append(ctrl_ib.last_reason)
     assert ib_reasons == ["hold:input_bound", "hold:input_bound", "trial:inconclusive"]
     assert lim_ib == 16
+
+
+def test_underused_trial_uses_late_p90_and_backs_off_after_two_latencies():
+    ctrl = Auto(initial=8)
+    limit = open_trial(ctrl, 8, healthy(8))
+    # A wire peak without a completion does not rescue an underused row window.
+    quiet = healthy(limit, inflight=1, active=1, peak_active=limit, successes=0, tok_s=0.0)
+    slow = healthy(limit, inflight=1, successes=1, latency_s=1.0, latency_p90_s=5.0)
+    traj, reasons = drive(ctrl, limit, [quiet, slow, quiet, quiet, quiet])
+    assert reasons == ["hold:ack"] * 4 + ["trial:inconclusive"]
+    assert traj[-1] == 8
+    _, new, _, seen = climb_until(ctrl, 8, "trial:up", flat)
+    assert seen.count("hold:plateau") == 1 and new == 32  # doubled backoff, next move is x4
+
+
+def test_only_retry_probes_younger_than_a_tick_pause_trial_settling():
+    ctrl = Auto(initial=8)
+    limit = open_trial(ctrl, 8, healthy(8, tok_s=100.0))
+    probe = healthy(limit, active=2, active_retries=2, oldest_active_s=0.5, successes=0, tok_s=0.0)
+    older = dict(probe, oldest_active_s=TICK_S, latency_s=2.0)
+    # The older probe counts as the first of four ticks needed to settle at 2x and 2 s p50.
+    traj, reasons = drive(ctrl, limit, [probe, older] + [healthy(limit, tok_s=100.0)] * 3)
+    assert reasons == ["hold:parked", "hold:ack", "hold:ack", "hold:ack", "revert"]
+    assert traj[-1] == 8
+
+
+@pytest.mark.parametrize(
+    "inflight, active, peak, successes, reason",
+    [
+        (15, 15, 15, 1, "hold:underused"),  # rows below 80%
+        (16, 15, 15, 1, "trial:down"),  # rows at 80%, wire below it
+        (0, 0, 16, 1, "trial:up"),  # one completion makes the 80% peak count
+        (0, 0, 16, 0, "hold:parked"),
+    ],
+)
+def test_growth_needs_eighty_percent_row_and_wire_occupancy(inflight, active, peak, successes, reason):
+    ctrl = Auto(initial=20)
+    warm(ctrl, 20)
+    ctrl.decide(healthy(20, inflight=inflight, active=active, peak_active=peak, successes=successes), 20)
+    assert ctrl.last_reason == reason
 
 
 def test_bursty_fully_utilized_trial_with_peak_active_is_not_inconclusive():
@@ -1324,13 +1419,28 @@ def test_distant_ceiling_release_does_not_reset_search_schedule():
     assert ctrl_far.state.ceiling is None and ctrl_far.state.seen_ceiling == Ceiling(512, 0.0, False)
     assert ctrl_far.state.phase == saved
 
-    ctrl_pin = Auto(initial=60, max_limit=512, seed=0)
+    # Exactly two steps under 64 (64 -> 56 -> 49) is still pinned at the release tick.
+    ctrl_pin = Auto(initial=49)
     ctrl_pin.state = replace(
-        ctrl_pin.state,
-        clock=BP_CEILING_RELEASE_S,
-        phase=Steady(waits=1, backoff=8, move=4),
-        ceiling=Ceiling(limit=69, met=0.0),
+        ctrl_pin.state, clock=BP_CEILING_RELEASE_S - TICK_S, phase=saved, ceiling=Ceiling(64, 0.0)
     )
-    ctrl_pin.decide(healthy(60, successes=60, tok_s=6000.0), 60)
-    assert ctrl_pin.state.ceiling is None and isinstance(ctrl_pin.state.phase, Steady)
-    assert ctrl_pin.state.phase.move == 0 and ctrl_pin.state.phase.backoff == 2
+    ctrl_pin.decide(healthy(49), 49)
+    assert ctrl_pin.state.ceiling is None and ctrl_pin.state.phase == Steady(backoff=2)
+
+
+def test_pinned_ceiling_release_preserves_due_jitter_and_resets_the_post_cooldown_move():
+    from saturate.controller import Ceiling, Settling, State
+
+    ctrl = Auto(initial=56)
+    clock = BP_CEILING_RELEASE_S - TICK_S
+    ceiling = Ceiling(64, 0.0)
+    due = Steady(waits=7, backoff=8, move=4, jitter=2)
+    ctrl.state = State(clock=clock, phase=due, ceiling=ceiling)
+    ctrl.decide(healthy(56), 56)
+    assert ctrl.state.phase == Steady(waits=1, backoff=2, jitter=2)
+
+    cooling = Settling(clock, clock + 2 * TICK_S, Steady(backoff=8, move=4))
+    ctrl.state = State(clock=clock, phase=cooling, ceiling=ceiling)
+    ctrl.decide(healthy(56), 56)
+    assert ctrl.last_reason == "hold:cooldown"
+    assert isinstance(ctrl.state.phase, Settling) and ctrl.state.phase.then == Steady(backoff=2)

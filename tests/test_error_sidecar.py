@@ -1329,19 +1329,25 @@ def test_parallel_map_bounded_window_and_historical_streaming(tmp_path, monkeypa
     class CountingPool(real_tpe):
         def submit(self, fn, *args, **kwargs):
             nonlocal outstanding, max_outstanding, total_submitted
+
+            def _wrapped(*a, **kw):
+                try:
+                    return fn(*a, **kw)
+                finally:
+                    nonlocal outstanding
+                    with lock:
+                        outstanding -= 1
+
             with lock:
                 outstanding += 1
                 total_submitted += 1
                 max_outstanding = max(max_outstanding, outstanding)
-            fut = super().submit(fn, *args, **kwargs)
-
-            def _done(_f):
-                nonlocal outstanding
+            try:
+                return super().submit(_wrapped, *args, **kwargs)
+            except BaseException:
                 with lock:
                     outstanding -= 1
-
-            fut.add_done_callback(_done)
-            return fut
+                raise
 
     monkeypatch.setattr(sink_mod, "ThreadPoolExecutor", CountingPool)
     got = list(sink_mod._parallel_map(list(range(30)), lambda x: (time.sleep(0.005), x * 2)[1], workers=2))

@@ -63,6 +63,8 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv python install ${{ matrix.python }}
       - run: uv sync --locked --python ${{ matrix.python }}
+      - if: matrix.python == '3.14t'
+        run: uv run python -c "import sys, pyarrow, numpy; assert not sys._is_gil_enabled(), 'GIL unexpectedly re-enabled after importing pyarrow/numpy'"
       - run: uv run pytest tests/ -q
       - name: contract suite size (the tests a refactor must pass unchanged)
         shell: bash
@@ -93,6 +95,7 @@ jobs:
       - run: uv run pytest -q -o timeout=1800 --runslow tests/test_controller_slow.py
       - run: uv run pytest -q -o timeout=1800 tests/test_controller_properties.py tests/test_controller_perf.py tests/test_transport_retry.py tests/test_des_fuzz.py
       - run: uv run pytest -q -o timeout=1800 tests/test_sinks.py -k "ParquetCrashResumeMachine or parquet_crash_resume_state_machine"
+      - run: uv run pytest -q -o timeout=1800 tests/test_arrow_oracle.py
       - run: uv run pytest -q -o timeout=1800 tests/test_breaker.py -k "BreakerStateMachine or breaker_state_machine"
   types:
     # ty (locked in uv.lock) over the whole package and the test suite

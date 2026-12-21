@@ -55,6 +55,7 @@ from .schema import (
     is_nested,
     is_untyped,
     outside_declared,
+    types_compatible,
     validate_parquet_schema,
     without_untyped,
     without_untyped_schema,
@@ -943,6 +944,7 @@ class ParquetSink:
         self._seq = 0  # per-sink flush counter: sorted(names) == write order on ms collisions
         self._telemetry_names: dict[int, str] = {}  # shard rank -> this run's telemetry file
         self._buf_schema: pa.Schema | None = None  # types of the rows buffered so far (dynamic mode)
+        self._batch_needs_salvage: bool = False  # set when a buffered row clashed during append()
         self._parts: list[str] | None = None  # part listing from existing_ids(), reused by the seed
         self._probe_cache: tuple[dict, dict[str, Any], pa.Schema | None, int] | None = None
         # (record, payload_snapshot, dynamic_schema, nbytes)
@@ -1225,14 +1227,29 @@ class ParquetSink:
                 fields.append(pa.field(field.name, typed))
         return pa.schema(fields)
 
+    @staticmethod
+    def _unify_dynamic_schemas(schemas: list[pa.Schema]) -> pa.Schema:
+        """Unify dynamic-mode schemas permissively while rejecting cross-kind merges (such as
+        PyArrow's permissive `string` + `binary` -> `binary` promotion)."""
+        acc = schemas[0]
+        for nxt in schemas[1:]:
+            acc_fields = {f.name: f.type for f in acc}
+            for f in nxt:
+                prev = acc_fields.get(f.name)
+                if prev is not None and not types_compatible(prev, f.type):
+                    raise TypeError(f"{f.name}: {f.type} does not fit {prev}")
+            acc = pa.unify_schemas([acc, nxt], promote_options="permissive")
+        return acc
+
     def _widen_buffer(self, stored: pa.Schema) -> pa.Schema:
-        """The buffer's types widened by one more row's; raises (ArrowTypeError) on a clash."""
+        """The buffer's types widened by one more row's; raises on a kind clash."""
         if self._buf_schema is None:
             return stored
-        return pa.unify_schemas([self._buf_schema, stored], promote_options="permissive")
+        return self._unify_dynamic_schemas([self._buf_schema, stored])
 
     def _recompute_buf_schema(self) -> None:
         """Recompute `_buf_schema` from surviving success rows in `_buf` (dynamic mode)."""
+        self._batch_needs_salvage = False
         if self._declared is not None:
             self._buf_schema = None
             return
@@ -1243,12 +1260,10 @@ class ParquetSink:
             try:
                 stored = self._stored_types(pa.array([rec]))
                 buf_schema = (
-                    stored
-                    if buf_schema is None
-                    else pa.unify_schemas([buf_schema, stored], promote_options="permissive")
+                    stored if buf_schema is None else self._unify_dynamic_schemas([buf_schema, stored])
                 )
             except UNSTORABLE:
-                pass
+                self._batch_needs_salvage = True
         self._buf_schema = buf_schema
 
     def append(self, record: dict) -> None:
@@ -1276,16 +1291,20 @@ class ParquetSink:
                     try:
                         self._buf_schema = self._widen_buffer(cached[2])
                     except UNSTORABLE:
-                        pass
+                        self._batch_needs_salvage = True
                     if track_bytes:
                         est = cached[3]
                 else:
+                    if not self._seeded:
+                        self._seed_schema()
                     row: pa.StructArray | None = None
                     try:
                         row = pa.array([stored_rec])
                         self._buf_schema = self._widen_buffer(self._stored_types(row))
                     except UNSTORABLE:
-                        pass  # direct append of a row that does not fit: flush demotes it to error sidecar
+                        # Direct unprobed conflict (including str vs binary, which Arrow C++ batch
+                        # inference would silently coerce): force per-row salvage at flush().
+                        self._batch_needs_salvage = True
                     if track_bytes:
                         est = max(1, row.nbytes) if row is not None else _safe_fallback_bytes(stored_rec)
             elif track_bytes:
@@ -1327,6 +1346,7 @@ class ParquetSink:
             if self._pending is None:
                 self._pending = self._prepare_flush()
                 self._buf_schema = None
+                self._batch_needs_salvage = False
                 self._probe_cache = None
             self._write_pending(self._pending)
             self._commit_pending()
@@ -1353,10 +1373,14 @@ class ParquetSink:
             else:
                 if not self._seeded:
                     self._seed_schema()
-                try:
-                    table = self._conform(self._batch(successes))
-                    check_python_materializable(table)
-                except UNSTORABLE:
+                salvage = self._batch_needs_salvage
+                if not salvage:
+                    try:
+                        table = self._conform(self._batch(successes))
+                        check_python_materializable(table)
+                    except UNSTORABLE:
+                        salvage = True
+                if salvage:
                     table, demoted = self._salvage(successes, success_indices)
                     if demoted:
                         for buf_idx, rid, err_msg in demoted:
@@ -1439,6 +1463,7 @@ class ParquetSink:
             self._buf_since = None
             self._extra_since = None
             self._buf_schema = None
+            self._batch_needs_salvage = False
         else:
             self._buf_since = self._extra_since if self._extra_since is not None else time.monotonic()
             self._extra_since = None
@@ -1735,7 +1760,10 @@ class ParquetSink:
     ) -> tuple[pa.Table | None, list[tuple[int, str, str]]]:
         """Per-row fallback over candidate successes only when the batch does not build or conform
         as a whole. Demoted rows are returned separately for the error sidecar and never enter
-        Arrow; if every candidate row is demoted, returns `(None, demoted)`."""
+        Arrow; if every candidate row is demoted, returns `(None, demoted)`. Surviving rows are
+        rebuilt as one batch when compatible so untyped values (`[None, None]`, `[]`) are
+        preserved when a sibling establishes their column type, falling back to `concat_tables`
+        when a dropped untyped value would clash with a sibling's concrete type (e.g. `[]` + `"x"`)."""
         running = self._schema
         conformed: list[pa.Table | None] = []
         demoted: list[tuple[int, str, str]] = []
@@ -1743,11 +1771,7 @@ class ParquetSink:
             try:
                 t = self._drop_untyped(self._conform(pa.Table.from_pylist([rec])))
                 check_python_materializable(t)
-                running = (
-                    t.schema
-                    if running is None
-                    else pa.unify_schemas([running, t.schema], promote_options="permissive")
-                )
+                running = t.schema if running is None else self._unify_dynamic_schemas([running, t.schema])
             except UNSTORABLE as e:
                 demoted.append((buf_idx, rec["id"], cap_error(f"parse output not storable: {e}")))
                 t = None
@@ -1757,7 +1781,13 @@ class ParquetSink:
         surviving = [t for t in tables if t is not None]
         if not surviving:
             return None, demoted
-        return pa.concat_tables(surviving, promote_options="permissive"), demoted
+        surviving_recs = [successes[i] for i, t in enumerate(tables) if t is not None]
+        try:
+            rebuilt = self._conform(self._batch(surviving_recs))
+            check_python_materializable(rebuilt)
+            return rebuilt, demoted
+        except UNSTORABLE:
+            return pa.concat_tables(surviving, promote_options="permissive"), demoted
 
     def _cast_to_shared_types(
         self,
@@ -1773,7 +1803,7 @@ class ParquetSink:
             schemas = [t.schema for t in kept if t is not None]
             if not schemas:
                 return kept, demoted
-            shared = pa.unify_schemas(schemas, promote_options="permissive")
+            shared = self._unify_dynamic_schemas(schemas)
             cast: list[pa.Table | None] = []
             dropped = False
             for i, t in enumerate(kept):

@@ -428,6 +428,24 @@ def same_kind(value_type: pa.DataType, pinned_type: pa.DataType) -> bool:
     return any(kind(value_type) and kind(pinned_type) for kind in SCALAR_KINDS)
 
 
+def types_compatible(left: pa.DataType, right: pa.DataType) -> bool:
+    """Whether two dynamic Arrow types can widen into one shared column without cross-kind
+    coercion (notably rejecting PyArrow's permissive `string` + `binary` -> `binary` merge,
+    at top level or nested inside structs, lists, or maps)."""
+    if left == right or pa.types.is_null(left) or pa.types.is_null(right):
+        return True
+    if pa.types.is_struct(left) and pa.types.is_struct(right):
+        right_fields = {f.name: f.type for f in right}
+        return all(types_compatible(f.type, right_fields[f.name]) for f in left if f.name in right_fields)
+    if is_list(left) and is_list(right):
+        return types_compatible(left.value_type, right.value_type)
+    if pa.types.is_fixed_size_list(left) and pa.types.is_fixed_size_list(right):
+        return left.list_size == right.list_size and types_compatible(left.value_type, right.value_type)
+    if pa.types.is_map(left) and pa.types.is_map(right):
+        return left.key_type == right.key_type and types_compatible(left.item_type, right.item_type)
+    return same_kind(left, right) or same_kind(right, left)
+
+
 def fit(value_type: pa.DataType, pinned_type: pa.DataType) -> pa.DataType | None:
     """The type that values of `value_type` are stored as in a column pinned to `pinned_type`;
     None when they do not fit. Usually that is `pinned_type` itself: the same type, an untyped

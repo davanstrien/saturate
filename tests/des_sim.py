@@ -30,7 +30,7 @@ import saturate.core as core_mod
 import saturate.transport as transport_mod
 from saturate.controller import Auto, Fixed
 from saturate.core import AdaptiveClient
-from saturate.http import HttpClient, Reply, Timeouts
+from saturate.http import HttpClient, Reply, Timeouts, TransportError
 from saturate.telemetry import Tick
 from saturate.transport import Request
 
@@ -132,6 +132,10 @@ class TraceItem:
     completion_tokens: int
     kv_blocks: int = 1
     include_usage: bool = True
+    tokens_reported: bool = True  # False omits `usage` entirely (tokenless wire shape)
+    status_override: int | None = None  # non-2xx status returned instead of serving (e.g. poison)
+    drop_connection: bool = False  # raise a transport error instead of serving
+    drop_times: int = 1  # attempts dropped when drop_connection is set; >=5 fails the row
 
 
 @dataclasses.dataclass(slots=True)
@@ -163,7 +167,7 @@ class SimulatedServer(HttpClient):
 
     def __init__(self, spec: ServerSpec, trace: list[TraceItem], clock: VirtualClock) -> None:
         super().__init__()
-        self.spec = spec
+        self.spec = dataclasses.replace(spec)  # isolate live mutations from caller's ServerSpec
         self.trace = trace
         self.clock = clock
         self.t0 = clock.now
@@ -171,22 +175,89 @@ class SimulatedServer(HttpClient):
         self._active: list[_ActiveReq] = []
         self._last_t = clock.now
         self._timer: asyncio.TimerHandle | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._dynamic_outages: list[tuple[float, float]] = list(spec.outages)
+        self._live_rate_override: tuple[float, int | None] | None = None  # (elapsed_s, limit)
+        self._speed_scale = 1.0
+        self._drop_attempts: dict[int, int] = {}
         # Observability counters
         self.posts = 0
         self.ok_200 = 0
         self.status_429 = 0
         self.status_503 = 0
+        self.status_poison = 0
+        self.dropped = 0
         self.timed_out = 0
         self.cancelled = 0
         self._queue_area = 0.0  # time-integrated waiting queue depth (req * s)
 
+    @property
+    def active_count(self) -> int:
+        return len(self._active)
+
+    @property
+    def waiting_count(self) -> int:
+        return len(self._waiting)
+
+    @property
+    def timer_pending(self) -> bool:
+        return self._timer is not None and not self._timer.cancelled()
+
+    def _cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    async def aclose(self) -> None:
+        self._cancel_timer()
+        await super().aclose()
+
     def inject_outage(self, start_elapsed_s: float, end_elapsed_s: float) -> None:
-        """Schedule an additional 503 outage window dynamically (e.g. upon observing trial:up)."""
-        self._dynamic_outages.append((start_elapsed_s, end_elapsed_s))
+        """Schedule an additional 503 outage window dynamically (e.g. upon observing trial:up).
+        Multiple (including overlapping or out-of-order) windows all apply independently."""
+        if end_elapsed_s > start_elapsed_s:
+            self._dynamic_outages.append((start_elapsed_s, end_elapsed_s))
+
+    def set_capacity(
+        self, max_seqs: int, rate_limit: int | None = None, retry_after_s: float | None = None
+    ) -> None:
+        """Live-mutate engine slots and the hosted rate-limit wall (None clears that wall)."""
+        if max_seqs < 1:
+            raise ValueError(f"max_seqs must be >= 1, got {max_seqs}")
+        if rate_limit is not None and rate_limit < 0:
+            raise ValueError(f"rate_limit must be >= 0 or None, got {rate_limit}")
+        if retry_after_s is not None and retry_after_s < 0:
+            raise ValueError(f"retry_after_s must be >= 0 or None, got {retry_after_s}")
+        self._advance_work()
+        elapsed = self.clock.now - self.t0
+        self.spec.max_seqs = int(max_seqs)
+        rl = None if rate_limit is None else int(rate_limit)
+        self.spec.rate_limit = rl
+        # Live override takes precedence over any past/current scheduled rate changes.
+        self._live_rate_override = (elapsed, rl)
+        self.spec.retry_after_s = None if retry_after_s is None else float(retry_after_s)
+        self._admit_waiting()
+        self._reschedule()
+
+    def set_speed_scale(self, scale: float) -> None:
+        """Scale total GPU throughput up or down from now on (capacity drop / recovery)."""
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError(f"speed scale must be finite and positive, got {scale}")
+        self._advance_work()
+        self._speed_scale = float(scale)
+        self._reschedule()
+
+    def _speed(self, n_active: int) -> float:
+        return self.spec.speed_fn(n_active) * self._speed_scale
 
     def _current_rate_limit(self) -> int | None:
         elapsed = self.clock.now - self.t0
+        if self._live_rate_override is not None:
+            override_at, rl = self._live_rate_override
+            for at_s, new_rl in self.spec.rate_limit_schedule:
+                if override_at < at_s <= elapsed:
+                    rl = new_rl
+            return rl
         rl = self.spec.rate_limit
         for at_s, new_rl in self.spec.rate_limit_schedule:
             if elapsed >= at_s:
@@ -213,7 +284,7 @@ class SimulatedServer(HttpClient):
             self._queue_area += len(self._waiting) * dt
             if self._active:
                 n = len(self._active)
-                per_req = (self.spec.speed_fn(n) / n) * dt
+                per_req = (self._speed(n) / n) * dt
                 still: list[_ActiveReq] = []
                 done: list[_ActiveReq] = []
                 for r in self._active:
@@ -227,7 +298,7 @@ class SimulatedServer(HttpClient):
                     if not r.fut.done():
                         self.ok_200 += 1
                         body: dict[str, Any] = {"ok": True}
-                        if r.item.include_usage:
+                        if r.item.include_usage and r.item.tokens_reported:
                             usage: dict[str, int] = {"prompt_tokens": r.item.prompt_tokens}
                             if r.item.completion_tokens > 0 or self.spec.route == "/chat/completions":
                                 usage["completion_tokens"] = r.item.completion_tokens
@@ -258,19 +329,23 @@ class SimulatedServer(HttpClient):
             self._active.append(head)
 
     def _reschedule(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
-            self._timer = None
+        self._cancel_timer()
         self._active = [r for r in self._active if not r.fut.done()]
         if not self._active:
             return
         n = len(self._active)
-        per_req_rate = self.spec.speed_fn(n) / n
+        per_req_rate = self._speed(n) / n
         if per_req_rate <= 0:
             raise ValueError(f"SimulatedServer speed_fn({n}) must be positive, got {per_req_rate}")
         min_rem = min(r.remaining for r in self._active)
         delay = max(1e-6, min_rem / per_req_rate)
-        loop = asyncio.get_running_loop()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if self._loop is None:
+                raise
+            loop = self._loop
+        self._loop = loop
         self._timer = loop.call_at(self.clock.now + delay, self._advance_work)
 
     def _remove(self, req: _ActiveReq) -> None:
@@ -293,6 +368,7 @@ class SimulatedServer(HttpClient):
         timeouts: Timeouts | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> Reply:
+        self._loop = asyncio.get_running_loop()
         self._advance_work()
         self.posts += 1
         if self._in_outage():
@@ -310,7 +386,22 @@ class SimulatedServer(HttpClient):
 
         idx = int(json["idx"])
         item = self.trace[idx]
-        loop = asyncio.get_running_loop()
+        if item.drop_connection:
+            dropped = self._drop_attempts.get(idx, 0)
+            if dropped < item.drop_times:
+                self._drop_attempts[idx] = dropped + 1
+                self.dropped += 1
+                cause = ConnectionResetError(f"simulated connection drop for idx {idx}")
+                raise TransportError(f"ConnectionResetError: {cause}") from cause
+        if item.status_override is not None:
+            self.status_poison += 1
+            return Reply(
+                item.status_override,
+                {"content-type": "text/plain"},
+                f"status override {item.status_override}".encode(),
+            )
+        loop = self._loop
+        assert loop is not None
         fut: asyncio.Future[Reply] = loop.create_future()
         req = _ActiveReq(item=item, remaining=item.work, started_at=self.clock.now, fut=fut)
         self._waiting.append(req)
@@ -359,8 +450,15 @@ class SimResult:
     metrics_seen: tuple[str, ...]
     status_429: int
     status_503: int
+    status_poison: int = 0
+    dropped: int = 0
     timed_out: int = 0
     ticks: tuple[Tick, ...] = ()
+    final_inflight: int = 0
+    final_active: int = 0
+    server_active: int = 0
+    server_waiting: int = 0
+    server_timer_pending: bool = False
 
 
 def _pct(vals: list[float], p: float) -> float:
@@ -415,6 +513,11 @@ def run_trace(
         ok_n = 0
         fail_n = 0
         total_tokens = 0
+        final_inflight = 0
+        final_active = 0
+        server_active = 0
+        server_waiting = 0
+        server_timer_pending = False
 
         try:
             async with client:
@@ -454,6 +557,11 @@ def run_trace(
                     in_flight.add(asyncio.create_task(one(item)))
                 if in_flight:
                     await asyncio.gather(*in_flight)
+                final_inflight = client.limiter.inflight
+                final_active = client.limiter.active
+                server_active = server.active_count
+                server_waiting = server.waiting_count
+                server_timer_pending = server.timer_pending
         finally:
             if orig_decide is not None:
                 window.decide = orig_decide  # type: ignore[method-assign]
@@ -493,8 +601,15 @@ def run_trace(
             metrics_seen=tuple(dict.fromkeys(metrics_seen)),
             status_429=server.status_429,
             status_503=server.status_503,
+            status_poison=server.status_poison,
+            dropped=server.dropped,
             timed_out=server.timed_out,
             ticks=ticks,
+            final_inflight=final_inflight,
+            final_active=final_active,
+            server_active=server_active,
+            server_waiting=server_waiting,
+            server_timer_pending=server_timer_pending,
         )
 
     return run_virtual(_go, seed=seed)

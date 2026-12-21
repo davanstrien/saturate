@@ -349,13 +349,13 @@ def test_a_fixed_set_of_failing_rows_cuts_once_but_sustained_failures_keep_cutti
 
 
 def test_trial_waits_for_a_window_of_completions():
-    """Long generations: a trial opens only once `limit` post-sample-0 completions (and at least
-    two throughput samples) have arrived at the current window."""
+    """Long generations: a trial opens only once `limit` completions (and at least two
+    throughput samples) have arrived at the current window."""
     ctrl = Auto(initial=16)
     slow = healthy(16, successes=4, tok_s=400.0)  # 4 completions per tick at 16
-    traj, reasons = drive(ctrl, 16, [slow] * 5)
-    assert traj == [16, 16, 16, 16, 32], (traj, reasons)  # 16 post-sample-0 acks arrive on tick 5
-    assert reasons == ["hold:ack"] * 4 + ["trial:up"], reasons
+    traj, reasons = drive(ctrl, 16, [slow] * 4)
+    assert traj == [16, 16, 16, 32], (traj, reasons)  # 16 acks arrive on tick 4
+    assert reasons == ["hold:ack"] * 3 + ["trial:up"], reasons
 
 
 def test_input_bound_ticks_are_not_evidence():
@@ -543,7 +543,7 @@ def test_a_trial_without_gain_is_reverted_only_once_settled():
 
 
 def test_reverts_back_off_and_walk_through_moves():
-    """Each revert moves on to the next factor of MOVES (2.0, 4.0, 0.5, 0.75, 1.5, 1.25, 0.875)
+    """Each revert moves on to the next factor of MOVES (2.0, 4.0, 0.5, 1.5, 0.75, 1.25, 0.875)
     and doubles the evidence windows waited before the next trial (1, 2, 4 ... capped at 32)."""
     ctrl = Auto(initial=16)
     limit, trials, plateaus, waited = 16, [], [], 0
@@ -558,7 +558,7 @@ def test_reverts_back_off_and_walk_through_moves():
         limit = new
         if len(trials) == 8:
             break
-    assert trials == [32, 64, 8, 12, 24, 20, 14, 32], trials
+    assert trials == [32, 64, 8, 24, 12, 20, 14, 32], trials
     assert plateaus == [0, 1, 3, 7, 15, 31, 31, 31], plateaus  # backoff - 1 windows each
     assert limit == 32  # the last trial is still open
 
@@ -1012,11 +1012,11 @@ def test_evidence_counts_only_the_completions_of_the_samples_kept():
 
 def test_slow_requests_accumulate_evidence_past_max_samples():
     """Requests slower than MAX_SAMPLES ticks (~32 s) still complete a full window of `limit`
-    post-sample-0 rows across more ticks, so Auto opens a trial instead of starving in hold:ack."""
+    rows across more ticks, so Auto opens a trial instead of starving in hold:ack."""
     ctrl = Auto(initial=64)
-    slow = healthy(64, successes=2, tok_s=200.0, latency_s=64.0)  # 33 ticks: sample 0 + 64 acks
-    traj, reasons = drive(ctrl, 64, [slow] * 33)
-    assert reasons[:-1] == ["hold:ack"] * 32
+    slow = healthy(64, successes=2, tok_s=200.0, latency_s=64.0)  # 32 ticks to 64 acks
+    traj, reasons = drive(ctrl, 64, [slow] * 32)
+    assert reasons[:-1] == ["hold:ack"] * 31
     assert reasons[-1] == "trial:up" and traj[-1] == 128
 
 
@@ -1113,11 +1113,11 @@ def test_reading_metric_identity_and_mismatch_fallback():
 
 def test_evidence_is_dt_weighted_across_variable_ticks():
     """Variable tick durations weight throughput by dt_s rather than unweighted tick count."""
-    ctrl = Auto(initial=4)
+    ctrl = Auto(initial=6)
     # sample 0 (dropped), then a 1 s tick at 100 tok/s + a 9 s tick at 10 tok/s -> (100+90)/10 = 19.0
-    ctrl.decide(healthy(4, successes=2, tok_s=50.0, tick_s=2.0), 4)
-    ctrl.decide(healthy(4, successes=2, tok_s=100.0, tick_s=1.0), 4)
-    ctrl.decide(healthy(4, successes=2, tok_s=10.0, tick_s=9.0), 4)
+    ctrl.decide(healthy(6, successes=2, tok_s=50.0, tick_s=2.0), 6)
+    ctrl.decide(healthy(6, successes=2, tok_s=100.0, tick_s=1.0), 6)
+    ctrl.decide(healthy(6, successes=2, tok_s=10.0, tick_s=9.0), 6)
     assert isinstance(ctrl.state.phase, Trial)
     assert ctrl.state.phase.ref.tok_s == pytest.approx(19.0)
     assert ctrl.state.phase.ref.rows_s == pytest.approx(4.0 / 10.0)
@@ -1281,6 +1281,17 @@ def test_wire_occupancy_and_clean_completions_gate_widening_and_judgment():
     t_ret, r_ret = drive(c_ret, 32, [healthy(32, tok_s=1300.0, clean_successes=0, latency_s=1.0)] * 6)
     assert "revert" in r_ret and t_ret[-1] == 16, (t_ret, r_ret)
 
+    #     +8% gain BEFORE settled_by() holds hold:ack (waits for latency to settle so transient
+    #     noise cannot early-keep pure queueing), whereas +15% early-keeps immediately.
+    c_early = Auto(initial=16, max_limit=64, seed=0)
+    lim = open_trial(c_early, 16, healthy(16, tok_s=1000.0, latency_s=5.0))
+    assert lim == 32  # settled_by = opened + 2 * 5.0 * 2 = opened + 20 s
+    _, r_early = drive(c_early, 32, [healthy(32, tok_s=1080.0, latency_s=5.0)] * 3)
+    assert r_early == ["hold:ack", "hold:ack", "hold:ack"], r_early
+    # Once latency finishes climbing to 9.5 s (>= 1.85 * 5.0) by settled_by, it reverts!
+    t_fin, r_fin = drive(c_early, 32, [healthy(32, tok_s=1080.0, latency_s=9.5)] * 8)
+    assert "revert" in r_fin and t_fin[r_fin.index("revert")] == 16, (t_fin, r_fin)
+
     # (d) Down-trim slope protection: a small 0.875x trim (32 -> 28) keeps a genuinely flat
     #     curve (ratio=1.0) but reverts a -4.0% drop (0.960 < 1 - 0.125*0.25 = 0.96875, even
     #     though 0.960 > 1/1.05 = 0.9524).
@@ -1291,3 +1302,35 @@ def test_wire_occupancy_and_clean_completions_gate_widening_and_judgment():
         assert traj[-1] == 28 and reasons[-1] == "trial:down", (traj, reasons)
         t_d, r_d = drive(c_down, 28, [healthy(28, tok_s=trial_tok, latency_s=0.9)] * 6)
         assert want_reason in r_d and t_d[r_d.index(want_reason)] == want_lim, (trial_tok, t_d, r_d)
+
+
+def test_distant_ceiling_release_does_not_reset_search_schedule():
+    """Releasing a far-away historical ceiling (e.g. ceiling=512 while running steadily at 128)
+    leaves Steady move/backoff untouched so Auto does not immediately re-probe into a timeout
+    cliff; releasing a pinned ceiling (limit >= _below(_below(ceiling))) resets move=0/backoff<=2."""
+    from dataclasses import replace
+
+    from saturate.controller import Ceiling
+
+    ctrl_far = Auto(initial=128, max_limit=512, seed=0)
+    saved = Steady(waits=1, backoff=8, move=4)
+    ctrl_far.state = replace(
+        ctrl_far.state,
+        clock=BP_CEILING_RELEASE_S,
+        phase=saved,
+        ceiling=Ceiling(limit=512, met=0.0),
+    )
+    ctrl_far.decide(healthy(128, successes=128, tok_s=12800.0), 128)
+    assert ctrl_far.state.ceiling is None and ctrl_far.state.seen_ceiling == Ceiling(512, 0.0, False)
+    assert ctrl_far.state.phase == saved
+
+    ctrl_pin = Auto(initial=60, max_limit=512, seed=0)
+    ctrl_pin.state = replace(
+        ctrl_pin.state,
+        clock=BP_CEILING_RELEASE_S,
+        phase=Steady(waits=1, backoff=8, move=4),
+        ceiling=Ceiling(limit=69, met=0.0),
+    )
+    ctrl_pin.decide(healthy(60, successes=60, tok_s=6000.0), 60)
+    assert ctrl_pin.state.ceiling is None and isinstance(ctrl_pin.state.phase, Steady)
+    assert ctrl_pin.state.phase.move == 0 and ctrl_pin.state.phase.backoff == 2

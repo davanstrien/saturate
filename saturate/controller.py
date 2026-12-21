@@ -261,12 +261,12 @@ class Auto:
     """Knee-seeking hill-climbing concurrency controller.
 
     Measures dt-weighted throughput (completion tok/s -> prompt tok/s -> rows/s), tries
-    multiplicative moves from `MOVES` (`2.0, 4.0, 0.5, 0.75, 1.5, 1.25, 0.875`), gates widening
+    multiplicative moves from `MOVES` (`2.0, 4.0, 0.5, 1.5, 0.75, 1.25, 0.875`), gates widening
     on wire occupancy, clean completions, and latency efficiency (requiring a stronger gain when
     widening inflates latency nearly linearly), and cuts on backpressure or p90-scaled stalls.
     """
 
-    MOVES: tuple[float, ...] = (2.0, 4.0, 0.5, 0.75, 1.5, 1.25, 0.875)
+    MOVES: tuple[float, ...] = (2.0, 4.0, 0.5, 1.5, 0.75, 1.25, 0.875)
     MAX_BACKOFF = 32
     JITTER_TICKS = 4
     EFFICIENCY_SLOPE = 0.85  # excess-latency slope threshold (1.0 + 0.85 * (widen - 1.0))
@@ -389,17 +389,15 @@ class Auto:
         return new, reason, self.settle(state, obs, Steady() if not in_trial else then)
 
     def evidence(self, state: State, limit: int) -> Reading | None:
-        """dt-weighted mean throughput over post-sample-0 ticks once `limit` post-sample-0
-        completions and at least two samples are in (sample 0 describes the old window / cold
-        start). Requires completions within the most recent MAX_SAMPLES ticks so a stale burst
-        cannot qualify a silent window."""
-        if len(state.samples) < 2:
-            return None
-        used = state.samples[1:]
-        if sum(x.completions for x in used) < limit:
+        """dt-weighted mean throughput over post-sample-0 ticks once `limit` completions and at
+        least two samples are in (sample 0 describes the old window / cold start). Requires
+        completions within the most recent MAX_SAMPLES ticks so a stale burst cannot qualify a
+        silent window."""
+        if len(state.samples) < 2 or sum(x.completions for x in state.samples) < limit:
             return None
         if not any(x.completions for x in state.samples[-MAX_SAMPLES:]):
             return None
+        used = state.samples[1:]
         total_dt = sum(x.dt_s for x in used)
         if total_dt <= 0:
             return None
@@ -417,14 +415,14 @@ class Auto:
 
 
 def _keep_samples(samples: tuple[Sample, ...], limit: int) -> tuple[Sample, ...]:
-    """Keep at least MAX_SAMPLES recent ticks, and enough ticks so post-sample-0 completions
-    hold `limit` (capped at MAX_EVIDENCE_TICKS) so slow requests do not starve evidence()."""
+    """Keep at least MAX_SAMPLES recent ticks, and enough ticks to hold `limit` completions
+    (capped at MAX_EVIDENCE_TICKS) so slow requests do not starve evidence()."""
     if len(samples) <= MAX_SAMPLES:
         return samples
     start = max(0, len(samples) - MAX_EVIDENCE_TICKS)
-    total = sum(x.completions for x in samples[start + 1 :])
-    while len(samples) - start > MAX_SAMPLES and total - samples[start + 1].completions >= limit:
-        total -= samples[start + 1].completions
+    total = sum(x.completions for x in samples[start:])
+    while len(samples) - start > MAX_SAMPLES and total - samples[start].completions >= limit:
+        total -= samples[start].completions
         start += 1
     return samples[start:]
 
@@ -439,29 +437,25 @@ def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> tuple[State, boo
     p90 = obs_p90 if obs_p90 is not None else state.latency_p90_s
     state = replace(state, clock=state.clock + tick, latency_s=p50, latency_p90_s=p90)
     if state.ceiling is not None and state.clock - state.ceiling.met >= BP_CEILING_RELEASE_S:
-        # Ceiling released after a full 300 s clean stretch: reset move to 0 (so the next trial
-        # probes upward past the released ceiling) and cap backoff at 2 without discarding any
-        # already-drawn jitter.
+        # Only reset move=0 / cap backoff when the window was actually pinned against the ceiling
+        # (e.g. hosted 429 wall that may have risen). Releasing a distant historical ceiling
+        # (e.g. ceiling=512 while running steadily at 128) must not re-fire a 2x/4x timeout probe.
         next_phase = state.phase
-        if isinstance(next_phase, Steady):
-            new_bo = min(next_phase.backoff, 2)
-            if next_phase.jitter is not None:
-                # Keep the active jitter draw and due eligibility (waits + 1 >= backoff).
+        if limit >= _below(_below(state.ceiling.limit)):
+            if isinstance(next_phase, Steady):
+                new_bo = min(next_phase.backoff, 2)
+                if next_phase.jitter is not None:
+                    next_phase = replace(
+                        next_phase, move=0, backoff=new_bo, waits=max(0, new_bo - 1), anchor=None
+                    )
+                else:
+                    next_phase = replace(next_phase, move=0, backoff=new_bo, waits=0, anchor=None)
+            elif isinstance(next_phase, Settling):
+                new_bo = min(next_phase.then.backoff, 2)
                 next_phase = replace(
                     next_phase,
-                    move=0,
-                    backoff=new_bo,
-                    waits=max(0, new_bo - 1),
-                    anchor=None,
+                    then=replace(next_phase.then, move=0, backoff=new_bo, waits=0, anchor=None),
                 )
-            else:
-                next_phase = replace(next_phase, move=0, backoff=new_bo, waits=0, anchor=None)
-        elif isinstance(next_phase, Settling):
-            new_bo = min(next_phase.then.backoff, 2)
-            next_phase = replace(
-                next_phase,
-                then=replace(next_phase.then, move=0, backoff=new_bo, waits=0, anchor=None),
-            )
         state = replace(
             state,
             phase=next_phase,
@@ -590,7 +584,10 @@ def _judge_trial(auto: Auto, state: State, obs: Obs, limit: int, row_full: bool)
 
     clean_total = sum(x.clean_completions for x in state.samples[1:]) if len(state.samples) >= 2 else 0
     has_clean = clean_total > 0
-    gain = up and has_clean and ratio is not None and ratio >= need
+    # Before settled_by(), queue latency hasn't finished climbing yet, so require the stronger
+    # EFFICIENCY_IMPROVE bar to early-keep (real ramps easily clear 1.10; noise on a flat server
+    # waits for settled_by() where lat_ratio is truthful).
+    gain = up and has_clean and ratio is not None and ratio >= max(need, auto.EFFICIENCY_IMPROVE)
     if ratio is None or not (settled or gain):
         return limit, "hold:ack", state
 

@@ -740,8 +740,9 @@ def test_fit_rejects_scalar_container_changes_in_either_direction(container):
     assert fit(container, pa.int64()) is None
 
 
-def test_fit_widens_fixed_size_items_inside_a_sorted_map():
-    from saturate.schema import fit, without_untyped
+def test_fit_widens_fixed_size_items_inside_a_sorted_map(tmp_path):
+    from saturate import ParquetSink, read_output
+    from saturate.schema import fit, is_untyped, without_untyped
 
     pair = pa.list_(pa.field("item", pa.int16(), nullable=False), 2)
     value = pa.map_(pa.string(), pa.field("value", pair, nullable=False), keys_sorted=True)
@@ -754,6 +755,23 @@ def test_fit_widens_fixed_size_items_inside_a_sorted_map():
     assert fit(pa.map_(pa.string(), pair), pin) is None  # unsorted keys
     assert fit(pa.map_(pa.large_string(), pair, keys_sorted=True), pin) is None
     assert fit(pa.map_(pa.string(), pa.list_(pa.int16(), 3), keys_sorted=True), pin) is None
+
+    # Null-only fixed_size_list / map are untyped and never pin a null child in dynamic mode.
+    null_fsl = pa.list_(pa.null(), 2)
+    null_map = pa.map_(pa.string(), pa.null())
+    assert is_untyped(null_fsl) and is_untyped(null_map)
+    for fn in (False, True):
+        assert without_untyped(null_fsl, force_nullable=fn) is None
+        assert without_untyped(null_map, force_nullable=fn) is None
+
+    sink = ParquetSink(tmp_path / "null_map_pin", flush_every=1)
+    r1 = {"id": "a", "v": pa.scalar([("x", None)], type=null_map), "error": None}
+    sink.probe(r1)
+    sink.append(r1)
+    r2 = {"id": "b", "v": pa.scalar([("x", 1)], type=pa.map_(pa.string(), pa.int64())), "error": None}
+    sink.probe(r2)
+    sink.append(r2)
+    assert dict(read_output(tmp_path / "null_map_pin"))["b"]["v"] == [("x", 1)]
 
 
 def test_pinned_schema_is_read_back_on_resume(tmp_path):

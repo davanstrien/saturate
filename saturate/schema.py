@@ -66,12 +66,15 @@ def _unwrap_type(arrow_type: pa.DataType) -> pa.DataType:
 
 
 def is_untyped(arrow_type: pa.DataType) -> bool:
-    """A type with no typed leaf (null, list<null>, struct<>, ...): inferred from values that
-    carry no information, so it can never be a pin — a later real value must be free to set it."""
+    """A type with no typed leaf (null, list<null>, fixed_size_list<null>, map<K, null>,
+    struct<>, ...): inferred from values that carry no information, so it can never be a pin —
+    a later real value must be free to set it."""
     if pa.types.is_null(arrow_type):
         return True
-    if is_list(arrow_type):
+    if is_list(arrow_type) or pa.types.is_fixed_size_list(arrow_type):
         return is_untyped(arrow_type.value_type)
+    if pa.types.is_map(arrow_type):
+        return is_untyped(arrow_type.item_type)
     if pa.types.is_struct(arrow_type):
         return all(is_untyped(field.type) for field in arrow_type)
     return False
@@ -104,21 +107,22 @@ def without_untyped(arrow_type: pa.DataType, *, force_nullable: bool = False) ->
             if (typed := without_untyped(f.type, force_nullable=force_nullable)) is not None
         ]
         return pa.struct(fields) if fields else None
-    if force_nullable and pa.types.is_fixed_size_list(arrow_type):
-        item = without_untyped(arrow_type.value_type, force_nullable=True)
+    if pa.types.is_fixed_size_list(arrow_type):
+        item = without_untyped(arrow_type.value_type, force_nullable=force_nullable)
         if item is None:
-            return arrow_type
+            return None
         return pa.list_(
-            _field_with_type(arrow_type.value_field, item, force_nullable=True), arrow_type.list_size
+            _field_with_type(arrow_type.value_field, item, force_nullable=force_nullable),
+            arrow_type.list_size,
         )
-    if force_nullable and pa.types.is_map(arrow_type):
-        item = without_untyped(arrow_type.item_type, force_nullable=True)
+    if pa.types.is_map(arrow_type):
+        item = without_untyped(arrow_type.item_type, force_nullable=force_nullable)
         if item is None:
-            return arrow_type
+            return None
         # Arrow requires map keys to stay non-nullable; normalize only the item field.
         return pa.map_(
             arrow_type.key_field,
-            _field_with_type(arrow_type.item_field, item, force_nullable=True),
+            _field_with_type(arrow_type.item_field, item, force_nullable=force_nullable),
             keys_sorted=arrow_type.keys_sorted,
         )
     return arrow_type

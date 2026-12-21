@@ -1740,6 +1740,7 @@ class ParquetSink:
             return
 
         committed = False
+        ops: list[Any] = []
         try:
             for i in range(attempts):
                 if i:
@@ -1772,14 +1773,51 @@ class ParquetSink:
                 except Exception as inv_err:
                     log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
             raise
-        pending.part_written = pending.part_name is not None
-        pending.manifest_written = pending.manifest_name is not None
+        # huggingface_hub silently skips CommitOperationAdd entries matched by repo .gitignore
+        # while still returning normally from create_commit(): acknowledge only actually committed
+        # components and fail loudly if any authoritative part or error file was omitted.
+        ignored_keys = {op.path_in_repo for op in ops if getattr(op, "_should_ignore", False)}
+        if pending.part_name is not None and not pending.part_written:
+            if _repo_key(pending.part_name) not in ignored_keys:
+                pending.part_written = True
+        if pending.manifest_name is not None and not pending.manifest_written:
+            man_key = _repo_key(f"{MANIFEST_DIR}/{pending.manifest_name}")
+            if man_key not in ignored_keys:
+                pending.manifest_written = True
+            else:
+                log.warning(
+                    f"manifest {man_key!r} was ignored by {repo_id}'s .gitignore; "
+                    "resuming will fall back to scanning parts"
+                )
         for chunk in pending.error_chunks:
-            chunk.written = True
+            if not chunk.written:
+                if _repo_key(f"{ERRORS_DIR}/{chunk.name}") not in ignored_keys:
+                    chunk.written = True
         try:
             self._invalidate_hf_cache(pending)
         except Exception as inv_err:
             log.warning(f"cache invalidation after dataset flush failed (non-fatal): {inv_err}")
+        ignored_authoritative = [k for k in (*part_keys, *err_keys) if k in ignored_keys]
+        if ignored_authoritative:
+            raise RuntimeError(
+                f"dataset repo {repo_id!r} ignored authoritative saturate output file(s) via "
+                f".gitignore: {ignored_authoritative}; update .gitignore or write to a fresh repo/bucket"
+            )
+
+    @staticmethod
+    def _write_all(handle: Any, data: bytes) -> None:
+        """Write every byte of `data` to `handle`, looping on partial writes and raising OSError
+        if the handle makes no progress or reports an invalid byte count."""
+        written = 0
+        total = len(data)
+        while written < total:
+            chunk = data if written == 0 else data[written:]
+            n = handle.write(chunk)
+            if n is None:
+                return  # non-standard handle returning None on full write
+            if isinstance(n, bool) or not isinstance(n, int) or n <= 0 or n > total - written:
+                raise OSError(f"short write: wrote {n!r} bytes with {total - written} remaining")
+            written += n
 
     def _write(self, path: str, data: bytes, attempts: int = 4) -> None:
         """Write one file atomically (local temp + os.replace) or directly (remote object stores).
@@ -1793,14 +1831,14 @@ class ParquetSink:
                     tmp = f"{parent}/{tmp_name}" if parent else tmp_name
                     try:
                         with self.fs.open(tmp, "wb") as f:
-                            f.write(data)
+                            self._write_all(f, data)
                         os.replace(tmp, path)
                     finally:
                         if self.fs.exists(tmp):
                             self.fs.rm(tmp)
                 else:  # remote object stores publish a file only when it is closed
                     with self.fs.open(path, "wb") as f:
-                        f.write(data)
+                        self._write_all(f, data)
                 return
             except BaseException as e:
                 if not self._local:
@@ -1898,8 +1936,14 @@ class ParquetSink:
                 return cast, demoted
 
     def begin_run(self, shard: Shard) -> None:
-        """A new run on this shard: its telemetry lands in a new file (a crashed run's partial
-        trajectory is kept; the marker alone cannot end a run that never returned)."""
+        """A new run on this shard: refuses reuse while unpublished buffered/pending rows remain
+        from an earlier failed flush (preventing duplicate admission after resume scan), and
+        starts a fresh telemetry file."""
+        if self._pending is not None or self._buf:
+            raise RuntimeError(
+                "cannot start a new run on a ParquetSink with unpublished buffered or pending rows "
+                "from an earlier failed flush — call sink.flush() to resolve them, or use a fresh ParquetSink"
+            )
         self._telemetry_names.pop(shard[0], None)
 
     def write_marker(self, shard: Shard) -> None:

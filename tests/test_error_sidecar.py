@@ -598,7 +598,25 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
     assert len(capped_surr.encode("utf-8", "surrogatepass")) <= MAX_ERROR_BYTES
     assert capped_surr.startswith("bad: \ud800\x00line1\nline2\r\udfff")
 
-    # (b) Upstream cap inside pipeline/pump protects writer queue and error sidecar.
+    # (b) Upstream cap inside pipeline/through protects Done.error BEFORE reaching sink.
+    async def check_done_error():
+        from saturate import AdaptiveClient, through
+
+        with StubServer() as stub:
+            async with AdaptiveClient(stub.endpoint, window=Fixed(1), signal_source="none") as client:
+                async with through(
+                    client,
+                    [("long-err-row", {"id": "long-err-row"})],
+                    lambda r: {"model": "stub", "messages": [{"role": "user", "content": "hi"}]},
+                    lambda r, b: (_ for _ in ()).throw(ValueError("E" * 30_000)),
+                    fail_fast=0,
+                ) as results:
+                    return [d async for d in results]
+
+    (done_item,) = asyncio.run(check_done_error())
+    assert done_item.error is not None and len(done_item.error.encode("utf-8")) <= MAX_ERROR_BYTES
+    assert done_item.error.startswith("client: ValueError: ") and done_item.error.endswith("... [truncated]")
+
     out_up = tmp_path / "upstream_cap"
     with StubServer() as stub:
         stats = pump(
@@ -1605,3 +1623,205 @@ def test_error_append_order_and_chronological_mixed_history(tmp_path):
     )
     assert list(read_errors(mix, unresolved_only=False)) == [("x", "t100"), ("x", "t200"), ("x", "t300")]
     assert dict(read_errors(mix)) == {"x": "t300"}
+
+
+def test_hf_dataset_commit_fails_when_gitignore_omits_authoritative_error_file(monkeypatch):
+    """P0: huggingface_hub marks .gitignore-matched CommitOperationAdd ops `_should_ignore=True`
+    and still returns normally from create_commit(). ParquetSink must fail without clearing
+    _pending or advancing rows_written, acknowledge only committed components, and upload ONLY
+    the omitted error file on retry once .gitignore is fixed."""
+    import huggingface_hub
+
+    committed_batches: list[list[str]] = []
+    ignore_jsonl = {"on": True}
+
+    class GitignoreDsApi:
+        def create_repo(self, repo, **kw):
+            pass
+
+        def create_commit(self, *, operations, **kw):
+            committed_batches.append([op.path_in_repo for op in operations])
+            for op in operations:
+                if ignore_jsonl["on"] and op.path_in_repo.endswith(".jsonl"):
+                    op._should_ignore = True
+                else:
+                    op._should_ignore = False
+                op._is_committed = True  # matches huggingface_hub hf_api.py:5307
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", GitignoreDsApi)
+    sink = ParquetSink("hf://datasets/owner/ds/data", flush_every=2)
+    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+    monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: None)
+
+    sink.append({"id": "ok1", "v": 1})
+    with pytest.raises(RuntimeError, match=r"ignored authoritative saturate output file"):
+        sink.append({"id": "err1", "error": "http 422"})
+    # Failed fast (no 4x retry loop), pending preserved, rows_written NOT advanced!
+    assert len(committed_batches) == 1 and len(committed_batches[0]) == 3
+    assert sink._pending is not None and sink.rows_written == 0
+    assert sink._pending.part_written is True and sink._pending.manifest_written is True
+    assert all(not c.written for c in sink._pending.error_chunks)
+
+    # Once .gitignore is fixed, retrying flush() uploads ONLY the missing error JSONL!
+    ignore_jsonl["on"] = False
+    sink.flush()
+    assert len(committed_batches) == 2
+    assert len(committed_batches[1]) == 1 and committed_batches[1][0].endswith(".jsonl")
+    assert sink._pending is None and sink.rows_written == 2
+
+
+def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp_path, monkeypatch):
+    """P1: Reusing a ParquetSink with unpublished _pending rows from a failed flush must raise
+    in begin_run() BEFORE skip_done() can re-admit those IDs and produce duplicate Parquet rows;
+    once flush() resolves _pending, a subsequent pump() cleanly skips them."""
+    out = tmp_path / "reuse_failed"
+    sink = ParquetSink(out, flush_every=2)
+    real_write = sink._write
+    fail_writes = {"on": True}
+
+    def flaky_write(path: str, data: bytes, attempts: int = 4) -> None:
+        if fail_writes["on"] and ERRORS_DIR in path:
+            raise OSError("transient disk error")
+        real_write(path, data, attempts=attempts)
+
+    monkeypatch.setattr(sink, "_write", flaky_write)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    rows_in = [{"id": "s1", "text": "a"}, {"id": "e1", "text": "b"}]
+
+    def parse_fn(row, body):
+        if row["id"] == "e1":
+            raise ValueError("bad row")
+        return {"v": row["text"]}
+
+    with StubServer() as stub:
+        with pytest.raises(OSError, match="transient disk error"):
+            pump(
+                rows_in,
+                lambda r: {"model": "stub", "messages": [{"role": "user", "content": r["text"]}]},
+                parse_fn,
+                endpoint=stub.endpoint,
+                output=sink,
+                window=Fixed(2),
+                id_key="id",
+                fail_fast=0,
+                signal_source="none",
+            )
+        assert sink._pending is not None
+
+        # Storage recovers, but reusing the unresolved sink directly in pump() MUST fail fast!
+        fail_writes["on"] = False
+        with pytest.raises(RuntimeError, match="unpublished buffered or pending rows"):
+            pump(
+                rows_in,
+                lambda r: {"model": "stub", "messages": [{"role": "user", "content": r["text"]}]},
+                parse_fn,
+                endpoint=stub.endpoint,
+                output=sink,
+                window=Fixed(2),
+                id_key="id",
+                fail_fast=0,
+                signal_source="none",
+            )
+
+        # Resolving _pending via flush() then re-running pump() produces ZERO duplicate rows!
+        sink.flush()
+        assert sink._pending is None
+        stats2 = pump(
+            rows_in,
+            lambda r: {"model": "stub", "messages": [{"role": "user", "content": r["text"]}]},
+            parse_fn,
+            endpoint=stub.endpoint,
+            output=sink,
+            window=Fixed(2),
+            id_key="id",
+            fail_fast=0,
+            signal_source="none",
+        )
+    assert stats2.rows_done_prior == 2 and stats2.rows_processed == 0
+    raw_rows = pq.read_table(out).to_pylist()
+    assert raw_rows == [{"id": "s1", "v": "a"}]  # strictly no duplicate s1!
+    assert dict(read_errors(out)) == {"e1": "client: ValueError: bad row"}
+
+
+def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(tmp_path, monkeypatch):
+    """P1: _write_all completes partial byte writes cleanly, and raises OSError on a stalled
+    0-byte short write without marking the error chunk written or losing pending keys."""
+    # (a) Partial-progress writer (writes 7 bytes per call) lands an intact, readable JSONL file.
+    out_partial = tmp_path / "partial_ok"
+    sink_p = ParquetSink(out_partial, flush_every=1)
+    real_open = sink_p.fs.open
+
+    class PartialHandle:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def write(self, data: bytes) -> int:
+            chunk = data[:7]
+            self._inner.write(chunk)
+            return len(chunk)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(
+        sink_p.fs,
+        "open",
+        lambda path, mode="rb", **kw: (
+            PartialHandle(real_open(path, mode, **kw)) if "w" in mode else real_open(path, mode, **kw)
+        ),
+    )
+    sink_p.append({"id": "p1", "error": "partial-write-handled"})
+    assert dict(read_errors(out_partial)) == {"p1": "partial-write-handled"}
+
+    # (b) Stalled short writer (writes 5 bytes then returns 0) fails flush, cleans temp/remote
+    # file, preserves exact pending error key & payload, and succeeds intact once fixed.
+    out_stall = tmp_path / "short_stall"
+    sink_s = ParquetSink(out_stall, flush_every=1)
+    real_open_s = sink_s.fs.open
+    stall_mode = {"on": True}
+    seen_paths: list[str] = []
+
+    class StallingHandle:
+        def __init__(self, inner):
+            self._inner = inner
+            self._calls = 0
+
+        def write(self, data: bytes) -> int:
+            self._calls += 1
+            if self._calls == 1:
+                self._inner.write(data[:5])
+                return 5
+            return 0  # stalled short write!
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    def wrapped_open(path, mode="rb", **kw):
+        if "w" in mode:
+            seen_paths.append(str(path))
+            if stall_mode["on"]:
+                return StallingHandle(real_open_s(path, mode, **kw))
+        return real_open_s(path, mode, **kw)
+
+    monkeypatch.setattr(sink_s.fs, "open", wrapped_open)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    with pytest.raises(OSError, match="short write"):
+        sink_s.append({"id": "s1", "error": "must-not-truncate"})
+    assert sink_s._pending is not None and not sink_s._pending.error_chunks[0].written
+    expected_name = sink_s._pending.error_chunks[0].name
+    assert list((out_stall / ERRORS_DIR).glob("err-*.jsonl")) == []  # temp file cleaned, nothing truncated
+
+    # Recovery writes under the exact same key and reads back cleanly!
+    stall_mode["on"] = False
+    sink_s.flush()
+    assert sink_s._pending is None
+    (landed,) = list((out_stall / ERRORS_DIR).glob("err-*.jsonl"))
+    assert landed.name == expected_name
+    assert dict(read_errors(out_stall)) == {"s1": "must-not-truncate"}

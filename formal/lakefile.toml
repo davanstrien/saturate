@@ -1,0 +1,6 @@
+name = "Saturate"
+version = "0.1.0"
+defaultTargets = ["Saturate"]
+
+[[lean_lib]]
+name = "Saturate"

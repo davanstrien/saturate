@@ -47,6 +47,7 @@ exclude = [
     "/uv.lock",
     "/.github",
     "/spikes",
+    "/formal",
     "/docs/history",
     "/.hypothesis",
     ".DS_Store",

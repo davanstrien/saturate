@@ -457,9 +457,10 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
 
     def ticking_monotonic() -> float:
         nonlocal now
-        # Leaves 3 ms after attempt 0 so pre-gate and t0 checks pass, then post-gate rem crosses 1.0 s.
-        if client.posts == 1:
-            now += 0.001
+        # Once gate #2 admits the retry, each monotonic read ticks 4 ms so remaining (3 ms)
+        # crosses 0 between admission and _send()'s post-gate dispatch check.
+        if breaker.gates >= 2:
+            now += 0.004
         return now
 
     class _PacedClient:
@@ -469,8 +470,8 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
         async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
             nonlocal now
             self.posts += 1
-            now += 0.997  # leaves 3 ms of the 1.0 s budget; 4 ms Retry-After exceeds remaining
-            return _Resp(429, {"retry-after": "0.004"})
+            now += 0.996  # leaves 4 ms of the 1.0 s budget; 1 ms Retry-After leaves 3 ms so gate #2 runs!
+            return _Resp(429, {"retry-after": "0.001"})
 
     client = _PacedClient()
     monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=ticking_monotonic, time=time.time))
@@ -485,7 +486,7 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
         )
     )
     assert resp is None and fail is not None
-    assert breaker.gates == 1  # remaining budget exhausted before gate 2 without faking a timeout
+    assert breaker.gates == 2  # proves attempt 1 crossed pre-gate check and reached post-gate guard
     assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 1
     assert breaker.consecutive == 0  # no phantom breaker failure

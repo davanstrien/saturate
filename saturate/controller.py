@@ -271,6 +271,7 @@ class Auto:
     JITTER_TICKS = 4
     EFFICIENCY_SLOPE = 0.90  # excess-latency slope threshold (1.0 + 0.90 * (widen - 1.0))
     EFFICIENCY_IMPROVE = 1.12  # gain bar when widening inflates latency nearly 1:1 (pure queueing)
+    DOWN_LOSS_SLOPE = 0.25  # max throughput loss per unit of window trimmed (guards small trims)
     DEFAULT_INITIAL = 64
 
     def __init__(
@@ -593,7 +594,11 @@ def _judge_trial(auto: Auto, state: State, obs: Obs, limit: int, row_full: bool)
     if ratio is None or not (settled or gain):
         return limit, "hold:ack", state
 
-    kept = (has_clean and ratio >= need) if up else (ratio * auto.improve >= 1)
+    if up:
+        kept = has_clean and ratio >= need
+    else:
+        min_keep = max(1.0 / auto.improve, 1.0 - (1.0 - trial.widen) * auto.DOWN_LOSS_SLOPE)
+        kept = ratio >= min_keep
     if kept:
         steady = Steady() if up else Steady(move=trial.move, anchor=trial.ref)
         return limit, "hold:kept", replace(state, phase=steady, samples=())

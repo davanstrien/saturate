@@ -1281,3 +1281,14 @@ def test_wire_occupancy_and_clean_completions_gate_widening_and_judgment():
     lim = open_trial(c_ret, 16, healthy(16, tok_s=1000.0, latency_s=1.0))
     t_ret, r_ret = drive(c_ret, 32, [healthy(32, tok_s=1300.0, clean_successes=0, latency_s=1.0)] * 6)
     assert "revert" in r_ret and t_ret[-1] == 16, (t_ret, r_ret)
+
+    # (d) Down-trim slope protection: a small 0.875x trim (32 -> 28) keeps a genuinely flat
+    #     curve (ratio=1.0) but reverts a -4.0% drop (0.960 < 1 - 0.125*0.25 = 0.96875, even
+    #     though 0.960 > 1/1.05 = 0.9524).
+    for trial_tok, want_reason, want_lim in [(1000.0, "hold:kept", 28), (960.0, "revert", 32)]:
+        c_down = Auto(initial=32, min_limit=2, max_limit=64, seed=0)
+        c_down.state = replace(c_down.state, phase=Steady(move=6))  # MOVES[6] == 0.875
+        traj, reasons = drive(c_down, 32, [healthy(32, tok_s=1000.0, latency_s=1.0)] * 2)
+        assert traj[-1] == 28 and reasons[-1] == "trial:down", (traj, reasons)
+        t_d, r_d = drive(c_down, 28, [healthy(28, tok_s=trial_tok, latency_s=0.9)] * 6)
+        assert want_reason in r_d and t_d[r_d.index(want_reason)] == want_lim, (trial_tok, t_d, r_d)

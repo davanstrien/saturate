@@ -37,7 +37,7 @@ rows ──▶│        saturate.pump()         │─────▶│   Parq
 ```
 
 `to_request` builds the request. `parse` returns your output fields. Raise an exception
-for an invalid response. `saturate` supplies `id` and `error`.
+for an invalid response. `saturate` supplies `id` (and writes failures to `__saturate/errors/`).
 
 The endpoint is anything that speaks the OpenAI HTTP API — vLLM, SGLang, llama.cpp,
 TEI, an Inference Endpoint, a colleague's server. The library can boot a server for you
@@ -56,13 +56,14 @@ source (any iterable / dataset_rows / bucket_rows)
   → admission: wait for a window slot                core.py (AdaptiveLimiter)
   → HTTP POST (+retry ladder, circuit breaker)       transport.py, http.py
   → parse(row, response) → output dict               pipeline.py
-  → writer thread: buffered append → parquet part    writer.py, sink.py
-      + manifest sidecar (flush_every rows, flush_bytes, or the flush age)
+  → writer thread: buffered append → success parquet part   writer.py, sink.py
+      + [id] manifest + __saturate/errors/*.jsonl (flush_every rows, flush_bytes, or flush age)
 ```
 
-Failures become durable *error rows* (never gaps); a re-run skips done ids exactly and
-can retry errored ones (`retry_errors=True`). A later success record for a previously
-errored id is called healing; readers let the success win.
+Failures become durable records in `__saturate/errors/*.jsonl` (never gaps, never polluting
+`part-*.parquet`); a re-run skips done ids exactly and can retry errored ones
+(`retry_errors=True`). A later success for a previously errored id is called healing:
+`read_output()` returns successes only and `read_errors()` omits healed ids by default.
 
 ## How it is currently implemented
 
@@ -79,7 +80,7 @@ errored id is called healing; readers let the success win.
 | `writer.py` | `drain()`: finished rows to the sink on one writer thread; re-exports `SinkHooks`/`sink_hooks()` |
 | `source.py` | `stream` (lazy normalize, content-hash ids), `skip_done` (anti-join + dedup), `shard_of` / `shard_select` (fan-out by a hash of the id), `prepare_ahead` |
 | `sources.py` | HF-native inputs (`[hf]` extra, lazy): `dataset_rows` (streaming Hub datasets), `bucket_rows` (raw objects by fsspec glob, bounded prefetch) |
-| `sink.py` | `Sink` / `Resumable` protocols, `sink_hooks()`, `ParquetSink` (full contract), `read_output`; re-exports `FileSink` |
+| `sink.py` | `Sink` / `Resumable` protocols, `sink_hooks()`, `ParquetSink` (full contract), `read_output`, `read_errors`; re-exports `FileSink` |
 | `file_sink.py` | `FileSink`: strict `str` (UTF-8) or `bytes`/`bytearray`/`memoryview` one-file-per-row local sink |
 | `schema.py` | type rules for `ParquetSink`'s pinned schema |
 | `engine.py` | optional server lifecycle: boot templates, readiness gate, process-group kill |
@@ -111,6 +112,14 @@ Terms used below:
 - **delivered throughput** — tokens/sec actually completed this tick; the primary
   signal. Gauges speed decisions up; throughput decides them.
 
+- **admitted vs active work** — `AdaptiveLimiter` tracks both admitted slots (`inflight`) and
+  active on-wire HTTP POSTs (`active`, `oldest_active_s`, `active_retries`). A row sleeping on a
+  paced `429 Retry-After`, retry backoff, or `_EngineBudget` wait holds an admitted slot without
+  being active on the wire. A tick is treated as **parked** when wire activity is tracked,
+  nothing completed this tick, and either zero attempts are on the wire (`active == 0`) or every
+  active attempt is a brief retry probe started during this tick (`active_retries >= active` and
+  `oldest_active_s < tick`). Any active fresh first attempt keeps the tick unparked.
+
 **The search is a hill climber.** Holding a window, `Auto` measures its throughput (tokens/s,
 or rows/s when tokens are absent or explicit 0; `tok_s` is compared only when both readings
 have positive token throughput). Then it tries one move, a *trial*: the window
@@ -126,7 +135,9 @@ factor, and doubles the wait before the next trial (1, 2, 4 … 32 evidence wind
 is retried rarely but never given up on. The ×4 move crosses a flat stretch that a doubling
 cannot see past (SGLang's from 32 to 64); ×⅞ trims a window that overshot the engine's cap.
 The same search runs with or without gauges: gauges feed the cuts below, and no trial opens
-while the engine's queue stands at or above the band's low end.
+while the engine's queue stands at or above the band's low end. Parked ticks do not append
+zero-throughput samples, do not advance trial ticks or open-age, and do not open or judge trials
+on stale evidence (without calling `note_pause()`, which remains reserved for breaker outages).
 
 Per tick, the first rule that applies wins and names itself as the tick's `reason` (telemetry
 §6); `Stats.cut_reasons` counts the `cut:*` ones. Each rule is a sans-IO function
@@ -141,13 +152,15 @@ flowchart TD
     BP -- yes --> CUT[halve, or step under\na known ceiling]
     BP -- no --> KV{KV high AND hit rate low\nAND a preemption, if counted?}
     KV -- yes --> CUT
-    KV -- no --> ST{window full, nothing\ncompleting past patience?}
+    KV -- no --> ST{window full, active POST\nsilent past patience?}
     ST -- yes --> CUT
     ST -- no --> IB{source slower\nthan engine?}
     IB -- yes --> HOLD
     IB -- no --> HI{queue above band?}
     HI -- yes --> DOWN[step down by\nthe excess queue]
-    HI -- no --> TR{trial open?}
+    HI -- no --> PK{all admitted rows parked\nin quota/retry sleeps?}
+    PK -- yes --> HOLD
+    PK -- no --> TR{trial open?}
     TR -- yes --> J[judge when gain shows\nor settled: keep or revert]
     TR -- no --> U{window ≥80% used\nand queue below band?}
     U -- no --> HOLD
@@ -156,12 +169,13 @@ flowchart TD
 
 | reason | when | action |
 |---|---|---|
-| `hold:cooldown` | after a cut or revert: at least max(2 ticks, the last latency) (3 ticks when unknown), and longer while the oldest request in flight predates the change (draining capped at the stall patience) | hold; the old window's completions are not evidence |
+| `hold:cooldown` | after a cut or revert: at least max(2 ticks, the last latency) (3 ticks when unknown), and longer while the oldest active on-wire POST (`oldest_active_s`, falling back to `oldest_s` when untracked) predates the change (draining capped at the stall patience) | hold; the old window's completions are not evidence |
 | `cut:bp` | backpressure (429 without `Retry-After`, 408, timeouts/transport failures, 5xx; a `Retry-After` 429 is waited out, never cut; a `Retry-After` on 408/5xx is waited out while still counting as pressure) on at least `bp_frac` of this tick's outcomes | halve and remember the window as a ceiling (growth stops ⅛ under it); at a ceiling met before, step under it instead — unless the previous cut already stepped below a ceiling while holding and backpressure continues, in which case halve (capacity dropped). A ceiling is released after 300 s, because a provider's limit can rise; the first move past a released ceiling goes at most ⅛ past it |
 | `cut:kv` | KV ≥ 0.9 AND prefix-hit rate < 0.5 or absent (no evidence of reuse this tick) AND, when this observation carries a preemption counter (vLLM; SGLang retractions), a preemption since the last reading (the first reading, or the first after a missing one, is a baseline; a counter that goes down counts as a preemption) | halve — a full cache without preemptions is a busy engine (a large model runs there); high KV with healthy hits is cache reuse |
-| `cut:stall` | window full and nothing completed for max(3 ticks, 3× latency), after at least one completion has arrived since the last change or run start (`stall_armed`); once per episode | halve — a wedged engine reads as an empty queue because nothing new is admitted (a cold-start hang before any completion is left to request timeouts) |
+| `cut:stall` | window full, not a parked tick, and nothing completed for max(`stall_ticks` × tick [default 3 ticks], 3× latency) (with `oldest_active_s >= patience` when wire activity is tracked), after at least one completion has arrived since run start or after the last cut finished draining (`stall_armed`; completions during settling do not arm it, and a trial revert preserves `stall_armed`); once per episode | halve — a wedged engine reads as an empty queue because nothing new is admitted (paced `429 Retry-After` sleeps never trip stall; a cold-start hang before any completion is left to request timeouts) |
 | `hold:input_bound` | the source, not the engine, starves admission | hold; starved ticks are not evidence |
 | `cut:queue` | queue above band (not before the first completion ever) | step down by the excess queue: at least `step`, at most half the window |
+| `hold` (parked) | wire activity is tracked, nothing completed this tick, and either zero attempts are on the wire (`active == 0`) or every active attempt is a brief retry probe started during this tick (`active_retries >= active` and `oldest_active_s < tick`; any active fresh first attempt keeps the tick unparked) | hold window and search state; freeze samples and trial age without opening/judging trials or calling `note_pause()` |
 | `hold:kept` / `revert` | a trial's readings are in: kept on a gain (up) or no loss (down), else reverted | a kept move up restarts `MOVES`; a revert advances it and doubles the backoff |
 | `hold` | window under 80% used, or a queue at or above the band's low end | hold |
 | `hold:ack` | waiting for an evidence window (`limit` completions and two throughput samples), or for a trial to settle — and no trial opens on a zero-throughput reading or a silent tick | hold |
@@ -258,13 +272,14 @@ images live in host RAM.
 
 ### Invariants (tested)
 
-Error rows, not lost rows · exactly-once admission per id (across runs via
-manifest-first exact resume; within runs via dedup) · reserved columns `id`, `error`
-always win over parse output · `error` is always string-typed · schema-invalid
-responses are never marked success · the breaker can pause but never strand (waiters
-always released; an outage — or a window filled entirely by persistent 5xx-poison rows —
-that outlives `max_open_s` ends the run with `FatalTransportError` and unwritten in-flight
-rows) · stdout in agent mode is exactly one JSON line.
+Durable error sidecars, not lost rows · success-only `part-*.parquet` (no `error` column) ·
+idempotent pending-flush retries under stable keys (zero duplicate successes on partial flush
+failure) · no `read_output()`/resume split-brain · exactly-once admission per id (across runs
+via manifest-first exact resume; within runs via dedup) · reserved keys `id`, `error` always win
+over parse output · schema-invalid responses are never marked success · the breaker can pause
+but never strand (waiters always released; an outage — or a window filled entirely by persistent
+5xx-poison rows — that outlives `max_open_s` ends the run with `FatalTransportError` and
+unwritten in-flight rows) · stdout in agent mode is exactly one JSON line.
 
 ### Known bounds (documented, not hidden)
 

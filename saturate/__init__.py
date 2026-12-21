@@ -32,7 +32,16 @@ from saturate.engine import Engine, wait_for_health
 from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
 from saturate.signals import CEILING_FLAG
-from saturate.sink import ArrowSchemaLike, FileSink, ParquetSink, Shard, Sink, as_sink, read_output
+from saturate.sink import (
+    ArrowSchemaLike,
+    FileSink,
+    ParquetSink,
+    Shard,
+    Sink,
+    as_sink,
+    read_errors,
+    read_output,
+)
 from saturate.source import (
     check_shard,
     content_id,
@@ -84,6 +93,7 @@ __all__ = [
     "skip_done",
     "drain",
     "read_output",
+    "read_errors",
     "ArrowSchemaLike",
     "Sink",
     "sink_hooks",
@@ -292,7 +302,7 @@ def pump(
     parse: (row, body) -> output dict, parse(body) if only one required positional parameter
         is declared, or `ResponseParser(lambda row, resp: ...)` to receive the full `Response`
         (decoded body, case-insensitive headers, status_code). Return just your fields; pump
-        adds `id` and `error`.
+        supplies `id` (and reserves `id` and `error` for the sink protocol).
     endpoint: base URL of the OpenAI-compatible server, e.g. "http://host:8000/v1".
     output: output directory or URI (local, hf://, s3://...) or a sink object.
     window: Auto (default) adapts concurrency to the engine; Fixed(n) pins it.
@@ -350,13 +360,14 @@ def pump(
     schema: fixed Parquet schema for a path or URI (for a ParquetSink, pass it at construction).
         Accepts a `pyarrow.Schema` or any object exposing `.arrow_schema` (such as
         `datasets.Features`, preserving Arrow metadata). None infers types as fields appear.
-        Declare `id` and `error` as strings; `error` must allow nulls for successes, and all
-        your fields must allow nulls for failures. For example, if parse returns
+        Declare `id` as `pa.string()` alongside your output fields — do not include an `error`
+        column (`part-*.parquet` holds successes only, non-nullable user fields are allowed, and
+        failures land in `__saturate/errors/*.jsonl`). For example, if parse returns
         {"text": "hello"}, use:
 
             import pyarrow as pa
 
-            schema = pa.schema([("id", pa.string()), ("error", pa.string()), ("text", pa.string())])
+            schema = pa.schema([("id", pa.string()), ("text", pa.string())])
 
     prepare_workers: threads running `to_request` ahead of admission (0 = on the event loop).
         Use it when `to_request` does real work per row (image decode, PDF render, tokenising):
@@ -484,8 +495,8 @@ def _retry_hint(stats: Stats, sink: Sink) -> str | None:
         return None
     if isinstance(sink, ParquetSink):
         advice = (
-            "Failures are recorded as error rows; a plain re-run skips them. "
-            "Inspect the error column, fix the cause, then re-run with retry_errors=True."
+            "Failures are recorded in __saturate/errors/; a plain re-run skips them. "
+            "Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
         )
     elif isinstance(sink, FileSink):
         advice = "Failed rows leave no file. Fix the cause, then re-run the same command to retry them."
@@ -619,8 +630,7 @@ async def _pump(
         print(stats.to_json(), flush=True)  # data on stdout, one line
         hint = "re-run the same command to resume."
         if retry is not None:
-            issue = "error rows" if isinstance(sink, ParquetSink) else "errors"
-            hint = f"run finished with unresolved {issue}. {retry}"
+            hint = f"run finished with unresolved errors. {retry}"
         log.info(
             f"Hint: {hint} Resume matches by id alone. "
             "Use a new output directory if the prompt, model or input contract changes."

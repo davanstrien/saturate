@@ -245,12 +245,9 @@ def test_a_multipart_request_takes_one_unit():
 
 
 def _row_errors(output) -> list[str]:
-    import pyarrow.parquet as pq
+    from saturate import read_errors
 
-    errors = []
-    for path in sorted(output.rglob("ids-part-*.parquet")):
-        errors += [error for error in pq.read_table(path).column("error").to_pylist() if error]
-    return errors
+    return [err for _, err in read_errors(output)]
 
 
 def test_fake_tei_rejects_as_tei_does():

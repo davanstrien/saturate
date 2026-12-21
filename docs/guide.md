@@ -82,13 +82,68 @@ moving a local directory (`root=` does not apply to a callable `ids=`).
 
 ### Choosing the output path
 
-Parts stream incrementally to `hf://datasets/…` and `hf://buckets/…` alike (each flush lands part
-and manifest together — one batch upload on buckets, one commit on dataset repos; explicit
-`@revision` paths fall back to two separate fsspec writes, part then manifest, and any uncovered
-part is scanned on resume). Dataset repos
-are git-backed, so several shards flushing concurrently means commit contention, while buckets are
-object storage with no commit path. Rule of thumb: buckets while a multi-shard or high-throughput
-run is hot, dataset repos for single-writer runs and as the final publish target.
+Parts stream incrementally to `hf://datasets/…` and `hf://buckets/…` alike (each flush lands
+success parts, `[id]` manifests, and any `__saturate/errors/*.jsonl` chunks together — one batch
+upload on buckets, one commit on dataset repos; explicit `@revision` paths fall back to separate
+fsspec writes, and any uncovered part is scanned on resume). Dataset repos are git-backed, so
+several shards flushing concurrently means commit contention, while buckets are object storage
+with no commit path. Rule of thumb: buckets while a multi-shard or high-throughput run is hot,
+dataset repos for single-writer runs and as the final publish target.
+
+### Publishing outputs (Buckets vs Datasets)
+
+Because `part-*.parquet` stores successes only (`id` plus your output columns, no `error` column)
+and failures live in `__saturate/errors/*.jsonl`, raw Parquet readers and `datasets` see clean
+rows directly. Two clean publishing patterns cover most runs:
+
+1. **Private Bucket → `load_dataset` / `push_to_hub` (cleanest for public datasets):**
+   `datasets` skips `__saturate/` when loading, **but ignored is not private** — files under
+   `__saturate/` (including error diagnostics that may echo prompts or server replies, telemetry,
+   and run stats) remain visible in a public dataset repository's file tree. Run hot jobs into a
+   fresh **private Bucket** (`hf://buckets/<you>/<bucket>/run`, 0.5+ output only — mixed 0.4/0.5
+   outputs still contain inline diagnostics in older 0.4 parts and should be re-materialized via
+   `read_output()` before publishing), verify unresolved errors with `read_errors()`, confirm no
+   legacy `error` column is present, then publish only the clean Parquet parts:
+
+   ```python
+   from datasets import load_dataset
+   from saturate import read_errors
+
+   bucket_out = "hf://buckets/<you>/runs/my-run"  # fresh 0.5+ output
+   assert not list(read_errors(bucket_out))
+   ds = load_dataset("parquet", data_files=f"{bucket_out}/part-*.parquet", split="train")
+   assert "error" not in ds.column_names  # guard against legacy 0.4 inline-error parts
+   ds.push_to_hub("<you>/my-public-dataset")
+   ```
+
+2. **Direct private Dataset repo with explicit dataset-card `configs:`:**
+   When writing directly to `hf://datasets/<you>/<repo>/data`, add a `README.md` YAML block at
+   the repo root so Dataset Viewer and `load_dataset("<you>/<repo>")` target only the Parquet
+   parts (and pass `schema=` on `pump()` so every part has identical columns):
+
+   ```yaml
+   ---
+   configs:
+     - config_name: default
+       data_files:
+         - split: train
+           path: data/part-*.parquet
+   ---
+   ```
+
+### Reading outputs, inspecting errors, and flush intervals
+
+- **`read_output(out)`** yields `(id, row)` for successful rows (latest success wins) and raises
+  `RuntimeError` if a part that resume considers durable cannot be decoded — it only skips
+  genuinely uncovered corrupt parts.
+- **`read_errors(out)`** yields `(id, error)` for unresolved failures by default (matching
+  `existing_ids(out) - existing_ids(out, retry_errors=True)`). Pass `unresolved_only=False` to
+  stream every historical failure attempt, including IDs later healed by `retry_errors=True`.
+- **`schema=`:** declare `id: pa.string()` plus your own fields (no `error` column; non-nullable
+  user fields are allowed). Declaring an `error` column raises `ValueError` with a migration hint.
+- **`ParquetSink(flush_interval_s=0)`:** disables age-based flushing consistently in both
+  `append()` and the background writer (use `flush_every=1` for per-row durability; `None` keeps
+  the 10 s local / 60 s remote default).
 
 ## Scaling details
 

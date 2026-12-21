@@ -67,7 +67,7 @@ def main() -> None:
     if unresolved:
         raise SystemExit(
             f"{unresolved} unresolved error(s) in hf://datasets/{repo}/data; "
-            "inspect the error column and re-run with retry_errors=True."
+            "inspect them with read_errors(...) and re-run with retry_errors=True."
         )
     print(f"done: {stats.rows_processed} rows -> hf://datasets/{repo}/data", file=sys.stderr)
 

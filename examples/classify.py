@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["saturate[hf]==0.4.1"]
+# dependencies = ["saturate[hf]>=0.5.0"]
 # ///
 """Classify a sample, then raise --limit to resume. See docs/batch-classification.md.
 
@@ -23,7 +23,7 @@ REVIEWS = [
     {"id": "r4", "text": "So comfortable I bought another pair."},
 ]
 LABELS = ("positive", "negative")
-SCHEMA = pa.schema({"id": pa.string(), "error": pa.string(), "label": pa.string()})
+SCHEMA = pa.schema({"id": pa.string(), "label": pa.string()})
 
 
 def parse(body: dict) -> dict:
@@ -66,7 +66,7 @@ def main() -> None:
             retry_errors=args.retry_errors,
         )
 
-    # A successful retry leaves both records on disk. read_output keeps one success per id.
+    # Parquet parts hold successes only; read_output yields one success per id.
     results = dict(read_output(output))
     for row_id in sorted(expected & results.keys()):
         label = results[row_id].get("label")

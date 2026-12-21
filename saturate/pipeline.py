@@ -26,6 +26,7 @@ from anyio.abc import TaskGroup
 from saturate import settings
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
 from saturate.settings import Setting
+from saturate.sink import cap_error
 from saturate.transport import (
     FatalTransportError,
     Request,
@@ -473,7 +474,7 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
         if run.parse_response is not None:
             resp, failure = await run.client.send(request, run.route, on_admit=admitted)
             if resp is None:
-                msg = failure.message if failure is not None else "transport error"
+                msg = cap_error(failure.message if failure is not None else "transport error")
                 kind = failure.kind if failure is not None else "other"
                 run.publish(Done(id_, out_row, None, msg, error_kind=kind))
                 return
@@ -483,7 +484,7 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
             assert run.parse_legacy is not None
             body, error = await run.client.post(request, run.route, on_admit=admitted)
             if error is not None:  # legacy post() contract: check error, not body is None
-                run.publish(Done(id_, out_row, None, error))
+                run.publish(Done(id_, out_row, None, cap_error(error)))
                 return
             if isinstance(body, dict):
                 raw_usage = body.get("usage")
@@ -501,7 +502,7 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
     except Exception as e:  # to_request/parse bugs are the row's error, not a lost row
         err_row = row if run.keep_row else {}
         kind = f"client: {type(e).__name__}"
-        run.publish(Done(id_, err_row, None, f"{kind}: {e}", usage, reasons, error_kind=kind))
+        run.publish(Done(id_, err_row, None, cap_error(f"{kind}: {e}"), usage, reasons, error_kind=kind))
     finally:
         admitted()  # never strand the prepare limit: a failed or cancelled row frees it too
 

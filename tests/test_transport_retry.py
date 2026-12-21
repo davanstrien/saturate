@@ -856,12 +856,16 @@ def test_a_2xx_without_valid_json_retries_and_tells_the_breaker_but_is_not_press
 @pytest.mark.parametrize(
     "status, retry_after, retry, pressure, breaker_fail",
     [
-        (301, None, False, False, False),  # redirect: a config error
+        (300, None, False, False, False),  # redirect: a config error
+        (301, None, False, False, False),
+        (399, None, False, False, False),
         (400, None, False, False, False),  # poison row
         (404, None, False, False, False),  # e.g. unknown model: poison, fail_fast catches a run of them
         (408, None, True, True, True),  # RFC 9110 Request Timeout: transient pressure + breaker fail
         (429, None, True, True, False),  # saturation-shaped
         (429, "5", True, False, False),  # a paced quota: wait, don't cut
+        (429, "0.5", True, False, False),
+        (499, None, False, False, False),
         (500, None, True, True, True),
         (503, "2", True, True, True),  # 5xx is pressure even with a Retry-After
     ],
@@ -871,6 +875,30 @@ def test_classify(status, retry_after, retry, pressure, breaker_fail):
     assert (out.retry, out.pressure, out.breaker_fail) == (retry, pressure, breaker_fail)
     assert str(status) in out.error
     assert out.kind == f"http {status}"
+
+
+@pytest.mark.parametrize("status", [408, 429, 503])
+def test_classify_caps_retry_diagnostics_at_300_characters(status):
+    out = classify(status, "0.5", "x" * 300 + "!")
+    assert out.error == f"http {status} after retries: " + "x" * 300
+    assert out.retry_after == 0.5
+
+
+def test_parse_retry_after_honors_date_offset_and_clamps_past_dates(monkeypatch):
+    monkeypatch.setattr(transport.time, "time", lambda: 3600.0)  # 01:00 UTC
+    assert transport._parse_retry_after("Thu, 01 Jan 1970 02:01:00 +0100") == 60.0
+    assert transport._parse_retry_after("Thu, 01 Jan 1970 00:59:00 GMT") == 0.0
+
+
+def test_breaker_bounded_delay_respects_probe_floor_and_caps_only_unbounded_outages():
+    breaker = Breaker(max_open_s=math.inf)
+    assert breaker._bounded_delay(0.25, None) == 0.25
+    assert breaker._bounded_delay(0.25, math.inf) == 0.25
+    assert breaker._bounded_delay(0.25, 0.5) == 0.5
+    assert breaker._bounded_delay(1.0, 0.5) == 1.0
+    long_wait = transport.MAX_RETRY_WAIT_S + 1
+    assert breaker._bounded_delay(1.0, long_wait) == transport.MAX_RETRY_WAIT_S
+    assert Breaker(max_open_s=2 * long_wait)._bounded_delay(1.0, long_wait) == long_wait
 
 
 def test_classify_keeps_the_server_message_and_parses_retry_after():

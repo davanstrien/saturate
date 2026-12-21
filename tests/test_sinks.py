@@ -724,6 +724,38 @@ def test_nested_widening_follows_the_scalar_rule(tmp_path):
     assert got["x"] == {"v": [1.5], "m": {"a": 3, "b": None, "c": 1}}
 
 
+@pytest.mark.parametrize(
+    "container",
+    [
+        pa.struct([("x", pa.int64())]),
+        pa.list_(pa.int64()),
+        pa.list_(pa.int64(), 2),
+        pa.map_(pa.string(), pa.int64()),
+    ],
+)
+def test_fit_rejects_scalar_container_changes_in_either_direction(container):
+    from saturate.schema import fit
+
+    assert fit(pa.int64(), container) is None
+    assert fit(container, pa.int64()) is None
+
+
+def test_fit_widens_fixed_size_items_inside_a_sorted_map():
+    from saturate.schema import fit, without_untyped
+
+    pair = pa.list_(pa.field("item", pa.int16(), nullable=False), 2)
+    value = pa.map_(pa.string(), pa.field("value", pair, nullable=False), keys_sorted=True)
+    assert without_untyped(value, force_nullable=True) == pa.map_(
+        pa.string(), pa.list_(pa.int16(), 2), keys_sorted=True
+    )
+
+    pin = pa.map_(pa.string(), pa.list_(pa.int32(), 2), keys_sorted=True)
+    assert fit(value, pin) == pin
+    assert fit(pa.map_(pa.string(), pair), pin) is None  # unsorted keys
+    assert fit(pa.map_(pa.large_string(), pair, keys_sorted=True), pin) is None
+    assert fit(pa.map_(pa.string(), pa.list_(pa.int16(), 3), keys_sorted=True), pin) is None
+
+
 def test_pinned_schema_is_read_back_on_resume(tmp_path):
     """The pin is a property of the output dir, not of one sink object: a fresh sink on a
     dir with parts reads the newest part's schema before its first flush. Otherwise a
@@ -3344,6 +3376,9 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
     for ver_str, expected in (
         ("26.0.0", (26, 0)),
         ("26.0.1", (26, 0)),
+        ("26.0.1rc1", (26, 0)),  # patch prerelease: 26.0 is already final
+        ("1.0rc1", (0, 999)),  # omitted patch means zero
+        ("0.0.dev0", (0, 0)),  # no earlier series
         ("26.0.0.post1", (26, 0)),
         ("26.0.0.dev0", (25, 999)),
         ("26.0.0rc1", (25, 999)),

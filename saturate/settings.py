@@ -29,7 +29,7 @@ class Setting:
     optional: bool = False
 
     def requirement(self) -> str:
-        """What the setting needs, in words, e.g. `0 < kv_hi <= 1, a number`."""
+        """What the setting needs, in words, e.g. `0 <= bp_frac <= 1, a number`."""
         low = "<" if self.low_open else "<="
         high = "<" if self.high_open else "<="
         if self.low == -math.inf and self.high == math.inf and not (self.low_open or self.high_open):
@@ -127,17 +127,10 @@ def seconds(name: str, *, optional: bool = False, infinite: bool = False) -> Set
 
 PHASES = ("connect", "write", "pool")
 TIMEOUT_PHASES = {phase: seconds(f"timeouts[{phase!r}]", optional=True) for phase in PHASES}
-SIGNAL_SOURCES = ("auto", "none")
 DURATION_SETTINGS = (
     seconds("read_timeout", optional=True),  # 0 or None: no read limit; None needs retry_budget_s
     seconds("retry_budget_s", optional=True, infinite=True),  # 0: the first attempt only
 )
-
-
-def check_signal_source(owner: str, signal_source: object) -> None:
-    """Refuse a signal source outside (`auto`, `none`) before any probe or scrape starts."""
-    if signal_source not in SIGNAL_SOURCES:
-        raise ValueError(f"{owner} requires signal_source in {SIGNAL_SOURCES}, not {signal_source!r}")
 
 
 def check_durations(

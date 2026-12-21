@@ -64,7 +64,6 @@ stats = pump(
     "url",
     out,
     headers=MappingProxyType({"Authorization": "Bearer test"}),
-    signal_source="none",
     timeouts=MappingProxyType({"connect": Decimal("5"), "write": Fraction(5), "pool": None}),
 )
 assert_type(stats, Stats)
@@ -142,7 +141,6 @@ async def check_async() -> None:
     async with AdaptiveClient(
         "http://localhost:8000",
         headers=MappingProxyType({"X-Test": "1"}),
-        signal_source="none",
         timeouts=MappingProxyType({"write": None}),
     ) as client:
         assert_type(client, AdaptiveClient)

@@ -673,7 +673,6 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             output=FileSink(audio_dir, ext=".wav", key="audio"),
             window=Fixed(2),
             id_key="id",
-            signal_source="none",
         )
         assert (s_audio.rows_processed, s_audio.rows_failed) == (2, 0)
         assert (s_audio.prompt_tokens, s_audio.completion_tokens) == (20, 40)
@@ -692,7 +691,6 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             output=tei_dir,
             window=Fixed(1),
             id_key="id",
-            signal_source="none",
         )
         assert (s_tei.rows_processed, s_tei.rows_failed) == (1, 0)
         assert dict(read_output(tei_dir)) == {"e1": {"vec": [4.0, 1.0]}}
@@ -709,7 +707,6 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             output=FileSink(srt_dir, ext=".srt", key="srt"),
             window=Fixed(1),
             id_key="id",
-            signal_source="none",
         )
         assert (s_srt.rows_processed, s_srt.rows_failed) == (1, 0)
         assert (srt_dir / "s1.srt").read_text(encoding="utf-8").endswith("café\n")
@@ -724,7 +721,6 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             output=null_dir,
             window=Fixed(2),
             id_key="id",
-            signal_source="none",
         )
         assert (s_null.rows_processed, s_null.rows_failed) == (2, 0)
         assert dict(read_output(null_dir)) == {
@@ -747,7 +743,6 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             read_timeout=30.0,
             id_key="id",
             fail_fast=0,
-            signal_source="none",
         )
         assert time.monotonic() - t0 < 5.0  # did not wait for 30s read_timeout on /open_sse
         assert (s_sse.rows_processed, s_sse.rows_failed) == (0, 2)
@@ -764,14 +759,13 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             output=huge_dir,
             window=Fixed(2),
             id_key="id",
-            signal_source="none",
         )
         assert (s_huge.rows_processed, s_huge.rows_failed) == (2, 0)
         assert (s_huge.prompt_tokens, s_huge.completion_tokens) == (0, 0)
 
         # 7. AdaptiveClient.send() vs post() compat on JSON null & 204.
         async def check_client():
-            async with AdaptiveClient(srv.endpoint, window=Fixed(1), signal_source="none") as client:
+            async with AdaptiveClient(srv.endpoint, window=Fixed(1)) as client:
                 r_null, f_null = await client.send(make_json_request("/null", {}))
                 assert (
                     r_null is not None
@@ -794,7 +788,7 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
 def test_legacy_post_subclass_works_and_rejects_response_parser(tmp_path):
     class PostOnlySubclass(AdaptiveClient):
         def __init__(self) -> None:
-            super().__init__("http://localhost:9", window=Fixed(1), signal_source="none")
+            super().__init__("http://localhost:9", window=Fixed(1))
             self.calls = 0
 
         async def post(self, request, route="/chat/completions", on_admit=None):
@@ -865,7 +859,7 @@ def test_duck_typed_post_only_client_rejects_response_parser():
 
 def test_instance_monkeypatched_post_is_honored_and_rejects_response_parser(monkeypatch):
     async def go():
-        async with AdaptiveClient("http://localhost:9", window=Fixed(1), signal_source="none") as client:
+        async with AdaptiveClient("http://localhost:9", window=Fixed(1)) as client:
 
             async def fake_post(request, route="/chat/completions", on_admit=None):
                 if on_admit is not None:
@@ -939,7 +933,6 @@ def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path, monkey
             window=Fixed(2),
             fail_fast=0,
             id_key="id",
-            signal_source="none",
         )
     assert (stats.rows_processed, stats.rows_failed) == (1, 1)
     assert sorted(parsed_inputs) == [b"hello", b"world"]

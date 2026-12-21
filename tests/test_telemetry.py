@@ -117,7 +117,6 @@ def test_pump_writes_telemetry_periodically_and_at_exit(tmp_path, monkeypatch):
             False,
             None,
             None,
-            "none",
         )
     )
     assert captured["on_tick"] is not None
@@ -174,7 +173,6 @@ def test_pump_periodic_telemetry_failure_is_not_fatal(tmp_path, monkeypatch, cap
             False,
             None,
             None,
-            "none",
         )
     )
     assert stats.rows_processed == 0 and (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
@@ -240,7 +238,6 @@ def test_pump_awaits_in_flight_telemetry_writer_on_error(tmp_path, monkeypatch):
                 False,
                 None,
                 None,
-                "none",
             )
         # checked inside the event loop, before asyncio.run() shuts down its executor
         assert write_started.is_set()

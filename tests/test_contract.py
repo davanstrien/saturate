@@ -157,7 +157,7 @@ async def pipeline(
 ):
     """The functional layer end to end: AdaptiveClient -> through -> drain. With `gate`, the
     consumer stalls after the first result until the gate opens."""
-    async with AdaptiveClient(endpoint, window=window or Fixed(4), signal_source="none") as client:
+    async with AdaptiveClient(endpoint, window=window or Fixed(4)) as client:
         if clients is not None:
             clients.append(client)
         async with through(
@@ -504,7 +504,7 @@ def test_leaving_through_before_the_run_starts_stops_it(stub):
     read: list[str] = []
 
     async def go():
-        async with AdaptiveClient(stub.endpoint, window=Fixed(4), signal_source="none") as client:
+        async with AdaptiveClient(stub.endpoint, window=Fixed(4)) as client:
             async with through(client, counted(500, read), default_to_request, default_parse, backlog=64):
                 raise ValueError("the caller failed first")
 
@@ -518,7 +518,7 @@ def test_stop_before_the_run_starts_ends_it(stub):
     read: list[str] = []
 
     async def go():
-        async with AdaptiveClient(stub.endpoint, window=Fixed(4), signal_source="none") as client:
+        async with AdaptiveClient(stub.endpoint, window=Fixed(4)) as client:
             async with through(
                 client, counted(500, read), default_to_request, default_parse, backlog=64
             ) as results:
@@ -598,9 +598,7 @@ def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, t
 
     async def go():
         nonlocal most_waiting
-        async with AdaptiveClient(
-            stub.endpoint, window=Fixed(4), signal_source="none", on_tick=ticks.append
-        ) as client:
+        async with AdaptiveClient(stub.endpoint, window=Fixed(4), on_tick=ticks.append) as client:
             async with through(
                 client, stream(rows(200)), default_to_request, default_parse, backlog=8, fail_fast=0
             ) as results:
@@ -693,7 +691,7 @@ def test_a_failed_write_wakes_a_drain_waiting_for_the_next_row(tmp_path):
 
 def test_a_backlog_smaller_than_fail_fast_is_refused(stub):
     async def go():
-        async with AdaptiveClient(stub.endpoint, signal_source="none") as client:
+        async with AdaptiveClient(stub.endpoint) as client:
             async with through(
                 client, stream(rows(3)), default_to_request, default_parse, backlog=8, fail_fast=32
             ):
@@ -709,7 +707,7 @@ def test_backlog_zero_is_refused(stub):
     for bad_backlog, fail_fast in [(0, 32), (0, 0), (-1, 0)]:
 
         async def go(b=bad_backlog, ff=fail_fast):
-            async with AdaptiveClient(stub.endpoint, signal_source="none") as client:
+            async with AdaptiveClient(stub.endpoint) as client:
                 async with through(
                     client, stream(rows(3)), default_to_request, default_parse, backlog=b, fail_fast=ff
                 ):
@@ -744,11 +742,22 @@ def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
 
 
 def test_a_client_can_be_entered_again(stub):
+    from saturate import Auto
+    from saturate.controller import Ceiling, State, Steady
+
+    auto = Auto(initial=16, min_limit=2, max_limit=64)
+
     async def use(client):
         async with client:
+            assert client.limiter.limit == 16
+            assert auto.state == State() and auto.last_reason == "hold"
+            # Dirty the controller state and limit during the run to prove re-entry resets both.
+            auto.state = State(clock=120.0, phase=Steady(backoff=8, move=3), ceiling=Ceiling(16, 100.0))
+            auto.last_reason = "cut:bp"
+            client.limiter.set_limit(8)
             return await client.post(default_to_request({"text": "hi"}))
 
-    client = AdaptiveClient(stub.endpoint, signal_source="none")
+    client = AdaptiveClient(stub.endpoint, window=auto)
     for _ in range(2):
         body, error = asyncio.run(use(client))
         assert error is None and body["choices"]
@@ -762,7 +771,7 @@ def test_a_client_entered_again_has_a_new_breaker(stub, quick_breaker):
         async with client:
             return await client.post(default_to_request({"text": "hi"}))
 
-    client = AdaptiveClient(stub.endpoint, signal_source="none")
+    client = AdaptiveClient(stub.endpoint)
     stub.status_for = lambda request: 500
     with pytest.raises(FatalTransportError, match="circuit breaker"):
         asyncio.run(use(client))
@@ -776,7 +785,7 @@ def test_a_client_entered_again_has_a_new_breaker(stub, quick_breaker):
 
 def test_through_needs_the_client_entered(stub):
     async def go():
-        client = AdaptiveClient(stub.endpoint, signal_source="none")  # never entered
+        client = AdaptiveClient(stub.endpoint)  # never entered
         async with through(client, stream(rows(1)), default_to_request, default_parse):
             pass
 
@@ -796,7 +805,7 @@ def test_the_reader_reads_at_most_read_ahead_rows_beyond_what_was_taken(stub):
             yield item
 
     async def go():
-        async with AdaptiveClient(stub.endpoint, window=Fixed(1), signal_source="none") as client:
+        async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
             async with through(
                 client, counting_source(), default_to_request, default_parse, backlog=2, fail_fast=0
             ) as results:
@@ -960,9 +969,7 @@ def test_a_2xx_without_valid_json_is_a_server_error_not_a_success(stub, no_retri
     ticks: list[Tick] = []
 
     async def go():
-        async with AdaptiveClient(
-            stub.endpoint, window=Fixed(1), signal_source="none", on_tick=ticks.append
-        ) as client:
+        async with AdaptiveClient(stub.endpoint, window=Fixed(1), on_tick=ticks.append) as client:
             got = await client.send(default_to_request({"text": "hi"}))
             await until(lambda: len(ticks) >= 3, "three ticks")
             return got
@@ -1159,7 +1166,6 @@ def test_timeouts_reach_the_http_client_and_unknown_phases_are_refused():
     async def go():
         async with AdaptiveClient(
             "http://127.0.0.1:1/v1",
-            signal_source="none",
             read_timeout=99.0,
             timeouts={"connect": 1.5, "pool": 7.0},
         ) as client:
@@ -1292,9 +1298,7 @@ def test_the_controller_hears_backpressure_while_the_row_is_still_retrying(stub)
     ticks: list[Tick] = []
 
     async def go():
-        async with AdaptiveClient(
-            stub.endpoint, window=Fixed(2), signal_source="none", on_tick=ticks.append
-        ) as client:
+        async with AdaptiveClient(stub.endpoint, window=Fixed(2), on_tick=ticks.append) as client:
             post = asyncio.ensure_future(client.post(default_to_request({"text": "hi"})))
             await until(lambda: any(t["bp"] for t in ticks), "a tick with backpressure")
             still_retrying = not post.done()

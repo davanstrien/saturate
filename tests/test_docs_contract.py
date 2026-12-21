@@ -1,4 +1,4 @@
-"""Lightweight guards keeping public docs, CONTRACT.md tables, and signals tables aligned with code."""
+"""Lightweight guards keeping public docs and CONTRACT.md tables aligned with code."""
 
 from __future__ import annotations
 
@@ -9,15 +9,6 @@ import re
 import pytest
 
 from saturate import Stats
-from saturate.signals import (
-    CAPACITY_SOURCES,
-    CEILING_FLAG,
-    ENGINE_SIGNATURES,
-    METRICS,
-    METRICS_FLAG,
-    METRICS_PATH,
-    REQUEST_UNITS,
-)
 from saturate.telemetry import Tick
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -137,19 +128,3 @@ def test_contract_telemetry_and_stats_keys_match_code():
             outside_parens.append(ch)
     stats_keys = set(re.findall(r"`([a-z0-9_]+)`", "".join(outside_parens)))
     assert stats_keys == set(json.loads(Stats().to_json()))
-
-
-@pytest.mark.internals
-def test_signals_tables_are_consistent():
-    """Every engine and probe path across signals.py tables is declared consistently."""
-    metric_engines = {m.engine for m in METRICS}
-    assert metric_engines == set(CEILING_FLAG) == set(METRICS_FLAG)
-    assert set(METRICS_PATH) <= metric_engines
-    capacity_paths = {path for path, _, _, _ in CAPACITY_SOURCES}
-    assert {engine for _, _, engine, _ in CAPACITY_SOURCES} <= metric_engines
-    assert {engine for _, _, engine in ENGINE_SIGNATURES} <= metric_engines
-    assert {path for path, _, _ in ENGINE_SIGNATURES} <= capacity_paths
-    assert set(REQUEST_UNITS) <= metric_engines
-    for engine, template in CEILING_FLAG.items():
-        formatted = template.format(n=16)
-        assert "16" in formatted, f"CEILING_FLAG[{engine!r}] did not format {{n}}: {formatted!r}"

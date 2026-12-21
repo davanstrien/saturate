@@ -9,23 +9,18 @@ from typing import Any
 
 import pytest
 
-from saturate.controller import BP_CEILING_RELEASE_S, TICK_S, Auto, Reason, Settling, Steady, Trial
+from saturate.controller import BP_CEILING_RELEASE_S, TICK_S, Auto, Reason, Steady, Trial
 
-STEP = 8
 REASONS = set(typing.get_args(Reason))
 
 
 def healthy(limit, **over):
-    """A saturated, well-served window: no queue, everything completing."""
+    """A saturated, well-served window: everything completing."""
     obs = dict(
-        waiting=0,
-        running=limit,
         inflight=limit,
         backpressure=0,
         successes=limit * 4,
         input_bound=False,
-        kv=0.2,
-        hits=0.9,
         tok_s=limit * 100.0,
     )
     obs.update(over)
@@ -71,14 +66,10 @@ def drive_lagged(ctrl, limit, ticks, tok_of_limit, lag=1):
     for _ in range(ticks):
         seen = history[max(0, len(history) - 1 - lag)]
         obs = dict(
-            waiting=0,
-            running=min(limit, 200),
             inflight=limit,
             backpressure=0,
             successes=seen,
             input_bound=False,
-            kv=0.2,
-            hits=0.9,
             tok_s=tok_of_limit(seen),
         )
         limit = ctrl.decide(obs, limit)
@@ -88,9 +79,10 @@ def drive_lagged(ctrl, limit, ticks, tok_of_limit, lag=1):
 
 
 def warm(ctrl, limit, ticks=1):
-    """Ticks with the queue in band (hold): completions arrive and the window is evidence."""
+    """Feed `ticks` completion ticks at `limit` without opening a trial (arms stall_armed)."""
+    per_tick = max(1, limit // (ticks + 1)) if ticks > 1 else limit * 4
     for _ in range(ticks):
-        assert ctrl.decide(healthy(limit, waiting=4), limit) == limit
+        assert ctrl.decide(healthy(limit, successes=per_tick), limit) == limit
     return limit
 
 
@@ -109,9 +101,9 @@ def knee(at):
 def test_stalled_engine_is_cut_not_grown():
     """Window full, nothing completing, zero tokens: the signature of a wedged
     engine. The queue reads empty only because nothing new is admitted."""
-    ctrl = Auto(target_waiting=8, initial=32, step=STEP)
+    ctrl = Auto(initial=32)
     limit = warm(ctrl, 32)
-    stalled = [healthy(limit, waiting=1, successes=0, tok_s=0.0)] * 8
+    stalled = [healthy(limit, successes=0, tok_s=0.0)] * 8
     traj, reasons = drive(ctrl, limit, [dict(o, inflight=limit) for o in stalled])
     assert max(traj) <= limit, f"grew into a stalled engine: {traj}"
     assert "trial:up" not in reasons, reasons
@@ -122,7 +114,7 @@ def test_stalled_engine_is_cut_not_grown():
 def test_stall_patience_scales_with_request_latency():
     """Three empty ticks are a stall for chat, but routine for 60 s generations
     on a window of two. Patience follows the observed request latency."""
-    ctrl = Auto(target_waiting=8, initial=4, step=STEP)
+    ctrl = Auto(initial=4)
     limit = warm(ctrl, 4)
     slow = healthy(limit, successes=0, tok_s=0.0, latency_s=20.0)
     traj, reasons = drive(ctrl, limit, [slow] * 20)  # 20 ticks = 40 s = two latencies
@@ -134,7 +126,7 @@ def test_stall_patience_scales_with_request_latency():
 def test_stall_patience_remembers_last_latency_when_obs_omits_it():
     """When an embedder feeds silent observations with latency_s=None, stall patience keeps
     using the last seen latency (matching settle()) rather than falling back to stall_ticks."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     limit = ctrl.decide(healthy(16, successes=16, tok_s=1000.0, latency_s=20.0), 16)
     silent = healthy(limit, successes=0, tok_s=0.0, latency_s=None)
     # 20 ticks = 40 s = 2x remembered latency (< 3x = 60 s): must not cut after 3 ticks (6 s)
@@ -148,7 +140,7 @@ def test_stall_patience_remembers_last_latency_when_obs_omits_it():
 def test_one_stall_cut_per_episode():
     """A wedged engine is halved once; the next stall cut needs a completion
     first. Otherwise the stall rule re-fires the tick each cooldown ends."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     limit = warm(ctrl, 16)
     stalled = healthy(limit, successes=0, tok_s=0.0, latency_s=2.0)
     traj, reasons = drive(ctrl, limit, [stalled] * 12)
@@ -162,7 +154,7 @@ def test_completion_during_cooldown_does_not_rearm_the_stall_rule():
     """The old window's requests keep completing (or sitting in backoff) after
     a cut. One of them landing during the cooldown is not a fresh completion,
     and their silence afterwards is not a stall of the new window."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = warm(ctrl, 64)
     burst = healthy(limit, backpressure=1, successes=0, tok_s=0.0, latency_s=1.0)
     retry_ok = healthy(limit, successes=1, tok_s=50.0, latency_s=1.0)  # one old-window retry lands
@@ -170,7 +162,7 @@ def test_completion_during_cooldown_does_not_rearm_the_stall_rule():
     traj, reasons = drive(ctrl, limit, [burst, retry_ok] + [backoff] * 5)
     assert traj == [32] * 7 and "cut:stall" not in reasons, (traj, reasons)
     draining = [dict(backoff, oldest_s=age) for age in (3.0, 5.0, 7.0, 9.0)]  # old window still out
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     traj, reasons = drive(ctrl, warm(ctrl, 64), [burst, dict(retry_ok, oldest_s=3.0)] + draining)
     assert traj == [32] * 6 and "cut:stall" not in reasons, (traj, reasons)
 
@@ -178,7 +170,7 @@ def test_completion_during_cooldown_does_not_rearm_the_stall_rule():
 def test_backpressure_cut_does_not_cascade_into_a_stall_cut():
     """After a 429 the retry ladder holds the slots in backoff: a full window
     with no completions, which is not a second reason to halve."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = warm(ctrl, 64)
     burst = healthy(limit, backpressure=1, successes=0, tok_s=0.0, latency_s=1.0)
     backoff = healthy(limit, successes=0, tok_s=0.0, latency_s=1.0)
@@ -189,19 +181,19 @@ def test_backpressure_cut_does_not_cascade_into_a_stall_cut():
 def test_hang_immediately_after_trial_revert_still_cuts_for_stall():
     """A trial revert is not a cut: if the server hangs right after reverting (before any new
     completion arrives), cut:stall still fires once after settling drains, and then disarms (#123)."""
-    ctrl = Auto(target_waiting=8, initial=40, step=STEP)
-    limit = open_trial(ctrl, 40, healthy(40, tok_s=4000.0, latency_s=1.0, waiting=0))
+    ctrl = Auto(initial=40)
+    limit = open_trial(ctrl, 40, healthy(40, tok_s=4000.0, latency_s=1.0))
     assert limit == 80
     # Trial completes enough requests to be judged, with flat throughput -> revert to 40
-    flat = healthy(limit, successes=40, tok_s=4000.0, latency_s=1.0, waiting=0)
+    flat = healthy(limit, successes=40, tok_s=4000.0, latency_s=1.0)
     traj, reasons = drive(ctrl, limit, [flat] * 4)
     assert "revert" in reasons and traj[-1] == 40, (traj, reasons)
     # Server now hangs completely with the reverted window full and zero completions
-    hung = healthy(40, successes=0, tok_s=0.0, latency_s=1.0, waiting=0)
+    hung = healthy(40, successes=0, tok_s=0.0, latency_s=1.0)
     traj, reasons = drive(ctrl, 40, [hung] * 12)
     assert reasons.count("cut:stall") == 1 and traj[-1] == 20, (traj, reasons)
     # Still once per episode: continued silence after the stall cut does not cut a second time
-    traj2, reasons2 = drive(ctrl, 20, [healthy(20, successes=0, tok_s=0.0, latency_s=1.0, waiting=0)] * 10)
+    traj2, reasons2 = drive(ctrl, 20, [healthy(20, successes=0, tok_s=0.0, latency_s=1.0)] * 10)
     assert "cut:stall" not in reasons2 and traj2 == [20] * 10, (traj2, reasons2)
 
 
@@ -210,9 +202,9 @@ def test_trial_revert_respects_settling_plus_latency_patience_boundary():
     19 quiet ticks (5 settling + 14 silent) hold at 40, and the 20th quiet tick fires cut:stall."""
 
     def reverted_ctrl() -> Auto:
-        ctrl = Auto(target_waiting=8, initial=40, step=STEP)
-        limit = open_trial(ctrl, 40, healthy(40, tok_s=4000.0, latency_s=10.0, waiting=0))
-        flat = healthy(limit, successes=40, tok_s=4000.0, latency_s=10.0, waiting=0)
+        ctrl = Auto(initial=40)
+        limit = open_trial(ctrl, 40, healthy(40, tok_s=4000.0, latency_s=10.0))
+        flat = healthy(limit, successes=40, tok_s=4000.0, latency_s=10.0)
         for _ in range(30):
             limit = ctrl.decide(flat, limit)
             if ctrl.last_reason == "revert":
@@ -220,8 +212,8 @@ def test_trial_revert_respects_settling_plus_latency_patience_boundary():
                 return ctrl
         raise AssertionError("trial did not revert")
 
-    quiet = healthy(40, successes=0, tok_s=0.0, latency_s=10.0, waiting=0)
-    ok = healthy(40, successes=10, tok_s=1000.0, latency_s=10.0, waiting=0)
+    quiet = healthy(40, successes=0, tok_s=0.0, latency_s=10.0)
+    ok = healthy(40, successes=10, tok_s=1000.0, latency_s=10.0)
 
     # 10 s latency => 5 Settling ticks (10 s) + 15 patience ticks (30 s) = cut on tick 20.
     # 19 quiet ticks followed by a completion must not fire cut:stall.
@@ -243,7 +235,7 @@ def test_trial_revert_respects_settling_plus_latency_patience_boundary():
 def test_backpressure_episode_cuts_once():
     """Requests admitted under the old window keep failing after the cut; one
     saturation episode is one halving, then a hold while the old window drains."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     burst = healthy(64, backpressure=1, successes=5, tok_s=5000.0, latency_s=10.0)
     traj, reasons = drive(ctrl, 64, [burst] * 5)
     assert traj == [32] * 5, traj
@@ -264,7 +256,7 @@ def test_backpressure_cooldown_follows_latency():
 def test_cooldown_holds_while_the_old_window_drains():
     """The oldest request in flight predating the cut means the old window has
     not drained yet: keep holding, but never past the stall patience."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = warm(ctrl, 64)
     burst = healthy(limit, backpressure=1, successes=5, tok_s=5000.0, latency_s=1.0)
     after = [
@@ -274,12 +266,12 @@ def test_cooldown_holds_while_the_old_window_drains():
     traj, reasons = drive(ctrl, limit, [burst] + after)
     assert reasons == ["cut:bp"] + ["hold:cooldown"] * 3 + ["hold:ack"] * 2, (traj, reasons)
     stuck = [healthy(32, successes=5, tok_s=1000.0, latency_s=1.0, oldest_s=1000.0)] * 6
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     traj, reasons = drive(ctrl, warm(ctrl, 64), [burst] + stuck)
     assert reasons.count("hold:cooldown") == 3, reasons  # capped at the stall patience (3 ticks)
 
     # Draining cap also remembers the last seen latency when later ticks report latency_s=None
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     slow_burst = healthy(64, backpressure=1, successes=5, tok_s=5000.0, latency_s=4.0)
     stuck_no_lat = [healthy(32, successes=0, tok_s=0.0, latency_s=None, oldest_s=1000.0)] * 10
     _, reasons = drive(ctrl, 64, [slow_burst] + stuck_no_lat)
@@ -296,45 +288,37 @@ def test_tick_length_comes_from_the_observation():
 
 
 def test_reduction_at_the_floor_is_reported_as_a_hold():
-    """Stats count actual reductions: a cut or step-down that cannot go below
-    min_limit is a hold, not a cut."""
-    ctrl = Auto(target_waiting=8, initial=2, min_limit=2, step=STEP)
+    """Stats count actual reductions: a cut that cannot go below min_limit is a hold, not a cut."""
+    ctrl = Auto(initial=2, min_limit=2)
     limit = warm(ctrl, 2)
-    traj, reasons = drive(ctrl, limit, [healthy(2, backpressure=1)] + [healthy(2, waiting=100)] * 4)
+    traj, reasons = drive(ctrl, limit, [healthy(2, backpressure=1)] * 5)
     assert traj == [2] * 5, traj
-    assert reasons[0] == "hold:floor" and reasons[-1] == "hold:floor", reasons
-    assert "cut:bp" not in reasons and "cut:queue" not in reasons, reasons
-
-
-def test_queue_step_down_at_the_floor_is_reported_as_a_hold():
-    """A step-down for a standing queue that cannot go below min_limit is hold:floor, not a cut."""
-    ctrl = Auto(target_waiting=8, initial=2, min_limit=2, step=STEP)
-    traj, reasons = drive(ctrl, warm(ctrl, 2), [healthy(2, waiting=100)] * 4)
-    assert traj == [2] * 4 and set(reasons) == {"hold:floor"}, (traj, reasons)
+    assert set(reasons) == {"hold:floor"}, reasons
+    assert "cut:bp" not in reasons, reasons
 
 
 def test_backpressure_cuts_on_a_share_of_outcomes_not_on_any_event():
     """One row that always 500s is one backpressure event among hundreds of successes at a
     large window: not overload, so no cut. 14 events in 270 outcomes (5.2%) is overload."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = warm(ctrl, 64)
     assert ctrl.decide(healthy(limit, backpressure=1, successes=256), limit) >= limit
     assert ctrl.last_reason != "cut:bp"
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = warm(ctrl, 64)
     assert ctrl.decide(healthy(limit, backpressure=14, successes=256), limit) == limit // 2
     assert ctrl.last_reason == "cut:bp"
 
 
 def test_backpressure_with_no_successes_always_cuts():
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = warm(ctrl, 64)
     assert ctrl.decide(healthy(limit, backpressure=1, successes=0), limit) == limit // 2
     assert ctrl.last_reason == "cut:bp"
 
 
 def test_bp_frac_zero_cuts_on_any_event():
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP, bp_frac=0.0)
+    ctrl = Auto(initial=64, bp_frac=0.0)
     limit = warm(ctrl, 64)
     assert ctrl.decide(healthy(limit, backpressure=1, successes=256), limit) == limit // 2
     assert ctrl.last_reason == "cut:bp"
@@ -346,7 +330,7 @@ def test_a_fixed_set_of_failing_rows_cuts_once_but_sustained_failures_keep_cutti
     every retry. Failures on 6% of NEW rows every tick (overload-shaped) keep cutting."""
 
     def run(bp_frac, first, rest):
-        ctrl = Auto(target_waiting=8, initial=128, max_limit=128, step=STEP, bp_frac=bp_frac)
+        ctrl = Auto(initial=128, max_limit=128, bp_frac=bp_frac)
         limit = warm(ctrl, 128)
         return drive(ctrl, limit, [first] + rest)
 
@@ -367,7 +351,7 @@ def test_a_fixed_set_of_failing_rows_cuts_once_but_sustained_failures_keep_cutti
 def test_trial_waits_for_a_window_of_completions():
     """Long generations: a trial opens only once `limit` completions (and two throughput
     samples) have arrived at the current window."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     slow = healthy(16, successes=4, tok_s=400.0)  # 4 completions per tick at 16
     traj, reasons = drive(ctrl, 16, [slow] * 4)
     assert traj == [16, 16, 16, 32], (traj, reasons)  # 16 acks arrive on the 4th tick
@@ -377,7 +361,7 @@ def test_trial_waits_for_a_window_of_completions():
 def test_input_bound_ticks_are_not_evidence():
     """A window starved by the source completes little and delivers few tokens. Those ticks
     say nothing about the engine: the next trial's reference reading excludes them."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     limit = warm(ctrl, 16)
     starved = healthy(16, inflight=4, successes=2, tok_s=50.0, input_bound=True)
     resumed = healthy(16, tok_s=2000.0)
@@ -390,7 +374,7 @@ def test_input_bound_ticks_are_not_evidence():
 def test_partially_used_window_is_not_evidence():
     """A source hiccup leaves the window a quarter full and throughput low. Those ticks say
     nothing about the engine: the next trial's reference reading excludes them."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     limit = warm(ctrl, 16)
     thin = healthy(16, inflight=4, successes=2, tok_s=200.0)
     resumed = healthy(16, tok_s=2000.0)
@@ -403,7 +387,7 @@ def test_partially_used_window_is_not_evidence():
 def test_cold_start_neither_grows_nor_stalls():
     """Before the first completion the request latency is unknown: a full window
     with nothing back yet is not evidence of headroom, nor yet of a wedge."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = drive(ctrl, 16, [healthy(16, successes=0, tok_s=None)] * 5)
     assert traj == [16] * 5 and set(reasons) == {"hold:ack"}, (traj, reasons)
 
@@ -416,7 +400,7 @@ def test_no_trial_on_a_zero_reading():
     assert Reading(tok_s=0.0, rows_s=0.0).nothing is True
     assert Reading(tok_s=None, rows_s=0.0).nothing is True
     assert Reading(tok_s=0.0, rows_s=32.0).nothing is False
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = drive(ctrl, 16, [healthy(16, successes=0, tok_s=0.0)] * 2)
     assert traj == [16, 16] and reasons == ["hold:ack", "hold:ack"], (traj, reasons)
 
@@ -425,7 +409,7 @@ def test_zero_token_successes_judge_trials_by_rows_per_second():
     """An endpoint reporting explicit 0 tokens on successful rows still delivers rows: a 0 -> 0
     token comparison falls back to rows/s, so trials open and are kept or reverted on rows/s
     instead of freezing at hold:ack."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=0.0)] * 2)
     assert (traj[-1], reasons[-1]) == (32, "trial:up") and isinstance(ctrl.state.phase, Trial)
     assert ctrl.state.phase.ref.rows_s == 32.0 and ctrl.state.phase.ref.tok_s == 0.0
@@ -433,7 +417,7 @@ def test_zero_token_successes_judge_trials_by_rows_per_second():
     traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=0.0, successes=64)] * 3)
     assert traj == [32, 32, 16] and reasons == ["hold:ack", "hold:ack", "revert"], (traj, reasons)
 
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=0.0)] * 2)
     assert (traj[-1], reasons[-1]) == (32, "trial:up")
     # rows/s doubles at the trial window (128 successes per 2 s tick): kept
@@ -445,7 +429,7 @@ def test_zero_then_positive_tokens_are_compared_by_rows_per_second():
     """The reference reported 0 tokens and the trial reports positive tokens with the same
     rows/s: comparing tokens would give inf (a false gain), so the trial is judged on rows/s
     and reverted."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=0.0)] * 2)
     assert (traj[-1], reasons[-1]) == (32, "trial:up")
     traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=1000.0, successes=64)] * 3)
@@ -456,7 +440,7 @@ def test_positive_then_zero_tokens_are_compared_by_rows_per_second():
     """The reference reported positive tokens and the trial reports 0 tokens while rows/s
     doubles: comparing tokens would give 0 (a false loss), so the trial is judged on rows/s
     and kept."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=1600.0)] * 2)
     assert (traj[-1], reasons[-1]) == (32, "trial:up")
     traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=0.0)] * 2)
@@ -466,7 +450,7 @@ def test_positive_then_zero_tokens_are_compared_by_rows_per_second():
 def test_no_trial_while_the_window_is_silent():
     """An evidence window is in, but the window is full with nothing completing this tick:
     no trial opens until completions resume."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     limit = warm(ctrl, 16)
     traj, reasons = drive(ctrl, limit, [healthy(16, successes=0, tok_s=1600.0)])
     assert (traj, reasons) == ([16], ["hold:ack"])
@@ -477,14 +461,14 @@ def test_no_trial_while_the_window_is_silent():
 def test_completions_per_second_stand_in_when_tokens_are_unreported():
     """With tok_s=None the throughput reading is completions per second: completions that
     grow with the window keep a wider trial; flat completions revert it."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = drive(ctrl, 16, [healthy(16, tok_s=None, successes=32)] * 2)
     assert reasons[-1] == "trial:up" and isinstance(ctrl.state.phase, Trial), (reasons, ctrl.state.phase)
     assert ctrl.state.phase.ref.rows_s == 32 / TICK_S, ctrl.state.phase
     traj, reasons = drive(ctrl, 32, [healthy(32, tok_s=None, successes=64)] * 2)
     assert reasons[-1] == "hold:kept" and traj[-1] == 32, reasons
 
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     limit, reasons = 16, []
     while "revert" not in reasons:
         limit = ctrl.decide(healthy(limit, tok_s=None, successes=64), limit)  # flat completions
@@ -498,35 +482,11 @@ def test_completions_per_second_stand_in_when_tokens_are_unreported():
 def test_idle_fast_engine_holds():
     """Completions flowing with the window mostly empty: the source, not the
     engine, is the limit. Neither a stall (window full) nor headroom (window used)."""
-    ctrl = Auto(target_waiting=8, initial=32, step=STEP)
+    ctrl = Auto(initial=32)
     limit = warm(ctrl, 32)
     idle = healthy(limit, inflight=limit // 4, successes=40, tok_s=4000.0)
     traj, reasons = drive(ctrl, limit, [idle] * 8)
     assert traj == [limit] * 8 and set(reasons) == {"hold"}, (traj, reasons)
-
-
-# --- queue-driven step-down -------------------------------------------------
-
-
-def test_queue_step_down_holds_while_the_old_window_drains():
-    """A standing queue with 30 s generations: the step-down cannot show in the
-    queue until the old window drains, so stepping again each tick walks the
-    limit to the floor. One reduction, then the same cooldown as a halving."""
-    ctrl = Auto(target_waiting=8, initial=40, step=STEP)
-    limit = warm(ctrl, 40)
-    backlog = healthy(limit, waiting=20, latency_s=30.0)  # 20 > hi (16)
-    traj, reasons = drive(ctrl, limit, [backlog] * 5)
-    assert traj == [32] * 5 and reasons == ["cut:queue"] + ["hold:cooldown"] * 4, (traj, reasons)
-
-
-def test_cold_engine_queueing_the_initial_window_is_not_a_backlog():
-    """A cold engine queues the whole initial window while it warms up. Until
-    something has completed, the queue gauge is not a backlog signal."""
-    ctrl = Auto(target_waiting=8, initial=32, step=STEP)
-    cold = healthy(32, waiting=32, running=0, successes=0, tok_s=None)
-    traj, reasons = drive(ctrl, 32, [cold] * 3 + [healthy(32)])
-    assert traj == [32, 32, 32, 64], (traj, reasons)
-    assert reasons == ["hold"] * 3 + ["trial:up"], reasons
 
 
 # --- the climber: trials, judging, backoff ----------------------------------
@@ -535,7 +495,7 @@ def test_cold_engine_queueing_the_initial_window_is_not_a_backlog():
 def test_a_kept_trial_restarts_moves_at_x2():
     """A trial that gains is kept and the next trial is x2 again, so while each doubling pays
     the window keeps doubling (slow-start)."""
-    ctrl = Auto(target_waiting=8, initial=8, step=STEP)
+    ctrl = Auto(initial=8)
     traj, reasons = climb(ctrl, 8, 16, knee(512))
     trials = [lim for lim, r in zip(traj, reasons, strict=True) if r == "trial:up"]
     assert trials == [16, 32, 64, 128], (traj, reasons)
@@ -545,7 +505,7 @@ def test_a_kept_trial_restarts_moves_at_x2():
 def test_a_gain_is_kept_before_the_trial_settles():
     """A gain from a wider window counts as soon as its evidence is in, even with a long
     latency still to wait out."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     traj, reasons = climb(ctrl, 16, 4, knee(512), latency_s=30.0)
     assert reasons == ["hold:ack", "trial:up", "hold:ack", "hold:kept"] and traj[-1] == 32, reasons
 
@@ -553,7 +513,7 @@ def test_a_gain_is_kept_before_the_trial_settles():
 def test_a_trial_without_gain_is_reverted_only_once_settled():
     """A wider trial that does not gain is reverted only after three ticks and two latencies
     scaled by new/old window (Little's law); until then it holds its window."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     origin, trial, _, _ = climb_until(ctrl, 16, "trial:up", flat, latency_s=5.0)
     assert (origin, trial) == (16, 32)
     settle_s = 2 * 5.0 * (32 / 16)  # 20 s
@@ -563,7 +523,7 @@ def test_a_trial_without_gain_is_reverted_only_once_settled():
     assert set(reasons[: judged - 1]) == {"hold:ack"} and traj[: judged - 1] == [32] * (judged - 1)
     assert traj[judged - 1] == 16
 
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)  # no latency: three ticks
+    ctrl = Auto(initial=16)  # no latency: three ticks
     climb_until(ctrl, 16, "trial:up", flat)
     _, reasons = climb(ctrl, 32, 3, flat)
     assert reasons == ["hold:ack", "hold:ack", "revert"], reasons
@@ -572,7 +532,7 @@ def test_a_trial_without_gain_is_reverted_only_once_settled():
 def test_reverts_back_off_and_walk_through_moves():
     """Each revert moves on to the next factor of MOVES (x2, x4, x1.5, x1.25, x7/8) and doubles
     the evidence windows waited before the next trial (1, 2, 4 ... capped at 32)."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     limit, trials, plateaus, waited = 16, [], [], 0
     for _ in range(3000):
         new = ctrl.decide(healthy(limit, tok_s=knee(16)(limit)), limit)
@@ -593,7 +553,7 @@ def test_reverts_back_off_and_walk_through_moves():
 def test_a_trial_holds_its_window_until_judged():
     """While a trial is pending nothing else moves the window: no further trial, no idle hold,
     only hold:ack until its verdict."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     climb_until(ctrl, 16, "trial:up", flat, latency_s=20.0)
     traj, reasons = climb(ctrl, 32, 39, flat, latency_s=20.0)  # settles after 2 * 20 * 2 = 80 s
     assert traj == [32] * 39 and set(reasons) == {"hold:ack"}, (traj, reasons)
@@ -602,20 +562,19 @@ def test_a_trial_holds_its_window_until_judged():
 
 
 def test_a_cut_during_a_trial_goes_no_higher_than_its_origin():
-    """A non-queue cut while a trial is open fails the trial: the window drops to at most where
+    """A cut while a trial is open fails the trial: the window drops to at most where
     the trial began, no revert follows, and the next trial uses the next move after a doubled
-    backoff. (A queue cut uses the queue's own target and may stay above origin, though below
-    the trial window.)"""
-    ctrl = Auto(target_waiting=8, initial=32, step=STEP)
+    backoff."""
+    ctrl = Auto(initial=32)
     origin, trial, _, _ = climb_until(ctrl, 32, "trial:up", flat, latency_s=1.0)
     assert (origin, trial) == (32, 64)
-    traj, reasons = drive(ctrl, trial, [healthy(trial, waiting=100, latency_s=1.0)])  # cap at half: 64 -> 32
-    assert (traj, reasons) == ([32], ["cut:queue"])
+    traj, reasons = drive(ctrl, trial, [healthy(trial, successes=0, tok_s=0.0, latency_s=1.0)] * 3)
+    assert traj[-1] == 32 and reasons[-1] == "cut:stall", (traj, reasons)
     _, after, _, seen = climb_until(ctrl, 32, "trial:up", flat, latency_s=1.0)
     assert "revert" not in seen and seen.count("hold:plateau") == 1, seen
     assert after == 128, after  # x4, the move after the failed x2
 
-    ctrl = Auto(target_waiting=8, initial=16, max_limit=1024, step=STEP)
+    ctrl = Auto(initial=16, max_limit=1024)
     climb_until(ctrl, 16, "revert", flat, latency_s=1.0)  # x2 reverted: next is x4
     origin, trial, _, _ = climb_until(ctrl, 16, "trial:up", flat, latency_s=1.0)
     assert (origin, trial) == (16, 64)
@@ -626,7 +585,7 @@ def test_a_cut_during_a_trial_goes_no_higher_than_its_origin():
 def test_a_down_trial_is_kept_when_throughput_holds():
     """x7/8 is kept if throughput falls by less than `improve`: a narrower window that delivers
     the same is better."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     origin, trial, _, _ = climb_until(ctrl, 16, "trial:down", flat, latency_s=1.0)
     assert (origin, trial) == (16, 14)
     _, after, _, seen = climb_until(ctrl, trial, "hold:kept", flat, latency_s=1.0)
@@ -641,7 +600,7 @@ def test_a_run_of_down_trials_is_judged_against_where_it_began():
     def gentle(limit):  # ~3% less throughput per 7/8 step below 128
         return 10000.0 * (min(limit, 128) / 128) ** 0.23
 
-    ctrl = Auto(target_waiting=8, initial=128, max_limit=128, step=STEP)
+    ctrl = Auto(initial=128, max_limit=128)
     traj, reasons = climb(ctrl, 128, 1500, gentle, latency_s=1.0)
     judged = ("trial:down", "hold:kept", "revert")
     moves = [(lim, r) for lim, r in zip(traj, reasons, strict=True) if r in judged]
@@ -654,7 +613,7 @@ def test_a_run_of_down_trials_is_judged_against_where_it_began():
 
 def test_at_max_limit_reports_hold_ceiling_and_opens_no_wider_trial():
     """At max_limit every wider move is empty: each is skipped as hold:ceiling, never a trial:up."""
-    ctrl = Auto(target_waiting=8, initial=32, max_limit=32, step=STEP)
+    ctrl = Auto(initial=32, max_limit=32)
     traj, reasons = climb(ctrl, 32, 8, knee(512))
     assert traj == [32] * 8 and "trial:up" not in reasons, (traj, reasons)
     assert reasons.count("hold:ceiling") == 4, reasons  # x2, x4, x1.5, x1.25
@@ -663,7 +622,7 @@ def test_at_max_limit_reports_hold_ceiling_and_opens_no_wider_trial():
 
 def test_at_min_limit_reports_hold_floor_and_opens_no_narrower_trial():
     """At min_limit the x7/8 move is empty: it is skipped as hold:floor, never a trial:down."""
-    ctrl = Auto(target_waiting=8, initial=2, min_limit=2, step=STEP)
+    ctrl = Auto(initial=2, min_limit=2)
     traj, reasons = climb(ctrl, 2, 400, flat)
     assert "trial:down" not in reasons and "hold:floor" in reasons, reasons
     assert min(traj) == 2
@@ -683,7 +642,7 @@ def ceiling_at_64(ctrl):
 
 def test_a_backpressure_ceiling_stops_growth_an_eighth_below_it():
     """After backpressure at 64, growth stops at 56 even while throughput would still rise."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = ceiling_at_64(ctrl)
     traj, reasons = climb(ctrl, limit, 100, knee(512), latency_s=1.0)
     assert max(traj) == 56 and traj[-1] == 56, (traj, reasons)
@@ -692,7 +651,7 @@ def test_a_backpressure_ceiling_stops_growth_an_eighth_below_it():
 
 def test_no_down_trial_at_a_backpressure_ceiling():
     """Sitting just under a backpressure ceiling, the x7/8 move is skipped: nothing waits there."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = ceiling_at_64(ctrl)
     traj, reasons = climb(ctrl, limit, 120, knee(512), latency_s=1.0)
     assert traj[-1] == 56 and "trial:down" not in reasons, (traj, reasons)
@@ -700,7 +659,7 @@ def test_no_down_trial_at_a_backpressure_ceiling():
 
 def test_a_skipped_down_move_at_a_backpressure_ceiling_is_not_reported_as_the_floor():
     """hold:floor means the window is at min_limit; skipping x7/8 under a ceiling is hold:ceiling."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = ceiling_at_64(ctrl)
     traj, reasons = climb(ctrl, limit, 100, knee(512), latency_s=1.0)
     assert "hold:floor" not in reasons, reasons
@@ -708,7 +667,7 @@ def test_a_skipped_down_move_at_a_backpressure_ceiling_is_not_reported_as_the_fl
 
 def test_re_meeting_a_known_ceiling_steps_under_it():
     """Backpressure again at a ceiling met before steps the window an eighth down, not in half."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = ceiling_at_64(ctrl)
     traj, _ = climb(ctrl, limit, 100, knee(512), latency_s=1.0)
     assert traj[-1] == 56
@@ -720,7 +679,7 @@ def test_continued_backpressure_after_stepping_under_a_ceiling_halves():
     """#122: after stepping an eighth below a ceiling while holding (56 -> 49), continued
     backpressure means real capacity dropped: the next cuts halve (49 -> 24 -> 12) instead of
     ratcheting down by 1/8 per cut."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = ceiling_at_64(ctrl)
     traj, _ = climb(ctrl, limit, 100, knee(512), latency_s=1.0)
     assert traj[-1] == 56
@@ -743,7 +702,7 @@ def test_probing_up_into_a_stepped_ceiling_steps_back_instead_of_halving():
     """When a ceiling has stepped=True (after 56 -> 49), a later upward trial climbing back into
     [_below(ceiling), ceiling) still steps back to origin rather than halving, and a clean
     BP_CEILING_RELEASE_S clears `stepped` on `seen_ceiling`."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP, seed=0)
+    ctrl = Auto(initial=64, seed=0)
     limit = ceiling_at_64(ctrl)
     traj, _ = climb(ctrl, limit, 100, knee(512), latency_s=1.0)
     assert traj[-1] == 56
@@ -751,15 +710,20 @@ def test_probing_up_into_a_stepped_ceiling_steps_back_instead_of_halving():
     assert (ctrl.last_reason, limit) == ("cut:bp", 49) and ctrl.state.ceiling is not None
     assert ctrl.state.ceiling.stepped is True
 
-    # A queue cut drops below 49, then a trial:up climbs back to 49 (< ceiling.limit=56) and hits BP:
-    # probing_up keeps it from halving 49 -> 24.
+    # A stall cut drops below 49 (49 -> 24), then trials climb back to 48 -> 49 (< ceiling.limit=56)
+    # and hit BP: probing_up keeps it from halving 49 -> 24, stepping back to origin instead.
     traj, _ = climb(ctrl, limit, 10, knee(512), latency_s=1.0)  # settle cooldown
-    dropped = ctrl.decide(healthy(traj[-1], waiting=30, latency_s=1.0), traj[-1])
-    assert ctrl.last_reason == "cut:queue" and dropped < 49
-    _, probed, _, _ = climb_until(ctrl, dropped, "trial:up", knee(512), latency_s=1.0)
-    assert probed == 49  # capped at _below(56)
+    traj_s, reasons_s = drive(ctrl, traj[-1], [healthy(traj[-1], successes=0, tok_s=0.0, latency_s=1.0)] * 3)
+    assert reasons_s[-1] == "cut:stall" and traj_s[-1] < 49
+    cur = traj_s[-1]
+    while True:
+        origin, probed, _, _ = climb_until(ctrl, cur, "trial:up", knee(512), latency_s=1.0)
+        if probed == 49:
+            break
+        cur = probed
+    assert origin > 24 and probed == 49  # capped at _below(56)
     back = ctrl.decide(healthy(probed, backpressure=probed, latency_s=1.0), probed)
-    assert (ctrl.last_reason, back) == ("cut:bp", dropped)
+    assert (ctrl.last_reason, back) == ("cut:bp", min(43, origin))
 
     # Running cleanly past BP_CEILING_RELEASE_S releases ceiling with stepped=False on seen_ceiling
     ticks = int(BP_CEILING_RELEASE_S / TICK_S)
@@ -771,7 +735,7 @@ def test_probing_up_into_a_stepped_ceiling_steps_back_instead_of_halving():
 def test_a_ceiling_is_released_after_the_release_time():
     """With no backpressure for BP_CEILING_RELEASE_S, growth past the old ceiling resumes, and
     meeting that same limit again steps under it rather than halving."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = ceiling_at_64(ctrl)
     ticks = int(BP_CEILING_RELEASE_S / TICK_S)
     traj, _ = climb(ctrl, limit, ticks - 5, knee(512), latency_s=1.0)
@@ -779,7 +743,7 @@ def test_a_ceiling_is_released_after_the_release_time():
     traj, _ = climb(ctrl, traj[-1], 200, knee(512), latency_s=1.0)
     assert max(traj) > 64, max(traj)
 
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP, seed=0)
+    ctrl = Auto(initial=64, seed=0)
     limit = ceiling_at_64(ctrl)
     traj, _ = climb(ctrl, limit, ticks - 5, knee(512), latency_s=1.0)  # held at 56, not yet released
     _, limit, _, _ = climb_until(ctrl, traj[-1], "trial:up", knee(512), latency_s=1.0)
@@ -792,7 +756,7 @@ def test_a_released_ceiling_does_not_cap_a_climb_under_a_higher_active_one():
     """The probe cap is for the first move past a released ceiling. Once a higher ceiling is
     active (met since, so the engine ran above the old one), only the active ceiling bounds a
     climb: a cut back under the old one does not make the climb stop an eighth past it."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = ceiling_at_64(ctrl)
     ticks = int(BP_CEILING_RELEASE_S / TICK_S)
     traj, _ = climb(ctrl, limit, ticks + 100, knee(512), latency_s=1.0)  # released, and climbed past it
@@ -807,7 +771,7 @@ def test_a_released_ceiling_does_not_cap_a_climb_under_a_higher_active_one():
 def test_a_released_ceiling_at_the_floor_is_probed_an_eighth_past():
     """min_limit at the ceiling: the cut cannot go under it, so the window is still at the
     ceiling when it is released. The first probe still goes only an eighth past it."""
-    ctrl = Auto(target_waiting=8, initial=64, min_limit=64, step=STEP)
+    ctrl = Auto(initial=64, min_limit=64)
     limit = warm(ctrl, 64)
     limit = ctrl.decide(healthy(64, backpressure=64, latency_s=1.0), limit)
     assert ctrl.state.ceiling is not None
@@ -825,14 +789,14 @@ def test_escapes_false_plateau_with_lag():
     """Completions and throughput lag admission by two ticks, so the first readings after
     each widening still describe the old window. The climber must still reach a capacity
     of 512, not stall at a false plateau."""
-    ctrl = Auto(target_waiting=8, initial=8, step=STEP)
+    ctrl = Auto(initial=8)
     traj = drive_lagged(ctrl, 8, 60, lambda lim: min(lim, 512) * 100.0, lag=2)
     assert 512 in traj, f"stuck below capacity despite headroom: {traj}"
 
 
 def test_bounded_at_real_knee():
     """True knee at 16: throughput never improves past it, so wider trials revert."""
-    ctrl = Auto(target_waiting=8, initial=8, step=STEP)
+    ctrl = Auto(initial=8)
     traj = drive_lagged(ctrl, 8, 200, lambda lim: min(lim, 16) * 100.0, lag=1)
     assert max(traj) <= 16 * 4, f"ran away past the knee: {traj}"
     assert sum(t == 16 for t in traj[50:]) >= 0.7 * len(traj[50:]), traj
@@ -846,14 +810,10 @@ def test_blind_growth_reaches_the_engine_capacity(cap):
     for _ in range(400):
         served = min(hist[max(0, len(hist) - 2)], cap)  # throughput lags the window by a tick
         obs = dict(
-            waiting=None,
-            running=None,
             inflight=limit,
             backpressure=0,
             successes=served,
             input_bound=False,
-            kv=None,
-            hits=None,
             tok_s=served * 100.0,
         )
         limit = ctrl.decide(obs, limit)
@@ -875,14 +835,10 @@ def test_blind_growth_against_a_hard_429_wall_stays_bounded(cap):
         served = min(seen, cap)
         bp = max(1, served // 12) if seen > cap else 0  # ~8% of outcomes rejected above the wall
         obs = dict(
-            waiting=None,
-            running=None,
             inflight=limit,
             backpressure=bp,
             successes=served,
             input_bound=False,
-            kv=None,
-            hits=None,
             tok_s=served * 100.0,
         )
         limit = ctrl.decide(obs, limit)
@@ -905,7 +861,6 @@ def test_auto_invalid_bounds_raise():
     cases: tuple[dict[str, Any], ...] = (
         dict(min_limit=0),
         dict(max_limit=1, min_limit=2),
-        dict(step=0),
         dict(stall_ticks=0),
         dict(bp_frac=-0.1),
         dict(bp_frac=1.5),
@@ -917,7 +872,7 @@ def test_auto_invalid_bounds_raise():
 
 def test_decide_reports_a_reason_for_every_tick():
     """Every tick names one reason from the documented set."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
+    ctrl = Auto(initial=16)
     assert ctrl.last_reason == "hold"
     seen = set()
     limit = 16
@@ -925,8 +880,6 @@ def test_decide_reports_a_reason_for_every_tick():
         [healthy(16)] * 6
         + [healthy(32, backpressure=1, successes=0)]
         + [healthy(16, input_bound=True)]
-        + [healthy(16, kv=0.95, hits=0.1)]
-        + [healthy(16, waiting=100)] * 3
         + [healthy(8)] * 40
     )
     for obs in obs_seq:
@@ -950,15 +903,15 @@ def test_a_trial_is_judged_on_its_own_window_readings():
     """30 s requests: readings from the first two latencies after a move still describe the old
     window. A real 6% gain is kept once the trial window's own readings arrive, not averaged
     away with the old ones (then the next trial opens)."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
-    limit = open_trial(ctrl, 16, healthy(16, tok_s=100.0, latency_s=30.0, waiting=None))
+    ctrl = Auto(initial=16)
+    limit = open_trial(ctrl, 16, healthy(16, tok_s=100.0, latency_s=30.0))
     assert limit == 32
     reasons = []
     for _ in range(28):  # 56 s: still the old window's completions
-        limit = ctrl.decide(healthy(limit, tok_s=100.0, latency_s=30.0, waiting=None), limit)
+        limit = ctrl.decide(healthy(limit, tok_s=100.0, latency_s=30.0), limit)
         reasons.append(ctrl.last_reason)
     for _ in range(32):  # the trial window's own readings: up 6%
-        limit = ctrl.decide(healthy(limit, tok_s=106.0, latency_s=30.0, waiting=None), limit)
+        limit = ctrl.decide(healthy(limit, tok_s=106.0, latency_s=30.0), limit)
         reasons.append(ctrl.last_reason)
     assert "hold:kept" in reasons and "revert" not in reasons[: reasons.index("hold:kept")], reasons
 
@@ -966,18 +919,18 @@ def test_a_trial_is_judged_on_its_own_window_readings():
 def test_a_latency_first_seen_mid_trial_extends_the_wait():
     """The trial opened before any latency was known; a 30 s latency reported afterwards makes it
     wait two latencies at the trial window before a verdict, not three ticks."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
-    limit = open_trial(ctrl, 16, healthy(16, tok_s=100.0, waiting=None))
-    traj, reasons = drive(ctrl, limit, [healthy(limit, tok_s=100.0, latency_s=30.0, waiting=None)] * 20)
+    ctrl = Auto(initial=16)
+    limit = open_trial(ctrl, 16, healthy(16, tok_s=100.0))
+    traj, reasons = drive(ctrl, limit, [healthy(limit, tok_s=100.0, latency_s=30.0)] * 20)
     assert "revert" not in reasons and traj == [32] * 20, (traj, reasons)
 
 
 def test_throughput_units_are_compared_like_with_like():
     """The reference was taken in completions/s (no tokens reported); tokens appearing during the
     trial are not a gain: the trial is judged in completions/s."""
-    ctrl = Auto(target_waiting=8, initial=16, step=STEP)
-    limit = open_trial(ctrl, 16, healthy(16, tok_s=None, waiting=None, successes=16))
-    traj, reasons = drive(ctrl, limit, [healthy(limit, tok_s=100.0, waiting=None, successes=16)] * 8)
+    ctrl = Auto(initial=16)
+    limit = open_trial(ctrl, 16, healthy(16, tok_s=None, successes=16))
+    traj, reasons = drive(ctrl, limit, [healthy(limit, tok_s=100.0, successes=16)] * 8)
     assert "hold:kept" not in reasons, reasons
 
 
@@ -985,25 +938,14 @@ def test_a_backpressure_ceiling_is_released_after_a_clean_stretch():
     """However much backpressure came before (a falling limit, an outage), a ceiling is released
     BP_CEILING_RELEASE_S after it was last met: a provider's limit can rise. The old ceiling is
     kept as seen_ceiling, so meeting it again steps under it rather than halving."""
-    ctrl = Auto(target_waiting=8, initial=2, min_limit=2, step=STEP)
+    ctrl = Auto(initial=2, min_limit=2)
     limit = 2
     for _ in range(40):
-        limit = ctrl.decide(healthy(limit, backpressure=1, successes=0, waiting=None), limit)
+        limit = ctrl.decide(healthy(limit, backpressure=1, successes=0), limit)
     assert ctrl.state.ceiling is not None
     for _ in range(int(BP_CEILING_RELEASE_S / TICK_S) + 2):
-        limit = ctrl.decide(healthy(limit, waiting=None), limit)
+        limit = ctrl.decide(healthy(limit), limit)
     assert ctrl.state.ceiling is None and ctrl.state.seen_ceiling is not None
-
-
-def test_a_queue_cut_steps_down_by_the_excess_within_bounds():
-    """The gauge says how far past the engine's capacity the window is: the cut steps down by
-    the excess queue, at least `step` and at most half the window (another client's requests
-    may be queued too)."""
-    for waiting, expected in [(20, 64 - STEP), (40, 64 - 24), (500, 32)]:
-        ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-        limit = warm(ctrl, 64)
-        assert ctrl.decide(healthy(limit, waiting=waiting), limit) == expected, waiting
-        assert ctrl.last_reason == "cut:queue"
 
 
 def test_evidence_counts_only_the_completions_of_the_samples_kept():
@@ -1011,9 +953,9 @@ def test_evidence_counts_only_the_completions_of_the_samples_kept():
     recent ticks delivered nothing."""
     from saturate.controller import MAX_SAMPLES
 
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
+    ctrl = Auto(initial=64)
     limit = 64
-    slow = dict(waiting=None, latency_s=60.0)  # 60 s requests: a quiet window is no stall yet
+    slow = dict(latency_s=60.0)  # 60 s requests: a quiet window is no stall yet
     ctrl.decide(healthy(limit, successes=64, tok_s=6400.0, **slow), limit)  # one burst
     for _ in range(MAX_SAMPLES + 2):  # then nothing completes
         ctrl.decide(healthy(limit, successes=0, tok_s=0.0, **slow), limit)
@@ -1023,8 +965,8 @@ def test_evidence_counts_only_the_completions_of_the_samples_kept():
 def test_slow_requests_accumulate_evidence_past_max_samples():
     """Requests slower than MAX_SAMPLES ticks (~32 s) still complete a full window of `limit`
     rows across more ticks, so Auto opens a trial instead of starving in hold:ack."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-    slow = healthy(64, waiting=0, successes=2, tok_s=200.0, latency_s=64.0)  # 32 ticks for 64 acks
+    ctrl = Auto(initial=64)
+    slow = healthy(64, successes=2, tok_s=200.0, latency_s=64.0)  # 32 ticks for 64 acks
     traj, reasons = drive(ctrl, 64, [slow] * 32)
     assert reasons[:-1] == ["hold:ack"] * 31
     assert reasons[-1] == "trial:up" and traj[-1] == 128
@@ -1034,85 +976,17 @@ def test_slow_overshooting_trial_still_judges_and_reverts():
     """When a widening trial pushes latency past MAX_SAMPLES ticks (~32 s), judge_trial still
     collects `limit` completions and reverts an unproductive overshoot instead of staying stuck
     in Trial forever."""
-    ctrl = Auto(target_waiting=8, initial=64, max_limit=512, step=STEP)
+    ctrl = Auto(initial=64, max_limit=512)
     limit = 64
     for _ in range(10):
-        limit = ctrl.decide(healthy(limit, waiting=None, successes=10, tok_s=1000.0, latency_s=12.8), limit)
+        limit = ctrl.decide(healthy(limit, successes=10, tok_s=1000.0, latency_s=12.8), limit)
         if ctrl.last_reason == "trial:up":
             break
     assert limit == 128 and isinstance(ctrl.state.phase, Trial)
     # 3 completions/tick at limit=128 (~42 s latency -> only 48 completions per 16 ticks) and lower tok/s
-    traj, reasons = drive(
-        ctrl, limit, [healthy(128, waiting=None, successes=3, tok_s=300.0, latency_s=42.0)] * 60
-    )
+    traj, reasons = drive(ctrl, limit, [healthy(128, successes=3, tok_s=300.0, latency_s=42.0)] * 60)
     assert "revert" in reasons, reasons
     assert traj[-1] == 64
-
-
-FULL = dict(kv=0.99, hits=0.0)  # a full KV cache, unique prompts
-
-
-def test_preemptions_are_counted_from_the_first_reading_and_a_reset_counts_as_one():
-    """The engine's counter is cumulative: its first reading is the baseline (preemptions
-    before this run are not this window's). A full cache with a preemption this tick halves
-    the window. A counter that goes down (a restart, perhaps of one engine among several whose
-    counters are summed, hiding another's preemptions) counts as a preemption: the KV rule
-    acts as it does without a counter."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-    ctrl.decide(healthy(64, preempts=500, **FULL), 64)
-    assert ctrl.state.preempted == 0 and ctrl.last_reason != "cut:kv"
-    ctrl.decide(healthy(64, preempts=501), 64)  # a preemption with room in the cache: no cut
-    assert ctrl.state.preempted == 1 and ctrl.last_reason != "cut:kv"
-    new = ctrl.decide(healthy(64, preempts=502, **FULL), 64)
-    assert (ctrl.state.preempted, ctrl.last_reason, new) == (1, "cut:kv", 32)
-
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-    ctrl.decide(healthy(64, preempts=110, **FULL), 64)  # engines at 100 and 10
-    new = ctrl.decide(healthy(64, preempts=11, **FULL), 64)  # the first restarted, the second preempted
-    assert (ctrl.state.preempted, ctrl.last_reason, new) == (1, "cut:kv", 32)
-
-
-def test_a_full_kv_cache_without_preemptions_is_not_a_cut_where_they_are_counted():
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-    for _ in range(5):
-        ctrl.decide(healthy(64, preempts=7, **FULL), 64)
-        assert ctrl.last_reason != "cut:kv"
-
-
-def test_a_preemption_with_room_in_the_cache_is_not_a_cut():
-    """A preemption while KV is low (another client's burst passed) is not this window's limit."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-    ctrl.decide(healthy(64, preempts=0), 64)
-    ctrl.decide(healthy(64, preempts=5), 64)
-    assert ctrl.last_reason != "cut:kv"
-
-
-def test_preemptions_during_a_cooldown_are_not_charged_to_the_next_window():
-    """A cut's cooldown sees the old window drain: preemptions then belong to it. The counter's
-    baseline moves every tick, so the first tick after the cooldown counts only its own."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-    ctrl.decide(healthy(64, preempts=0, **FULL), 64)
-    limit = ctrl.decide(healthy(64, preempts=10, **FULL), 64)
-    assert (ctrl.last_reason, limit) == ("cut:kv", 32)
-    count, cooled = 10, 0
-    while isinstance(ctrl.state.phase, Settling) and ctrl.state.clock + TICK_S <= ctrl.state.phase.until:
-        count += 10  # the draining old window keeps preempting
-        limit = ctrl.decide(healthy(limit, preempts=count, **FULL), limit)
-        assert ctrl.last_reason == "hold:cooldown"
-        cooled += 1
-    assert cooled >= 1
-    limit = ctrl.decide(healthy(limit, preempts=count, **FULL), limit)  # the new window: none
-    assert ctrl.last_reason != "cut:kv" and limit == 32
-
-
-def test_a_gap_in_the_counter_starts_a_new_baseline():
-    """A reading missing (the scrape failed) between two counts: what happened in the gap is
-    not charged to the window that follows it."""
-    ctrl = Auto(target_waiting=8, initial=64, step=STEP)
-    ctrl.decide(healthy(64, preempts=100, **FULL), 64)
-    ctrl.decide(healthy(64, preempts=None, kv=None, hits=None), 64)
-    ctrl.decide(healthy(64, preempts=900, **FULL), 64)
-    assert ctrl.state.preempted == 0 and ctrl.last_reason != "cut:kv"
 
 
 def test_reverting_a_down_trial_raises_the_window_back_to_origin():
@@ -1122,7 +996,7 @@ def test_reverting_a_down_trial_raises_the_window_back_to_origin():
     reverted_up = False
     for _ in range(150):
         tok_s = 1000.0 if limit >= 64 else 800.0
-        new = ctrl.decide(healthy(limit, waiting=0, tok_s=tok_s, latency_s=1.0), limit)
+        new = ctrl.decide(healthy(limit, tok_s=tok_s, latency_s=1.0), limit)
         if ctrl.last_reason == "revert" and new > limit:
             assert (limit, new) == (56, 64)
             reverted_up = True
@@ -1141,7 +1015,7 @@ def test_small_windows_step_at_least_one_and_clear_anchor_on_floor():
     seen_limits: list[int] = [limit]
     seen_floor = False
     for _ in range(120):
-        new = ctrl.decide(healthy(limit, waiting=0, tok_s=1000.0, latency_s=1.0), limit)
+        new = ctrl.decide(healthy(limit, tok_s=1000.0, latency_s=1.0), limit)
         if new != limit:
             seen_limits.append(new)
         if ctrl.last_reason == "hold:floor":
@@ -1158,7 +1032,7 @@ def test_small_windows_step_at_least_one_and_clear_anchor_on_floor():
     ctrl = Auto(initial=2, min_limit=2, max_limit=512, seed=0)
     limit = ctrl.initial
     for _ in range(120):
-        new = ctrl.decide(healthy(limit, waiting=0, tok_s=1000.0, latency_s=1.0), limit)
+        new = ctrl.decide(healthy(limit, tok_s=1000.0, latency_s=1.0), limit)
         if ctrl.last_reason == "hold:ceiling":
             raise AssertionError(f"unexpected hold:ceiling at limit={limit} < max={ctrl.max}")
         if (

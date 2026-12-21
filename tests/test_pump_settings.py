@@ -57,7 +57,6 @@ def call(output, endpoint="http://127.0.0.1:9/v1", rows=1, **settings):
         (dict(timeouts={"connect": -1}), "0 <= timeouts['connect'] < inf"),
         (dict(timeouts={"pool": "5"}), "timeouts['pool']"),
         (dict(timeouts=[("connect", 5)]), "timeouts to be a dict or None"),
-        (dict(signal_source="metrics"), "signal_source in ('auto', 'none'), not 'metrics'"),
     ],
 )
 def test_a_setting_outside_its_range_is_refused_before_the_run(tmp_path, monkeypatch, settings, words):
@@ -88,7 +87,6 @@ def test_a_setting_outside_its_range_is_refused_before_the_run(tmp_path, monkeyp
         dict(timeouts={"connect": Decimal("5"), "write": Fraction(5), "pool": np.float64(5.0)}),
         dict(timeouts={"connect": 0, "write": None}),
         dict(timeouts=MappingProxyType({"connect": 5})),
-        dict(signal_source="none"),
     ],
 )
 def test_a_setting_that_works_runs(tmp_path, settings):
@@ -172,7 +170,6 @@ def test_fixed_coerces_whole_counts_to_python_int():
 @pytest.mark.parametrize(
     "settings,words",
     [
-        (dict(signal_source="typo"), "signal_source in ('auto', 'none'), not 'typo'"),
         (dict(read_timeout=-1.0), "0 <= read_timeout < inf, a number or None, not -1.0"),
         (dict(read_timeout=math.inf), "read_timeout"),
         (dict(read_timeout=math.nan), "read_timeout"),
@@ -185,6 +182,7 @@ def test_fixed_coerces_whole_counts_to_python_int():
         (dict(timeouts={"pool": "5"}), "timeouts['pool']"),
         (dict(timeouts={"read": 30}), "unknown phase"),
         (dict(timeouts=[("connect", 5)]), "timeouts to be a dict or None"),
+        (dict(on_tick="none"), "on_tick to be callable or None"),
         (dict(window=5), "window"),
         (dict(window="auto"), "window"),
     ],
@@ -194,21 +192,24 @@ def test_adaptive_client_refuses_settings_like_pump(settings, words):
         AdaptiveClient("http://127.0.0.1:9/v1", **settings)
 
 
-def test_an_invalid_signal_source_is_refused_before_any_network_work(monkeypatch):
-    def never(*args, **kwargs):
-        raise AssertionError("an HTTP client was built")
+def test_removed_signal_args_cannot_silently_shift_positionally():
+    """Removing signal_source/signals/target_waiting/waiting/running must never silently bind
+    stale positional arguments to on_tick, initial, or backpressure."""
+    from saturate import AdaptiveLimiter, Auto, Obs
 
-    monkeypatch.setattr(saturate.core, "HttpClient", never)
-    with pytest.raises(
-        ValueError, match=r"^AdaptiveClient requires signal_source in \('auto', 'none'\), not 'typo'$"
-    ):
-        AdaptiveClient("http://127.0.0.1:9/v1", signal_source=cast(Any, "typo"))
+    with pytest.raises(TypeError):
+        cast(Any, AdaptiveClient)("http://127.0.0.1:9/v1", Fixed(4), None, 60.0, "none")
+    with pytest.raises(TypeError):
+        cast(Any, AdaptiveLimiter)(Fixed(4), None)
+    with pytest.raises(TypeError):
+        cast(Any, Auto)(8)
+    with pytest.raises(TypeError):
+        cast(Any, Obs)(0, 64, 64)
 
 
 @pytest.mark.parametrize(
     "settings",
     [
-        dict(signal_source="none"),
         dict(read_timeout=0),
         dict(read_timeout=Decimal("30")),
         dict(read_timeout=None, retry_budget_s=60),
@@ -227,7 +228,6 @@ def test_adaptive_client_accepts_the_settings_pump_accepts(settings):
 def test_adaptive_client_coerces_timeouts_and_keeps_omitted_defaults():
     client = AdaptiveClient(
         "http://127.0.0.1:9/v1",
-        signal_source="none",
         read_timeout=Decimal("30"),
         timeouts={"connect": Decimal("5")},
     )
@@ -272,7 +272,7 @@ def test_through_treats_non_positive_fail_fast_as_disabled(fail_fast):
     with StubServer(status_for=lambda request: 400) as stub:
 
         async def go():
-            async with AdaptiveClient(stub.endpoint, window=Fixed(1), signal_source="none") as client:
+            async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
                 async with through(
                     client,
                     [("r0", {"text": "row 0"}), ("r1", {"text": "row 1"})],

@@ -141,20 +141,18 @@ controller tick (~2 s), rewritten periodically and once more on normal exit.
 | `t` | seconds since run start |
 | `limit` | window limit this tick |
 | `inflight` | admitted requests in flight |
-| `waiting` / `running` | engine queue gauges (`null` when blind) |
 | `bp` | backpressure events this tick (saturation-shaped 429 without `Retry-After`, 408, timeout, 5xx) |
 | `ok` | requests that succeeded this tick (saturation failures surface in `bp`; poison 3xx/4xx and paced `Retry-After` 429s appear in `error_counts` / `read_errors()`) |
 | `retries` | retry attempts started this tick (`bp` counts each row once; this counts every resend) |
 | `input_bound` | `true` when `bound_by` is `source`, `prep`, or `sink` with `inflight < 0.5 * limit` |
 | `tok_s` | delivered tokens/sec this tick |
-| `kv` / `hits` / `preempts` | KV-cache utilization · prefix-cache hit rate · scheduler preemptions (when exposed) |
 | `reason` | controller decision (`hold`, `trial:up`, `trial:down`, `revert`, `cut:*`, `hold:*`; unknown values are not errors — treat as hold) |
 | `latency_s` | p50 duration of recent successful attempts alone (`null` before first success) |
 | `bound_by` | bottleneck verdict (`engine`, `source`, `prep`, `sink`, `loop`, or `null`) |
 | `source_s` / `prep_s` | seconds in source iterator / `to_request` (`prep_s` summed across prepare workers) |
 | `sink_s` | seconds new rows waited for backlog room because the writer was behind |
 | `prep_n` / `prep_workers` | `to_request` calls measured this tick / worker threads (`0` = event loop) |
-| `loop_lag_s` | seconds beyond tick period and gauge scrape (blocked event loop) |
+| `loop_lag_s` | seconds the event loop was blocked this tick (tick-period overrun or on-loop `parse`) |
 
 ## 7. Agent stdout / stderr
 

@@ -21,7 +21,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Itera
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import pyarrow as pa
 
@@ -31,7 +31,6 @@ from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
-from saturate.signals import CEILING_FLAG
 from saturate.sink import (
     ArrowSchemaLike,
     FileSink,
@@ -53,7 +52,7 @@ from saturate.source import (
 )
 from saturate.sources import bucket_rows, dataset_rows
 from saturate.stats import Stats
-from saturate.telemetry import Tick, advise, advise_input, bound_by_counts, cut_reasons
+from saturate.telemetry import Tick, advise_input, bound_by_counts, cut_reasons
 from saturate.transport import (
     Attempt,
     Failure,
@@ -163,7 +162,7 @@ PUMP_SETTINGS = (
 
 
 def _check_pump_settings(
-    flush_every, read_timeout, retry_budget_s, prepare_workers, fail_fast, timeouts, signal_source
+    flush_every, read_timeout, retry_budget_s, prepare_workers, fail_fast, timeouts
 ) -> dict:
     """Refuse a pump() setting outside its range before the run starts, with the setting's name,
     the range and the value given. Negative counts and durations, fractional counts and infinite
@@ -173,7 +172,6 @@ def _check_pump_settings(
     settings.check("pump()", PUMP_SETTINGS, numbers_given)
     read_timeout, retry_budget_s = settings.check_durations("pump()", read_timeout, retry_budget_s)
     timeouts = settings.check_timeouts("pump()", timeouts)
-    settings.check_signal_source("pump()", signal_source)
     native = {
         setting.name: settings.native(
             "pump()", setting, numbers_given[setting.name], allow_zero_underflow=False
@@ -278,14 +276,13 @@ def pump(
     retry_errors: bool = False,
     id_key: str | None = None,
     id_fn: Callable[[dict[str, Any]], object] | None = None,
-    signal_source: Literal["auto", "none"] = "auto",  # "auto" (scrape, blind fallback) | "none"
+    *,
     schema: pa.Schema | ArrowSchemaLike | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,
     timeouts: Mapping[str, float | Decimal | Fraction | None] | None = None,
     proxy: str | bool | None = None,
-    *,
     order: Callable[[Iterator[tuple[str, dict[str, Any]]]], Iterable[tuple[str, dict[str, Any]]]]
     | None = None,
 ) -> Stats:
@@ -355,8 +352,6 @@ def pump(
     id_key: row field to use as the row id (default: content hash of the row).
     id_fn: callable row -> id, an alternative to id_key. Ids are converted to strings;
         None and the empty string are rejected at runtime.
-    signal_source: "auto" probes the engine once at startup (a few GETs, 2 s at most), then
-        scrapes its metrics path and falls back to blind mode; "none" never probes or scrapes.
     schema: fixed Parquet schema for a path or URI (for a ParquetSink, pass it at construction).
         Accepts a `pyarrow.Schema` or any object exposing `.arrow_schema` (such as
         `datasets.Features`, preserving Arrow metadata). None infers types as fields appear.
@@ -381,15 +376,15 @@ def pump(
         them. 0 disables the check. Off when retry_errors=True: that input is mostly rows that
         already failed, and some rows fail for good.
 
-    A setting outside its range (read_timeout=-1, prepare_workers=2.5, signal_source="metrics",
-    ...) raises ValueError before the run starts, naming the setting and the range it needs.
+    A setting outside its range (read_timeout=-1, prepare_workers=2.5, ...) raises ValueError
+    before the run starts, naming the setting and the range it needs.
 
     pump() runs its own asyncio event loop. Where one is already running in the calling thread
     (a notebook cell, an async function) it raises RuntimeError; call it there as
     `await asyncio.to_thread(pump, ...)`.
     """
     checked = _check_pump_settings(
-        flush_every, read_timeout, retry_budget_s, prepare_workers, fail_fast, timeouts, signal_source
+        flush_every, read_timeout, retry_budget_s, prepare_workers, fail_fast, timeouts
     )
     flush_every, read_timeout = checked["flush_every"], checked["read_timeout"]
     retry_budget_s, timeouts = checked["retry_budget_s"], checked["timeouts"]
@@ -417,7 +412,6 @@ def pump(
             retry_errors,
             id_key,
             id_fn,
-            signal_source,
             schema,
             prepare_workers,
             fail_fast,
@@ -520,7 +514,6 @@ async def _pump(
     retry_errors: bool,
     id_key: str | None,
     id_fn: Callable[[dict[str, Any]], object] | None,
-    signal_source: Literal["auto", "none"],
     schema: pa.Schema | ArrowSchemaLike | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
@@ -555,7 +548,6 @@ async def _pump(
             window=window,
             headers=hdrs,
             read_timeout=read_timeout,
-            signal_source=signal_source,
             on_tick=on_tick,
             retry_budget_s=retry_budget_s,
             timeouts=timeouts,
@@ -574,7 +566,6 @@ async def _pump(
         ) as results:
             await drain(results, sink, shard=shard, stats=stats)
         limiter = client.limiter
-        dialect = client.dialect
         stats.breaker_opens = client.breaker.opens
     if stats.rows_unaccounted:  # a lost row is a bug: the run must not certify itself complete
         raise RowsLostError(
@@ -589,8 +580,7 @@ async def _pump(
     stats.input_bound = any(t.get("input_bound") for t in limiter.ticks)  # CONTRACT §7: from the ticks
     stats.cut_reasons = cut_reasons(limiter.ticks)
     await flush_telemetry()
-    stats.hints = advise(limiter.ticks, dialect, stats.final_limit, CEILING_FLAG)
-    stats.hints += advise_input(limiter.ticks, prepare_workers)
+    stats.hints = advise_input(limiter.ticks, prepare_workers)
     truncated = stats.finish_reasons.get("length", 0)
     if truncated:
         noun = "completion" if truncated == 1 else "completions"

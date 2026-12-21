@@ -10,8 +10,8 @@ which is what an A/B across a rewrite needs.
 | `serve.py` | the test stub server in its own process (no GIL shared with the client) |
 | `ab.py` | two versions, interleaved runs, head/base ratio with a 95% bootstrap interval |
 | `jobs_ab.sh` | the same A/B against a real vLLM engine inside one HF Job |
-| `live_checks.py` | four row-count checks against a real engine, plus a fifth signals check with `--engine` (see the end of this page) |
-| `jobs_live.sh` | HF Job wrapper that runs `live_checks.py --engine` and writes `results/live-checks-*.jsonl` |
+| `live_checks.py` | four row-count checks against a real engine (see the end of this page) |
+| `jobs_live.sh` | HF Job wrapper that runs `live_checks.py` and writes `results/live-checks-*.jsonl` |
 | `matrix.py` | runs one Auto-vs-Fixed sweep cell against a running engine |
 | `matrix_cells.py` | lists, launches (`jobs_matrix.sh`), and summarises the 14-cell HF Jobs matrix (`results/matrix-*.jsonl`) |
 | `jobs_matrix.sh` | HF Job wrapper executed per matrix cell by `matrix_cells.py` |
@@ -116,5 +116,4 @@ the repetition-penalty buffers ran a 24 GB GPU out of memory.
 `live_checks.py` runs four row-count checks against a real engine: a complete run, 2048 requests
 in flight, an interrupted run resumed, and the engine restarted mid-run. Each passes only if every
 row is written once with no error rows (`results/live-checks-*`: all pass on both engines, both
-clients). With `--engine`, a fifth check (signals) compares the probe, the capacity and the
-telemetry gauges of a loaded run with what that engine must report (`EXPECT`).
+clients).

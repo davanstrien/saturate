@@ -48,24 +48,11 @@ def shared(engine_kw: dict, clients: int, together: bool):
 
 @pytest.mark.parametrize("together", [True, False], ids=["together", "staggered"])
 @pytest.mark.parametrize("clients", [2, 4, 8])
-def test_clients_sharing_an_engine_with_gauges_do_not_saw_tooth(clients, together):
-    """Clients that start together open their trials together; on a shared queue gauge they then
-    all cut at once and all grow back (without jitter: 4-6 cuts a minute, 90% of the best).
-    Jittered trials fall out of step: few cuts, the queue near the engine's cap."""
-    engine_kw = dict(curve=REAL_SGLANG, cap=256, gauges=True, noise=0.05)
-    best, cuts, _, total = shared(engine_kw, clients, together)
-    assert best >= 0.97, best
-    assert cuts <= 0.5, cuts
-    assert total <= 256 * 1.25, total  # the queue band on top of the cap, not a herd's overshoot
-
-
-@pytest.mark.parametrize("together", [True, False], ids=["together", "staggered"])
-@pytest.mark.parametrize("clients", [2, 4, 8])
 @pytest.mark.parametrize("rate_limit", [200, 500])
 def test_clients_sharing_a_hosted_api_limit_reject_few_rows(rate_limit, clients, together):
     """A hosted API's 429 limit shared by several clients: together they stay near it and few
     rows are rejected (one client alone: about 1-2%)."""
-    engine_kw = dict(curve=[(1024, 400.0)], cap=1024, rate_limit=rate_limit, gauges=False, noise=0.05)
+    engine_kw = dict(curve=[(1024, 400.0)], cap=1024, rate_limit=rate_limit, noise=0.05)
     best, _, failed, total = shared(engine_kw, clients, together)
     assert best >= 0.92, best
     assert failed <= 0.03, failed
@@ -78,11 +65,11 @@ def test_clients_sharing_a_hosted_api_limit_reject_few_rows(rate_limit, clients,
     "throughput, and a larger share of a fixed total looks like a gain",
 )
 def test_blind_clients_sharing_an_engine_keep_the_queue_bounded():
-    """Without gauges or 429s, nothing a client sees tells another client's requests from the
+    """Without 429s, nothing a client sees tells another client's requests from the
     engine's own limits: each one's throughput rises with its own window, so all grow to
     max_limit (4 clients: a total window of about 1,900 on a 256-request engine, latency x7).
     No surveyed controller separates the two blind; this pins the gap until one does."""
-    engine_kw = dict(curve=LINEAR, cap=256, gauges=False, noise=0.05)
+    engine_kw = dict(curve=LINEAR, cap=256, noise=0.05)
     _, _, _, total = shared(engine_kw, 4, together=True)
     assert total <= 256 * 2, total
 
@@ -92,9 +79,7 @@ def test_a_hosted_api_limit_over_many_seeds(rate_limit):
     """The fast tier's hosted-API test over 40 noise draws and trial schedules."""
     best, failed = [], []
     for seed in range(40):
-        engine = Engine(
-            curve=[(1024, 400.0)], cap=1024, rate_limit=rate_limit, gauges=False, noise=0.05, seed=seed
-        )
+        engine = Engine(curve=[(1024, 400.0)], cap=1024, rate_limit=rate_limit, noise=0.05, seed=seed)
         ticks = run(Auto(seed=seed), engine, 600)
         best.append(share_of_best(ticks[100:]))
         failed.append(failed_share(ticks))
@@ -102,13 +87,12 @@ def test_a_hosted_api_limit_over_many_seeds(rate_limit):
     assert statistics.mean(failed) <= 0.03 and max(failed) <= 0.045, sorted(failed)[-5:]
 
 
-@pytest.mark.parametrize("gauges", [False, True])
 @pytest.mark.parametrize("curve,cap", [(REAL_SGLANG, 256), (LINEAR, 256), ([(100, 200.0)], 100)])
-def test_single_client_engines_over_many_seeds(curve, cap, gauges):
+def test_single_client_engines_over_many_seeds(curve, cap):
     """One client, 30 noise draws and trial schedules: the mean and the worst run stay near the
     best fixed window."""
     shares = []
     for seed in range(30):
-        engine = Engine(curve=curve, cap=cap, gauges=gauges, noise=0.07, seed=seed)
+        engine = Engine(curve=curve, cap=cap, noise=0.07, seed=seed)
         shares.append(share_of_best(run(Auto(seed=seed), engine, 600)[100:]))
     assert statistics.mean(shares) >= 0.96 and min(shares) >= 0.9, sorted(shares)[:5]

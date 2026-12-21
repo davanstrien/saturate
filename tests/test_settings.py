@@ -73,7 +73,7 @@ def test_check_names_the_owner_the_setting_and_the_value():
 
 @pytest.mark.parametrize("value", [Fraction(1, 2), Decimal("0.5"), np.float64(0.5), np.float32(0.5), 0.5])
 def test_auto_takes_a_share_of_any_real_kind(value):
-    Auto(kv_hi=value, hits_lo=value, bp_frac=value, improve=1 + value)
+    Auto(bp_frac=value, improve=1 + value)
 
 
 @pytest.mark.parametrize("name", [s.name for s in AUTO_SETTINGS if s.whole and s.name != "seed"])

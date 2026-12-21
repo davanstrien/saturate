@@ -35,76 +35,61 @@ from sim_engine import (  # noqa: E402
 )
 
 SCENARIOS: list[tuple[str, dict]] = []
-for gauges in (False, True):
-    for name, curve, cap in (
-        ("sglang-like", SGLANG_LIKE, 256),
-        ("linear-256", LINEAR, 256),
-        ("linear-100", [(100, 200.0)], 100),
-        ("linear-48", [(48, 60.0)], 48),
-        ("preempting", PREEMPTING, 512),
-    ):
-        for noise in (0.0, 0.07):
-            SCENARIOS.append(
-                (
-                    f"{'gauges' if gauges else 'blind'} {name} noise={noise}",
-                    dict(curve=curve, cap=cap, gauges=gauges, noise=noise),
-                )
+for name, curve, cap in (
+    ("sglang-like", SGLANG_LIKE, 256),
+    ("linear-256", LINEAR, 256),
+    ("linear-100", [(100, 200.0)], 100),
+    ("linear-48", [(48, 60.0)], 48),
+    ("preempting", PREEMPTING, 512),
+):
+    for noise in (0.0, 0.07):
+        SCENARIOS.append(
+            (
+                f"{name} noise={noise}",
+                dict(curve=curve, cap=cap, noise=noise),
             )
+        )
 for limit in (64, 100, 127, 200, 500):
     SCENARIOS.append(
         (
             f"hosted, 429 past {limit}",
-            dict(curve=[(1024, 400.0)], cap=1024, rate_limit=limit, gauges=False, noise=0.05),
+            dict(curve=[(1024, 400.0)], cap=1024, rate_limit=limit, noise=0.05),
         )
     )
 SCENARIOS.append(
     (
-        "blind, flat 32 -> 64 as on real SGLang",
-        dict(curve=[(32, 64.0), (64, 64.0), (192, 150.0)], cap=256, gauges=False, noise=0.07),
+        "flat 32 -> 64 as on real SGLang",
+        dict(curve=[(32, 64.0), (64, 64.0), (192, 150.0)], cap=256, noise=0.07),
     )
 )
 # a request leaves its slot idle for a client round trip unless one waits in the queue
 REAL_SGLANG = [(32, 64.0), (64, 64.0), (256, 160.0)]  # 2026-10-28 Jobs: flat 32-64, rising to the cap
-for gauges in (False, True):
-    SCENARIOS.append(
-        (
-            f"{'gauges' if gauges else 'blind'}, real-SGLang-like with 0.15 s refill",
-            dict(curve=REAL_SGLANG, cap=256, gauges=gauges, noise=0.05, refill_s=0.15),
-        )
-    )
 SCENARIOS.append(
     (
-        "blind, linear-256 with 0.15 s refill",
-        dict(curve=LINEAR, cap=256, gauges=False, noise=0.05, refill_s=0.15),
+        "real-SGLang-like with 0.15 s refill",
+        dict(curve=REAL_SGLANG, cap=256, noise=0.05, refill_s=0.15),
     )
-)
-SCENARIOS.append(("blind, 32 s requests", dict(curve=[(256, 8.0)], cap=256, gauges=False, noise=0.05)))
-SCENARIOS.append(
-    ("gauges, 45 s requests (cap 256)", dict(curve=[(256, 5.5)], cap=256, gauges=True, noise=0.05))
-)
-SCENARIOS.append(
-    ("blind, 45 s requests (cap 256)", dict(curve=[(256, 5.5)], cap=256, gauges=False, noise=0.05))
-)
-SCENARIOS.append(
-    ("blind, 45 s overshoot (cap 64)", dict(curve=[(64, 2.5)], cap=64, gauges=False, noise=0.05))
 )
 SCENARIOS.append(
     (
-        "blind, 12 s requests, 60 s timeout",
-        dict(curve=[(100, 8.0)], cap=100, gauges=False, noise=0.05, read_timeout_s=60),
+        "linear-256 with 0.15 s refill",
+        dict(curve=LINEAR, cap=256, noise=0.05, refill_s=0.15),
+    )
+)
+SCENARIOS.append(("32 s requests", dict(curve=[(256, 8.0)], cap=256, noise=0.05)))
+SCENARIOS.append(("45 s requests (cap 256)", dict(curve=[(256, 5.5)], cap=256, noise=0.05)))
+SCENARIOS.append(("45 s overshoot (cap 64)", dict(curve=[(64, 2.5)], cap=64, noise=0.05)))
+SCENARIOS.append(
+    (
+        "12 s requests, 60 s timeout",
+        dict(curve=[(100, 8.0)], cap=100, noise=0.05, read_timeout_s=60),
     )
 )
 for slots, rate in ((1, 0.5), (4, 0.8), (8, 3.0)):  # llama.cpp: a few slots, the rest queue
     SCENARIOS.append(
         (
-            f"blind llama.cpp-like, {slots} slots",
-            dict(curve=[(slots, rate)], cap=slots, gauges=False, noise=0.05),
-        )
-    )
-    SCENARIOS.append(
-        (
-            f"blind llama.cpp-like, {slots} slots, reports them",
-            dict(curve=[(slots, rate)], cap=slots, gauges=False, noise=0.05, refill_s=0.15, reports=True),
+            f"llama.cpp-like, {slots} slots",
+            dict(curve=[(slots, rate)], cap=slots, noise=0.05),
         )
     )
 
@@ -191,7 +176,7 @@ def main(refs: list[str]) -> None:
     print("|---|" + "---|" * len(autos))
     totals: dict[str, list[tuple[float, float, float, float, float]]] = {ref: [] for ref, _ in autos}
     rows = [(name, kwargs, None) for name, kwargs in SCENARIOS]
-    rows += [(name, {**before, "gauges": False, "noise": 0.05}, after) for name, before, after in SHIFTS]
+    rows += [(name, {**before, "noise": 0.05}, after) for name, before, after in SHIFTS]
     for name, kwargs, after in rows:
         cells = []
         for ref, auto in autos:

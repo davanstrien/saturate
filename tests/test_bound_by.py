@@ -124,6 +124,20 @@ def test_blocked_loop_with_a_full_window_reads_loop():
     assert (late["bound_by"], late["input_bound"]) == ("loop", False) and late["loop_lag_s"] >= 3.9
     assert on_time["bound_by"] == "engine"
 
+    # Sub-tick parse blocking that finishes before TICK_S still reports loop-bound (dt == TICK_S).
+    async def sub_tick_parse():
+        lim2 = AdaptiveLimiter(window=Fixed(2))
+        async with lim2.slot(), lim2.slot():
+            for _ in range(3):
+                lim2.note_parse(0.4)  # 1.2 s of on-loop parse inside a 2.0 s tick
+            lim2._t_last -= 2.0
+            await lim2._tick()
+        return lim2.ticks[-1]
+
+    rec = asyncio.run(sub_tick_parse())
+    assert (rec["bound_by"], rec["input_bound"]) == ("loop", False)
+    assert rec["loop_lag_s"] == pytest.approx(1.2, abs=0.01)
+
 
 @pytest.mark.internals
 def test_full_window_with_backpressure_still_cuts_under_on_loop_prep():

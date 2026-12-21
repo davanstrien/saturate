@@ -152,7 +152,7 @@ controller tick (~2 s), rewritten periodically and once more on normal exit.
 | `source_s` / `prep_s` | seconds in source iterator / `to_request` (`prep_s` summed across prepare workers) |
 | `sink_s` | seconds new rows waited for backlog room because the writer was behind |
 | `prep_n` / `prep_workers` | `to_request` calls measured this tick / worker threads (`0` = event loop) |
-| `loop_lag_s` | seconds beyond tick period (blocked event loop) |
+| `loop_lag_s` | seconds the event loop was blocked this tick (tick-period overrun or on-loop `parse`) |
 
 ## 7. Agent stdout / stderr
 

@@ -172,7 +172,13 @@ class AdaptiveLimiter:
         self.retries_total = 0  # retry attempts over the run (backpressure counts rows, not attempts)
         self.ticks: list[Tick] = []
         self.tokens_total = 0
-        self._wait = {"source": 0.0, "acquire": 0.0, "prep": 0.0, "sink": 0.0}  # seconds since the last tick
+        self._wait = {
+            "source": 0.0,
+            "acquire": 0.0,
+            "prep": 0.0,
+            "sink": 0.0,
+            "parse": 0.0,
+        }  # seconds since the last tick
         self._prep_n = 0  # to_request calls measured since the last tick
         self.prep_workers = 0  # threads running to_request; 0 = on the event loop itself
         self._admitted: dict[_Slot, float] = {}  # admission time of every request in flight
@@ -264,6 +270,10 @@ class AdaptiveLimiter:
         self._wait["prep"] += seconds
         self._prep_n += 1
 
+    def note_parse(self, seconds: float) -> None:
+        """Wall time one on-loop `parse` call blocked the event loop."""
+        self._wait["parse"] += seconds
+
     def _bound_by(self, dt: float, loop_lag_s: float) -> tuple[str | None, bool]:
         """(verdict, input_bound) for this tick. `source` or `prep` when that stage ate at least
         a quarter of the tick (prep per worker) and the window sat under half used, and `sink`
@@ -348,7 +358,7 @@ class AdaptiveLimiter:
         dt = now - self._t_last
         tok_s = (self.tokens_total - self._last_tokens) / dt if dt > 0 else 0.0
         self._last_tokens, self._t_last = self.tokens_total, now
-        loop_lag_s = max(0.0, dt - TICK_S)
+        loop_lag_s = max(0.0, dt - TICK_S, self._wait["parse"])
         bound_by, input_bound = self._bound_by(dt, loop_lag_s)
         # A tick whose completions reported tokens sets _reports_tokens=True and feeds tok_s
         # (including explicit 0-token reports); a tick whose completions were all tokenless

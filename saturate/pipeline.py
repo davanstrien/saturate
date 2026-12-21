@@ -479,7 +479,13 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
                 run.publish(Done(id_, out_row, None, msg, error_kind=kind))
                 return
             usage, reasons = _extract_response_accounting(resp)
-            out = run.parse_response(row, resp)
+            t_parse = time.monotonic()
+            try:
+                out = run.parse_response(row, resp)
+            finally:
+                note_parse = getattr(run.limiter, "note_parse", None)
+                if note_parse is not None:
+                    note_parse(time.monotonic() - t_parse)
         else:
             assert run.parse_legacy is not None
             body, error = await run.client.post(request, run.route, on_admit=admitted)
@@ -490,7 +496,13 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
                 raw_usage = body.get("usage")
                 usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
                 reasons = finish_reasons(body)
-            out = run.parse_legacy(row, body)
+            t_parse = time.monotonic()
+            try:
+                out = run.parse_legacy(row, body)
+            finally:
+                note_parse = getattr(run.limiter, "note_parse", None)
+                if note_parse is not None:
+                    note_parse(time.monotonic() - t_parse)
         if isinstance(out, Mapping) and not isinstance(out, dict):
             out = dict(out)
         if not isinstance(out, dict):  # storage contract: rows are dicts

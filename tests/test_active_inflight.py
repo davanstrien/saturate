@@ -172,11 +172,10 @@ def test_fast_endpoint_completions_before_tick_are_not_parked():
     ctrl = Auto(initial=8, min_limit=2, max_limit=32, seed=0)
     limit = 8
     fast = healthy(8, active=0, peak_active=8, successes=4, tok_s=400.0)
-    for _ in range(2):
-        limit = ctrl.decide(fast, limit)
-        assert (limit, ctrl.last_reason) == (8, "hold:ack")
-    assert len(ctrl.state.samples) == 2 and ctrl.state.stall_armed
-    limit = ctrl.decide(healthy(8, active=0, peak_active=8, successes=4, tok_s=400.0), limit)
+    limit = ctrl.decide(fast, limit)
+    assert (limit, ctrl.last_reason) == (8, "hold:ack")
+    assert len(ctrl.state.samples) == 1 and ctrl.state.stall_armed
+    limit = ctrl.decide(fast, limit)
     assert (limit, ctrl.last_reason) == (16, "trial:up")
     limit = ctrl.decide(healthy(limit, active=0, peak_active=16, successes=4, tok_s=400.0), limit)
     assert ctrl.last_reason == "hold:ack"

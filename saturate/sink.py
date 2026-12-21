@@ -1774,9 +1774,14 @@ class ParquetSink:
                     log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
             raise
         # huggingface_hub silently skips CommitOperationAdd entries matched by repo .gitignore
-        # while still returning normally from create_commit(): acknowledge only actually committed
-        # components and fail loudly if any authoritative part or error file was omitted.
-        ignored_keys = {op.path_in_repo for op in ops if getattr(op, "_should_ignore", False)}
+        # while still returning normally from create_commit(), and CommitOperationAdd normalizes
+        # path_in_repo (e.g. stripping leading "./"), so associate each op's ignore flag back to
+        # the original unnormalized `items` key rather than comparing op.path_in_repo directly.
+        ignored_keys = {
+            key
+            for (_payload, key), op in zip(items, ops, strict=True)
+            if getattr(op, "_should_ignore", False)
+        }
         if pending.part_name is not None and not pending.part_written:
             if _repo_key(pending.part_name) not in ignored_keys:
                 pending.part_written = True
@@ -1807,14 +1812,12 @@ class ParquetSink:
     @staticmethod
     def _write_all(handle: Any, data: bytes) -> None:
         """Write every byte of `data` to `handle`, looping on partial writes and raising OSError
-        if the handle makes no progress or reports an invalid byte count."""
+        if the handle makes no progress or reports an invalid byte count (including None)."""
         written = 0
         total = len(data)
         while written < total:
             chunk = data if written == 0 else data[written:]
             n = handle.write(chunk)
-            if n is None:
-                return  # non-standard handle returning None on full write
             if isinstance(n, bool) or not isinstance(n, int) or n <= 0 or n > total - written:
                 raise OSError(f"short write: wrote {n!r} bytes with {total - written} remaining")
             written += n

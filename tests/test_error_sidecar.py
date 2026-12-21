@@ -9,6 +9,7 @@ import errno
 import fnmatch
 import time
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
@@ -1675,6 +1676,39 @@ def test_hf_dataset_commit_fails_when_gitignore_omits_authoritative_error_file(m
     assert len(committed_batches[1]) == 1 and committed_batches[1][0].endswith(".jsonl")
     assert sink._pending is None and sink.rows_written == 2
 
+    # Normalized path_in_repo (e.g. "./data" stripped to "data" by CommitOperationAdd) must still
+    # be matched back to the original item key so ignored authoritative files cannot be acked.
+    committed_norm: list[list[str]] = []
+    ignore_jsonl["on"] = True
+
+    class NormGitignoreDsApi:
+        def create_repo(self, repo, **kw):
+            pass
+
+        def create_commit(self, *, operations, **kw):
+            committed_norm.append([op.path_in_repo for op in operations])
+            for op in operations:
+                op._should_ignore = ignore_jsonl["on"] and op.path_in_repo.endswith(".jsonl")
+                op._is_committed = True
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", NormGitignoreDsApi)
+    sink_dot = ParquetSink("hf://datasets/owner/ds/./data", flush_every=2)
+    monkeypatch.setattr(sink_dot.fs, "glob", lambda *a, **k: [])
+    monkeypatch.setattr(sink_dot.fs, "invalidate_cache", lambda path=None: None)
+    sink_dot.append({"id": "ok1", "v": 1})
+    with pytest.raises(RuntimeError, match=r"ignored authoritative saturate output file"):
+        sink_dot.append({"id": "err1", "error": "http 422"})
+    assert sink_dot._pending is not None and sink_dot.rows_written == 0
+    assert sink_dot._pending.part_written is True and sink_dot._pending.manifest_written is True
+    assert all(not c.written for c in sink_dot._pending.error_chunks)
+    # CommitOperationAdd actually normalized "./data/..." -> "data/..."
+    assert all(not p.startswith("./") for p in committed_norm[0])
+    ignore_jsonl["on"] = False
+    sink_dot.flush()
+    assert len(committed_norm) == 2
+    assert len(committed_norm[1]) == 1 and committed_norm[1][0].endswith(".jsonl")
+    assert sink_dot._pending is None and sink_dot.rows_written == 2
+
 
 def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp_path, monkeypatch):
     """P1: Reusing a ParquetSink with unpublished _pending rows from a failed flush must raise
@@ -1773,35 +1807,88 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
         def __exit__(self, *exc):
             return self._inner.__exit__(*exc)
 
-    monkeypatch.setattr(
-        sink_p.fs,
-        "open",
-        lambda path, mode="rb", **kw: (
-            PartialHandle(real_open(path, mode, **kw)) if "w" in mode else real_open(path, mode, **kw)
-        ),
-    )
-    sink_p.append({"id": "p1", "error": "partial-write-handled"})
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            sink_p.fs,
+            "open",
+            lambda path, mode="rb", **kw: (
+                PartialHandle(real_open(path, mode, **kw)) if "w" in mode else real_open(path, mode, **kw)
+            ),
+        )
+        sink_p.append({"id": "p1", "error": "partial-write-handled"})
     assert dict(read_errors(out_partial)) == {"p1": "partial-write-handled"}
 
-    # (b) Stalled short writer (writes 5 bytes then returns 0) fails flush, cleans temp/remote
-    # file, preserves exact pending error key & payload, and succeeds intact once fixed.
-    out_stall = tmp_path / "short_stall"
-    sink_s = ParquetSink(out_stall, flush_every=1)
-    real_open_s = sink_s.fs.open
-    stall_mode = {"on": True}
-    seen_paths: list[str] = []
+    # (b) Stalled short writer (writes 5 bytes then returns 0, OR writes 5 bytes then returns None)
+    # fails flush, removes hidden .tmp files, preserves exact pending error key & payload, and
+    # succeeds intact once fixed.
+    for bad_return in (0, None):
+        out_stall = tmp_path / f"short_stall_{bad_return}"
+        sink_s = ParquetSink(out_stall, flush_every=1)
+        real_open_s = sink_s.fs.open
+        stall_mode = {"on": True}
+        seen_paths: list[str] = []
 
-    class StallingHandle:
+        class StallingHandle:
+            def __init__(self, inner, bad=bad_return):
+                self._inner = inner
+                self._bad = bad
+                self._calls = 0
+
+            def write(self, data: bytes):
+                self._calls += 1
+                if self._calls == 1:
+                    self._inner.write(data[:5])
+                    return 5
+                return self._bad
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        def wrapped_open(path, mode="rb", _real=real_open_s, _seen=seen_paths, _stall=stall_mode, **kw):
+            if "w" in mode:
+                _seen.append(str(path))
+                if _stall["on"]:
+                    return StallingHandle(_real(path, mode, **kw))
+            return _real(path, mode, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sink_s.fs, "open", wrapped_open)
+            mp.setattr(time, "sleep", lambda _s: None)
+            with pytest.raises(OSError, match="short write"):
+                sink_s.append({"id": "s1", "error": "must-not-truncate"})
+            assert sink_s._pending is not None and not sink_s._pending.error_chunks[0].written
+            expected_name = sink_s._pending.error_chunks[0].name
+            assert seen_paths and all(not Path(p).exists() for p in seen_paths)  # hidden .tmp files removed!
+            assert list((out_stall / ERRORS_DIR).iterdir()) == []
+
+            # Recovery writes under the exact same key and reads back cleanly!
+            stall_mode["on"] = False
+            sink_s.flush()
+        assert sink_s._pending is None
+        (landed,) = list((out_stall / ERRORS_DIR).glob("err-*.jsonl"))
+        assert landed.name == expected_name
+        assert dict(read_errors(out_stall)) == {"s1": "must-not-truncate"}
+
+    # (c) Remote (_local=False) short-write failure removes the partial remote path via fs.rm()
+    # and preserves _pending for retry under the same key.
+    out_rem = tmp_path / "short_remote"
+    sink_r = ParquetSink(out_rem, flush_every=1)
+    sink_r._local = False
+    real_open_r = sink_r.fs.open
+    real_rm_r = sink_r.fs.rm
+    removed_remote: list[str] = []
+    remote_fail = {"on": True}
+
+    class NoneWriteHandle:
         def __init__(self, inner):
             self._inner = inner
-            self._calls = 0
 
-        def write(self, data: bytes) -> int:
-            self._calls += 1
-            if self._calls == 1:
-                self._inner.write(data[:5])
-                return 5
-            return 0  # stalled short write!
+        def write(self, data: bytes):
+            self._inner.write(data[:5])
+            return None
 
         def __enter__(self):
             return self
@@ -1809,25 +1896,26 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
         def __exit__(self, *exc):
             return self._inner.__exit__(*exc)
 
-    def wrapped_open(path, mode="rb", **kw):
-        if "w" in mode:
-            seen_paths.append(str(path))
-            if stall_mode["on"]:
-                return StallingHandle(real_open_s(path, mode, **kw))
-        return real_open_s(path, mode, **kw)
+    def remote_open(path, mode="rb", **kw):
+        if "w" in mode and remote_fail["on"]:
+            return NoneWriteHandle(real_open_r(path, mode, **kw))
+        return real_open_r(path, mode, **kw)
 
-    monkeypatch.setattr(sink_s.fs, "open", wrapped_open)
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-    with pytest.raises(OSError, match="short write"):
-        sink_s.append({"id": "s1", "error": "must-not-truncate"})
-    assert sink_s._pending is not None and not sink_s._pending.error_chunks[0].written
-    expected_name = sink_s._pending.error_chunks[0].name
-    assert list((out_stall / ERRORS_DIR).glob("err-*.jsonl")) == []  # temp file cleaned, nothing truncated
+    def tracking_rm(path, *a, **kw):
+        removed_remote.append(str(path))
+        return real_rm_r(path, *a, **kw)
 
-    # Recovery writes under the exact same key and reads back cleanly!
-    stall_mode["on"] = False
-    sink_s.flush()
-    assert sink_s._pending is None
-    (landed,) = list((out_stall / ERRORS_DIR).glob("err-*.jsonl"))
-    assert landed.name == expected_name
-    assert dict(read_errors(out_stall)) == {"s1": "must-not-truncate"}
+    with monkeypatch.context() as mp:
+        mp.setattr(sink_r.fs, "open", remote_open)
+        mp.setattr(sink_r.fs, "rm", tracking_rm)
+        mp.setattr(time, "sleep", lambda _s: None)
+        with pytest.raises(OSError, match="short write"):
+            sink_r.append({"id": "r1", "error": "remote-short"})
+        assert sink_r._pending is not None and not sink_r._pending.error_chunks[0].written
+        rem_key = f"{sink_r.root}/{ERRORS_DIR}/{sink_r._pending.error_chunks[0].name}"
+        assert removed_remote and all(p == rem_key for p in removed_remote)
+        assert not Path(rem_key).exists()
+        remote_fail["on"] = False
+        sink_r.flush()
+    assert sink_r._pending is None
+    assert dict(read_errors(out_rem)) == {"r1": "remote-short"}

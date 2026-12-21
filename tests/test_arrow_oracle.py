@@ -1264,9 +1264,25 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
         with pytest.raises((TypeError, ValueError)):
             s5.probe(br)
         s5.append(br)
-    s5.append({"id": "ok-clean", "a": ["clean"]})
+    # Valid rows whose field names contain `.`, `[]`, or `""` must NOT false-positive collide!
+    ok_tricky_keys = {
+        "id": "ok-tricky-keys",
+        "a": {"b": b"bytes-in-struct"},
+        "a.b": "str-dotted-key",
+        "c": [b"bytes-in-list"],
+        "c[]": "str-bracket-key",
+        "": {"x": "str-under-empty"},
+        "x": b"bytes-top",
+    }
+    s5.probe(ok_tricky_keys)
+    s5.append(ok_tricky_keys)
     s5.flush()
-    assert dict(read_output(out5)) == {"ok-clean": {"a": ["clean"]}}
+    got5 = dict(read_output(out5))
+    assert set(got5) == {"ok-tricky-keys"}
+    assert got5["ok-tricky-keys"]["a.b"] == "str-dotted-key"
+    assert got5["ok-tricky-keys"]["a"] == {"b": b"bytes-in-struct"}
+    assert got5["ok-tricky-keys"]["c[]"] == "str-bracket-key"
+    assert got5["ok-tricky-keys"]["c"] == [b"bytes-in-list"]
     assert set(dict(read_errors(out5))) == {r["id"] for r in bad_rows}
 
     # (6) Per-column salvage rebuild: an unrelated [] + "x" clash in column `b` OR mixed

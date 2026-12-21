@@ -450,10 +450,25 @@ def types_compatible(left: pa.DataType, right: pa.DataType) -> bool:
     return same_kind(left, right) or same_kind(right, left)
 
 
-def _check_text_bytes_value(value: object, path: str, seen: dict[str, str]) -> None:
+def _format_path(path: tuple[str | None, ...]) -> str:
+    parts: list[str] = []
+    for seg in path:
+        if seg is None:
+            parts.append("[]")
+        elif not parts:
+            parts.append(seg)
+        else:
+            parts.append(f".{seg}")
+    return "".join(parts)
+
+
+def _check_text_bytes_value(
+    value: object, path: tuple[str | None, ...], seen: dict[tuple[str | None, ...], str]
+) -> None:
     """Reject Python containers that PyArrow C++ inference would silently corrupt across kinds:
     non-str dict keys (dropped), or str mixed with bytes-like values (`bytes`/`bytearray`/
-    `memoryview`) at the same structural path at any nesting depth."""
+    `memoryview`) at the same structural path at any nesting depth. Uses injective tuple paths
+    (str for dict keys, None for sequence elements) so keys containing `.` or `[]` never collide."""
     if isinstance(value, str):
         kind = "str"
     elif isinstance(value, (bytes, bytearray, memoryview)):
@@ -461,11 +476,13 @@ def _check_text_bytes_value(value: object, path: str, seen: dict[str, str]) -> N
     elif isinstance(value, dict):
         for k, v in value.items():
             if not isinstance(k, str):
-                raise TypeError(f"{path}: non-string dict key {k!r} cannot be stored in a struct")
-            _check_text_bytes_value(v, f"{path}.{k}" if path else k, seen)
+                raise TypeError(
+                    f"{_format_path(path)}: non-string dict key {k!r} cannot be stored in a struct"
+                )
+            _check_text_bytes_value(v, (*path, k), seen)
         return
     elif isinstance(value, (list, tuple)):
-        elem_path = f"{path}[]"
+        elem_path = (*path, None)
         for item in value:
             _check_text_bytes_value(item, elem_path, seen)
         return
@@ -473,16 +490,16 @@ def _check_text_bytes_value(value: object, path: str, seen: dict[str, str]) -> N
         return
     prev = seen.get(path)
     if prev is not None and prev != kind:
-        raise TypeError(f"{path}: cannot mix str and bytes values at the same path")
+        raise TypeError(f"{_format_path(path)}: cannot mix str and bytes values at the same path")
     seen[path] = kind
 
 
 def check_dynamic_python_values(record: dict[str, object]) -> None:
     """Validate raw Python container values before dynamic Arrow inference so PyArrow cannot
     silently coerce str <-> bytes or drop non-string struct keys."""
-    seen: dict[str, str] = {}
+    seen: dict[tuple[str | None, ...], str] = {}
     for key, val in record.items():
-        _check_text_bytes_value(val, key, seen)
+        _check_text_bytes_value(val, (key,), seen)
 
 
 def fit(value_type: pa.DataType, pinned_type: pa.DataType) -> pa.DataType | None:

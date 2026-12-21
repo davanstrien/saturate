@@ -2615,15 +2615,15 @@ def test_parquet_sink_flush_bytes_validation_and_defaults(tmp_path):
 
 
 def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, monkeypatch):
-    """flush_bytes triggers at exact `>=` boundary, resets `_buf_bytes` to 0 after flush so
-    later small rows do not spuriously flush (2-phase reset), preserves `_buf_bytes` on failed
-    flushes, and skips estimation entirely when disabled (`flush_bytes=None`)."""
+    """flush_bytes triggers at exact `>=` boundary (using Arrow `.nbytes`), resets `_buf_bytes`
+    to 0 after flush so later small rows do not spuriously flush (2-phase reset), preserves
+    `_buf_bytes` on failed flushes, refreshes weights in O(1) on salvage demotion, reuses
+    cached `.nbytes` from `probe()` without re-serializing, and skips sizing when disabled."""
     import saturate.sink as sink_mod
     from saturate import ParquetSink
-    from saturate.sink import _estimate_bytes
 
     rec = {"id": "r0", "blob": b"x" * 1024}
-    weight = _estimate_bytes(rec)
+    weight = pa.array([rec]).nbytes
     assert weight > 1024
 
     # 1. Exact >= boundary (kills `>=` -> `>` mutant).
@@ -2631,13 +2631,15 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     exact = ParquetSink(exact_dir, flush_every=100, flush_bytes=weight)
     exact.append(rec)
     assert len(list(exact_dir.glob("part-*.parquet"))) == 1
-    assert exact._buf_bytes == 0 and exact.buffered_since() is None
+    assert exact._buf_bytes == 0 and exact._buf_weights == [] and exact.buffered_since() is None
 
     above_dir = tmp_path / "above"
     above = ParquetSink(above_dir, flush_every=100, flush_bytes=weight + 1)
     above.append(rec)
     assert len(list(above_dir.glob("part-*.parquet"))) == 0
-    assert above._buf_bytes == weight and above.buffered_since() is not None
+    assert (
+        above._buf_bytes == weight and above._buf_weights == [weight] and above.buffered_since() is not None
+    )
 
     # 2. Two-phase flush reset (kills dropped `self._buf_bytes = 0` mutant).
     two_dir = tmp_path / "two_phase"
@@ -2646,7 +2648,7 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     assert len(list(two_dir.glob("part-*.parquet"))) == 0
     sink.append({"id": "p1-b", "blob": b"b" * 1200, "error": None})
     assert len(list(two_dir.glob("part-*.parquet"))) == 1
-    assert sink._buf_bytes == 0 and sink.buffered_since() is None
+    assert sink._buf_bytes == 0 and sink._buf_weights == [] and sink.buffered_since() is None
 
     # Phase 2: a small row well below flush_bytes must remain buffered, not immediately flush.
     sink.append({"id": "p2-small", "blob": b"c" * 100, "error": None})
@@ -2663,13 +2665,15 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     monkeypatch.setattr(flaky, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         flaky.append({"id": "f1", "blob": b"z" * 600, "error": None})
-    assert len(flaky._buf) == 1 and flaky._buf_bytes >= 600 and flaky.buffered_since() is not None
+    assert len(flaky._buf) == 1 and len(flaky._buf_weights) == 1
+    assert flaky._buf_bytes == flaky._buf_weights[0] >= 600 and flaky.buffered_since() is not None
     monkeypatch.setattr(flaky, "_write", real_write)
     flaky.flush()
-    assert len(flaky._buf) == 0 and flaky._buf_bytes == 0 and flaky.buffered_since() is None
-    assert flaky.existing_ids() == {"f1"}
+    assert len(flaky._buf) == 0 and flaky._buf_weights == [] and flaky._buf_bytes == 0
+    assert flaky.buffered_since() is None and flaky.existing_ids() == {"f1"}
 
-    # 4. Failed write after salvage refreshes _buf_bytes to the demoted error rows.
+    # 4. Failed write after salvage refreshes _buf_bytes in O(1), and extra rows appended while
+    #    _pending is retrying remain aligned through partial commit.
     salv_dir = tmp_path / "fail_after_salvage"
     salv = ParquetSink(salv_dir, flush_every=100, flush_bytes=5000)
     real_salv_write = salv._write
@@ -2679,33 +2683,31 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
         salv.append({"id": "ok", "blob": b"y" * 2000, "error": None})
     # Salvage replaced the 4 KB unconvertible row with a small error row; _buf_bytes dropped < 5000.
     assert salv.rows_demoted == 1 and 2000 < salv._buf_bytes < 5000
+    assert len(salv._buf_weights) == len(salv._buf) and sum(salv._buf_weights) == salv._buf_bytes
+    assert salv._pending is not None
+    # Append a small extra row while _pending is still set (stays buffered because _buf_bytes < 5000).
+    salv.append({"id": "extra", "blob": b"z" * 100, "error": None})
+    assert len(salv._buf) == 3 and len(salv._buf_weights) == 3 and sum(salv._buf_weights) == salv._buf_bytes
     monkeypatch.setattr(salv, "_write", real_salv_write)
-    # Appending another tiny row stays buffered rather than spuriously flushing on stale bytes.
-    salv.append({"id": "small", "blob": b"z" * 100, "error": None})
-    assert len(list(salv_dir.glob("part-*.parquet"))) == 0
+    # Commit _pending alone (simulating partial flush recovery) and verify surviving extra row weight.
+    salv._write_pending(salv._pending)
+    salv._commit_pending()
+    assert len(salv._buf) == 1 and len(salv._buf_weights) == 1
+    assert salv._buf_bytes == salv._buf_weights[0] == pa.array([{"id": "extra", "blob": b"z" * 100}]).nbytes
     salv.flush()
-    assert salv.existing_ids() == {"bad", "ok", "small"}
-    assert salv.existing_ids(retry_errors=True) == {"ok", "small"}
+    assert salv.existing_ids() == {"bad", "ok", "extra"}
+    assert salv.existing_ids(retry_errors=True) == {"ok", "extra"}
 
-    # 5. Hostile raising properties / unhashable metaclass never abort direct append().
+    # 5. Hostile raising properties, raising str-subclass IDs, and unhashable metaclasses never
+    #    abort append() or interrupt salvage demotion accounting.
     class RaisingNbytes:
         @property
         def nbytes(self):
             raise RuntimeError("nbytes boom")
 
-    class RaisingAsBuffer:
-        @property
-        def as_buffer(self):
-            raise RuntimeError("as_buffer boom")
-
-    class RaisingBufSize:
-        def as_buffer(self):
-            class _B:
-                @property
-                def size(self):
-                    raise RuntimeError("size boom")
-
-            return _B()
+    class RaisingId(str):
+        def isascii(self) -> bool:
+            raise RuntimeError("isascii boom")
 
     class UnhashableMeta(type):
         __hash__ = None
@@ -2715,75 +2717,174 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
 
     hostile_dir = tmp_path / "hostile"
     hostile = ParquetSink(hostile_dir, flush_every=10, flush_bytes=4096)
-    for i, obj in enumerate((RaisingNbytes(), RaisingAsBuffer(), RaisingBufSize(), WeirdObj())):
+    for i, obj in enumerate((RaisingNbytes(), WeirdObj())):
         hostile.append({"id": f"h{i}", "val": obj, "error": None})
+    hostile.append({"id": RaisingId("h_bad_id"), "val": object(), "error": None})
     hostile.append({"id": "good", "val": "ok", "error": None})
     hostile.flush()
-    assert hostile.rows_demoted == 4 and hostile.existing_ids(retry_errors=True) == {"good"}
+    assert hostile.rows_demoted == 3 and hostile.existing_ids(retry_errors=True) == {"good"}
 
-    # 6. flush_bytes=None disables byte flushing and avoids calling _estimate_bytes.
-    off_dir = tmp_path / "disabled"
-    off = ParquetSink(off_dir, flush_every=10, flush_bytes=None)
+    # 6. probe() caches exact Arrow .nbytes for append() in BOTH dynamic and declared modes
+    #    with zero extra Arrow serialization, clears on failed probe(), and invalidates if the
+    #    caller replaces a field between probe() and append().
+    dyn_dir = tmp_path / "probe_cache_dyn"
+    dyn = ParquetSink(dyn_dir, flush_every=100, flush_bytes=100_000)
+    dyn_rec = {"id": "d1", "blob": b"m" * 2048}
+    dyn.probe(dyn_rec)
+    real_pa_array = pa.array
+    monkeypatch.setattr(pa, "array", lambda *a, **k: pytest.fail("append() must reuse probe() cache"))
+    dyn.append(dyn_rec)
+    monkeypatch.setattr(pa, "array", real_pa_array)
+    assert dyn._buf_bytes == pa.array([dyn_rec]).nbytes
+
+    # Failed subsequent probe clears previous cache; mutating a probed record invalidates cache.
+    mut_dir = tmp_path / "probe_mut"
+    mut_sink = ParquetSink(mut_dir, flush_every=100, flush_bytes=50_000)
+    rec_a = {"id": "a", "blob": b"x" * 16}
+    mut_sink.probe(rec_a)
+    assert mut_sink._probe_cache is not None
+    with pytest.raises((TypeError, ValueError)):
+        mut_sink.probe({"id": "bad", "blob": object()})
+    assert mut_sink._probe_cache is None
+
+    rec_mut = {"id": "m", "blob": b"x" * 16}
+    mut_sink.probe(rec_mut)
+    rec_mut["blob"] = b"z" * 60_000  # mutated after probe(): must NOT reuse 16-byte cached weight!
+    mut_sink.append(rec_mut)
+    assert len(list(mut_dir.glob("part-*.parquet"))) == 1 and mut_sink._buf_bytes == 0
+
+    class CountingInt:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __int__(self) -> int:
+            self.calls += 1
+            return self.calls
+
+    dec_schema = pa.schema([("id", pa.string()), ("blob", pa.binary()), ("n", pa.int64())])
+    dec_dir = tmp_path / "probe_cache_dec"
+    dec = ParquetSink(dec_dir, flush_every=100, flush_bytes=100_000, schema=dec_schema)
+    probe_ci = CountingInt()
+    dec_rec = {"id": "c1", "blob": b"n" * 2048, "n": probe_ci}
+    expected_dec_nbytes = pa.Table.from_pylist(
+        [{"id": "c1", "blob": b"n" * 2048, "n": 1}], schema=dec_schema
+    ).nbytes
+    dec.probe(dec_rec)
+    assert probe_ci.calls == 1
     monkeypatch.setattr(
         sink_mod,
-        "_estimate_bytes",
-        lambda *a, **k: pytest.fail("_estimate_bytes must not run when flush_bytes is None"),
+        "_safe_fallback_bytes",
+        lambda *a, **k: pytest.fail("probed declared append() must reuse cached .nbytes"),
     )
-    off.append({"id": "n1", "blob": b"x" * 50_000, "error": None})
-    assert len(list(off_dir.glob("part-*.parquet"))) == 0 and off._buf_bytes == 0
+    dec.append(dec_rec)
+    assert probe_ci.calls == 1  # zero extra Arrow conversion during append()!
+    assert dec._buf_bytes == expected_dec_nbytes
+    monkeypatch.undo()
+
+    # 7. Unprobed declared append() never double-converts stateful __int__ objects and still
+    #    charges huge undeclared keys via fallback sizing.
+    int_schema = pa.schema([("id", pa.string()), ("n", pa.int64())])
+    stateful_dir = tmp_path / "stateful_dec"
+    stateful_sink = ParquetSink(stateful_dir, flush_every=10, flush_bytes=100_000, schema=int_schema)
+    ci = CountingInt()
+    stateful_sink.append({"id": "s1", "n": ci})
+    assert ci.calls == 0  # sizing did NOT invoke Arrow conversion during direct append()
+    stateful_sink.flush()
+    assert ci.calls == 1 and dict(read_output(stateful_dir))["s1"]["n"] == 1
+
+    extra_dir = tmp_path / "declared_extra_weight"
+    extra_sink = ParquetSink(extra_dir, flush_every=10, flush_bytes=10_000_000, schema=int_schema)
+    extra_sink.append({"id": "e1", "n": 1, "junk": b"j" * 50_000})
+    assert extra_sink._buf_bytes >= 50_000
+
+    # 8. flush_bytes=None disables byte flushing and skips sizing completely.
+    off_dir = tmp_path / "disabled"
+    off = ParquetSink(off_dir, flush_every=10, flush_bytes=None, schema=dec_schema)
+    off_ci = CountingInt()
+    monkeypatch.setattr(
+        sink_mod,
+        "_safe_fallback_bytes",
+        lambda *a, **k: pytest.fail("_safe_fallback_bytes must not run when flush_bytes is None"),
+    )
+    off.append({"id": "n1", "blob": b"x" * 50_000, "n": off_ci, "error": None})
+    assert off_ci.calls == 0
+    assert len(list(off_dir.glob("part-*.parquet"))) == 0 and off._buf_bytes == 0 and off._buf_weights == [0]
+    monkeypatch.undo()
     off.flush()
-    assert off.existing_ids() == {"n1"}
+    assert off_ci.calls == 1 and off.existing_ids() == {"n1"}
 
 
-def test_estimate_bytes_shallow_first_arrow_cycles_and_cap():
-    """_estimate_bytes handles cycles without spinning, counts shared DAG aliases per
-    serialized occurrence, measures UTF-8 strings and Arrow/memoryview buffers, scans sequences
-    within budget without premature sampling, and extrapolates conservatively on cap."""
+def test_arrow_nbytes_and_fallback_bytes_sizing(tmp_path):
+    """Normal rows use exact Arrow `.nbytes` (UTF-8, blobs, embeddings, numpy, shared DAG
+    aliases, Arrow scalars); `_fallback_bytes` handles cycles, shared DAG aliases, Arrow
+    scalars/buffers, conservative cap/tail extrapolation, and hostile objects safely."""
     import numpy as np
 
-    from saturate.sink import _estimate_bytes
+    from saturate import ParquetSink
+    from saturate.sink import _fallback_bytes
 
-    # Cycles (self and mutual) must terminate immediately without spinning.
+    # Normal rows via ParquetSink use exact Arrow .nbytes.
+    sink = ParquetSink(tmp_path / "nbytes", flush_every=100, flush_bytes=10**9)
+    samples = [
+        ("utf8", {"id": "u1", "text": "🚀" * 1000}, 4000, 4100),
+        ("emb", {"id": "e1", "embedding": [0.1] * 4096}, 32_768, 33_500),
+        ("np", {"id": "n1", "arr": np.zeros(256, dtype=np.float32)}, 1024, 1200),
+        ("scalar", {"id": "s1", "b": pa.scalar(b"x" * 5000)}, 5000, 5200),
+        ("shared", {"id": "d1", "imgs": [{"bytes": b"x" * 10_000}] * 20}, 200_000, 205_000),
+    ]
+    for label, row, lo, hi in samples:
+        before = sink._buf_bytes
+        sink.probe(row)
+        sink.append(row)
+        delta = sink._buf_bytes - before
+        assert lo <= delta <= hi, (label, delta)
+
+    # _fallback_bytes handles cycles without spinning.
     cyc_dict: dict[str, object] = {"id": "r1"}
     cyc_dict["self"] = cyc_dict
-    assert _estimate_bytes(cyc_dict) < 512
+    assert 0 < _fallback_bytes(cyc_dict) < 512
 
     a: dict[str, object] = {}
     b: dict[str, object] = {"a": a}
     a["b"] = b
-    assert _estimate_bytes(a) < 512
+    assert 0 < _fallback_bytes(a) < 512
 
     cyc_list: list[object] = []
     cyc_list.append(cyc_list)
-    assert _estimate_bytes({"id": "r1", "loop": cyc_list}) < 512
+    assert 0 < _fallback_bytes({"id": "r1", "loop": cyc_list}) < 512
 
-    # Shared DAG aliases count per serialized occurrence (matching Arrow serialization).
-    image = {"bytes": b"x" * 1_000_000, "path": None}
-    assert _estimate_bytes({"id": "a", "error": None, "images": [image] * 200}) >= 200_000_000
-    shared_list = [b"x" * 100_000]
-    single_w = _estimate_bytes({"a": shared_list})
-    double_w = _estimate_bytes({"a": shared_list, "b": shared_list})
-    assert double_w >= single_w + 100_000
-
-    # Deep diamond DAG folds in O(depth) time while reflecting exponential serialized blowup.
+    # Shared DAG aliases multiply per occurrence (matching Arrow serialization) & diamond DAG is O(depth).
+    img = {"bytes": b"x" * 10_000, "path": None}
+    assert _fallback_bytes({"id": "a", "imgs": [img] * 200, "bad": object()}) >= 2_000_000
     dag: dict[str, object] = {"leaf": b"x" * 1000}
-    for _ in range(25):
+    for _ in range(20):
         dag = {"l": dag, "r": dag}
-    assert _estimate_bytes(dag) >= 1000 * (2**25)
+    assert _fallback_bytes(dag) >= 1000 * (2**20)
 
-    # UTF-8 string byte sizing (small exact + large O(1) non-ASCII + lone surrogate safe).
-    assert _estimate_bytes("🚀" * 1000) == 4000
-    assert _estimate_bytes("中" * 1000) == 3000
-    assert _estimate_bytes("🚀" * 100_000) >= 390_000
-    assert _estimate_bytes("\ud800") == 3
+    # Conservative cap & tail extrapolation on wide containers (nontrivial max_nodes=32).
+    assert _fallback_bytes({f"k{i}": b"x" * 100 for i in range(1000)}, max_nodes=32) >= 100_000
+    assert _fallback_bytes({"items": ["a" * 1024] * 1000}, max_nodes=32) >= 1_000_000
+    assert _fallback_bytes({"items": [0] * 1000 + [b"x" * 1_000_000]}, max_nodes=32) >= 1_000_000
+    assert (
+        _fallback_bytes({"items": [None] * 1000 + [{"bytes": b"x" * 5_000_000}]}, max_nodes=32) >= 5_000_000
+    )
 
-    # memoryview weight uses nbytes (not constant fallback); released memoryview stays safe.
+    # Arrow scalars & buffers in fallback path.
+    assert _fallback_bytes(pa.scalar(b"x" * 5000)) == 5000
+    assert _fallback_bytes(pa.scalar("a" * 3000)) == 3000
+    assert _fallback_bytes(pa.scalar(None, type=pa.binary())) == 8
+    assert _fallback_bytes(pa.py_buffer(b"z" * 4000)) == 4000
+    assert _fallback_bytes(pa.scalar([1.0] * 1000)) == 8000
+    assert _fallback_bytes(pa.scalar({"img": b"q" * 6000})) >= 6000
+
+    # UTF-8, memoryview (live + released), numpy, and hostile nbytes in fallback path.
+    assert _fallback_bytes("🚀" * 1000) == 4000
+    assert _fallback_bytes("\ud800") == 3
     mv = memoryview(bytearray(4096))
-    assert _estimate_bytes(mv) == 4096
+    assert _fallback_bytes(mv) == 4096
     mv.release()
-    assert _estimate_bytes(mv) == 64
+    assert _fallback_bytes(mv) == 64
 
-    # nbytes rejects negative, bool, and non-int values; accepts valid ints and numpy arrays.
     class BadNeg:
         nbytes = -500
 
@@ -2796,77 +2897,39 @@ def test_estimate_bytes_shallow_first_arrow_cycles_and_cap():
     class GoodObj:
         nbytes = 4096
 
-    assert _estimate_bytes(BadNeg()) == 64
-    assert _estimate_bytes(BadBool()) == 64
-    assert _estimate_bytes(BadStr()) == 64
-    assert _estimate_bytes(GoodObj()) == 4096
-    assert _estimate_bytes(np.zeros(256, dtype=np.float32)) == 1024
+    assert _fallback_bytes(BadNeg()) == 64
+    assert _fallback_bytes(BadBool()) == 64
+    assert _fallback_bytes(BadStr()) == 64
+    assert _fallback_bytes(GoodObj()) == 4096
+    assert _fallback_bytes(np.zeros(256, dtype=np.float32)) == 1024
+    assert _fallback_bytes({"a": 1, "b": 2}, max_nodes=0) > 0
 
-    # Arrow objects: BinaryScalar/StringScalar via as_buffer(), Buffer, ListScalar, StructScalar, null.
-    assert _estimate_bytes(pa.scalar(b"x" * 5000)) == 5000
-    assert _estimate_bytes(pa.scalar("a" * 3000)) == 3000
-    assert _estimate_bytes(pa.scalar(None, type=pa.binary())) == 8
-    assert _estimate_bytes(pa.py_buffer(b"z" * 4000)) == 4000
-    assert _estimate_bytes(pa.scalar([1.0] * 1000)) == 8000
-    assert _estimate_bytes(pa.scalar({"img": b"q" * 6000})) >= 6000
-    assert _estimate_bytes(pa.scalar(None, type=pa.struct([("a", pa.int64())]))) == 8
+    # Leaves-first on mappings: a wide sibling list never starves a later blob field on unprobed
+    # declared append().
+    sib_schema = pa.schema([("id", pa.string()), ("vec", pa.list_(pa.float64())), ("blob", pa.binary())])
+    sib_dir = tmp_path / "declared_sibling_blob"
+    sib_sink = ParquetSink(sib_dir, flush_every=100, flush_bytes=100_000, schema=sib_schema)
+    sib_sink.append({"id": "x", "vec": [0.0] * 1024, "blob": b"x" * 1_000_000})
+    assert len(list(sib_dir.glob("part-*.parquet"))) == 1 and sib_sink._buf_bytes == 0
 
-    class BrokenAsBuffer:
-        def as_buffer(self):
-            raise RuntimeError("boom")
+    # Completed records sized by _fallback_bytes are freed immediately without needing cyclic GC.
+    import gc
+    import weakref
 
-    assert _estimate_bytes(BrokenAsBuffer()) == 64
+    class TrackableDict(dict):
+        pass
 
-    # Shallow-first: direct blob AND nested mapping Arrow scalar score BEFORE wide list.
-    mixed = {
-        "vec": [0.1] * 10_000,
-        "img": b"x" * 200_000,
-        "nested": {"audio": pa.scalar(b"y" * 150_000)},
-    }
-    assert _estimate_bytes(mixed, max_nodes=32) >= 200_000 + 150_000 + 80_000
-
-    # Round-robin fairness across sibling sequences: a wide list does not starve a sibling blob list.
-    siblings = {"vec": [0.1] * 10_000, "blobs": [0, b"z" * 100_000]}
-    assert _estimate_bytes(siblings) >= 100_000 + 80_000
-
-    # Sequences within budget scan every element (no off-stride miss or tail double-counting).
-    assert _estimate_bytes({"items": [None] * 255 + [b"x" * 10_000_000, None]}) >= 10_000_000
-    mixed_seq = _estimate_bytes({"items": [b"a" * 1000] * 500 + [{"k": 1}]})
-    assert 500_000 <= mixed_seq <= 505_000
-    no_double = _estimate_bytes({"items": [None] * 256 + [{"k": 1}]})
-    assert no_double == 64 + len("items") + 32 + 256 * 8 + (64 + 1 + 8)
-
-    # Standard 4096-dim embedding stays accurately sized (never falsely inflated to flush_bytes).
-    emb_row = {"id": "e1", "error": None, "embedding": [0.1] * 4096}
-    emb_est = _estimate_bytes(emb_row)
-    assert 32_000 <= emb_est <= 64_000
-
-    # Conservative cap extrapolation: wide lists/dicts past max_nodes are not silently dropped.
-    assert _estimate_bytes({"items": ["a" * 1024] * 5000}) >= 5_000_000
-    assert _estimate_bytes({"items": [{"b": b"x" * 4096} for _ in range(5000)]}) >= 15_000_000
-    assert _estimate_bytes({f"k{i}": b"x" * 100 for i in range(5000)}) >= 500_000
-    # Tail blob (scalar OR nested container) past max_nodes is spotted cleanly.
-    tail_est = _estimate_bytes({"id": "t", "items": [0] * 5000 + [b"x" * 1_000_000]})
-    assert 1_000_000 <= tail_est <= 1_200_000
-    tail_dict_est = _estimate_bytes({"images": [None] * 5000 + [{"bytes": b"x" * 10_000_000}]})
-    assert 10_000_000 <= tail_dict_est <= 10_200_000
-    # Zero-byte leaf chunks still advance seq_leaves so sparse non-empty heads don't inflate.
-    sparse_empty = _estimate_bytes({"items": [b"x" * 1_000_000] + [b""] * 49_999})
-    assert 1_000_000 <= sparse_empty <= 20_000_000
-    # Unvisited sequence at cap exhaustion samples across the sequence (including nested dicts).
-    unvisited_seq = _estimate_bytes(
-        {"meta": {f"k{i}": i for i in range(5000)}, "images": [None] + [b"x" * 1_000_000] * 20}
-    )
-    assert unvisited_seq >= 20_000_000
-    unvisited_nested = _estimate_bytes(
-        {"meta": {f"k{i}": i for i in range(5000)}, "images": [None] + [{"bytes": b"x" * 10_000_000}] * 20}
-    )
-    assert unvisited_nested >= 100_000_000
-    # Root-dict blob does not contaminate nested-container averages.
-    unskewed = _estimate_bytes({"img": b"x" * 10_000_000, "items": [{"a": 1} for _ in range(5000)]})
-    assert 10_000_000 <= unskewed <= 12_000_000
-    # Zero/tiny max_nodes still returns a positive conservative estimate.
-    assert _estimate_bytes({"a": 1, "b": 2}, max_nodes=0) > 0
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        rec_ref_obj = TrackableDict({"id": "g1", "blob": b"q" * 8192})
+        ref = weakref.ref(rec_ref_obj)
+        assert _fallback_bytes(rec_ref_obj) >= 8192
+        del rec_ref_obj
+        assert ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 class _ParquetCrashResumeMachine(RuleBasedStateMachine):
@@ -3149,6 +3212,12 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         from saturate import ParquetSink, read_errors
 
         assert self.sink is not None
+        assert len(self.sink._buf_weights) == len(self.sink._buf)
+        assert sum(self.sink._buf_weights) == self.sink._buf_bytes
+        if self.sink.flush_bytes is None:
+            assert all(w == 0 for w in self.sink._buf_weights)
+        else:
+            assert all(w > 0 for w in self.sink._buf_weights)
         if not self.buffered:
             assert self.sink.buffered_since() is None
             assert self.sink._buf_bytes == 0

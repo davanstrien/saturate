@@ -43,6 +43,28 @@ def is_nested(arrow_type: pa.DataType) -> bool:
     return pa.types.is_struct(arrow_type) or is_list(arrow_type)
 
 
+def _is_sequence(arrow_type: pa.DataType) -> bool:
+    """List-like Arrow types whose items live in `.value_type` / `.value_field`."""
+    return (
+        is_list(arrow_type)
+        or pa.types.is_fixed_size_list(arrow_type)
+        or pa.types.is_list_view(arrow_type)
+        or pa.types.is_large_list_view(arrow_type)
+    )
+
+
+def _unwrap_type(arrow_type: pa.DataType) -> pa.DataType:
+    """Unwrap schema-level wrappers (`BaseExtensionType` -> `storage_type`, `dictionary` ->
+    `value_type`), preserving the outer field's nullability at the call site."""
+    while True:
+        if isinstance(arrow_type, pa.BaseExtensionType):
+            arrow_type = arrow_type.storage_type
+        elif pa.types.is_dictionary(arrow_type):
+            arrow_type = arrow_type.value_type
+        else:
+            return arrow_type
+
+
 def is_untyped(arrow_type: pa.DataType) -> bool:
     """A type with no typed leaf (null, list<null>, struct<>, ...): inferred from values that
     carry no information, so it can never be a pin — a later real value must be free to set it."""
@@ -53,6 +75,10 @@ def is_untyped(arrow_type: pa.DataType) -> bool:
     if pa.types.is_struct(arrow_type):
         return all(is_untyped(field.type) for field in arrow_type)
     return False
+
+
+def _field_with_type(field: pa.Field, arrow_type: pa.DataType, *, force_nullable: bool) -> pa.Field:
+    return pa.field(field.name, arrow_type, nullable=True if force_nullable else field.nullable)
 
 
 def without_untyped(arrow_type: pa.DataType, *, force_nullable: bool = False) -> pa.DataType | None:
@@ -69,44 +95,43 @@ def without_untyped(arrow_type: pa.DataType, *, force_nullable: bool = False) ->
         item = without_untyped(arrow_type.value_type, force_nullable=force_nullable)
         if item is None:
             return None
-        vf = arrow_type.value_field
-        item_field = pa.field(vf.name, item, nullable=True if force_nullable else vf.nullable)
+        item_field = _field_with_type(arrow_type.value_field, item, force_nullable=force_nullable)
         return pa.large_list(item_field) if pa.types.is_large_list(arrow_type) else pa.list_(item_field)
     if pa.types.is_struct(arrow_type):
-        fields = []
-        for field in arrow_type:
-            typed = without_untyped(field.type, force_nullable=force_nullable)
-            if typed is not None:
-                fields.append(
-                    pa.field(field.name, typed, nullable=True if force_nullable else field.nullable)
-                )
+        fields = [
+            _field_with_type(f, typed, force_nullable=force_nullable)
+            for f in arrow_type
+            if (typed := without_untyped(f.type, force_nullable=force_nullable)) is not None
+        ]
         return pa.struct(fields) if fields else None
-    if force_nullable:
-        if pa.types.is_fixed_size_list(arrow_type):
-            item = without_untyped(arrow_type.value_type, force_nullable=True)
-            if item is not None:
-                vf = arrow_type.value_field
-                return pa.list_(pa.field(vf.name, item, nullable=True), arrow_type.list_size)
-        if pa.types.is_map(arrow_type):
-            item = without_untyped(arrow_type.item_type, force_nullable=True)
-            if item is not None:
-                itf = arrow_type.item_field
-                return pa.map_(
-                    arrow_type.key_field,
-                    pa.field(itf.name, item, nullable=True),
-                    keys_sorted=arrow_type.keys_sorted,
-                )
+    if force_nullable and pa.types.is_fixed_size_list(arrow_type):
+        item = without_untyped(arrow_type.value_type, force_nullable=True)
+        if item is None:
+            return arrow_type
+        return pa.list_(
+            _field_with_type(arrow_type.value_field, item, force_nullable=True), arrow_type.list_size
+        )
+    if force_nullable and pa.types.is_map(arrow_type):
+        item = without_untyped(arrow_type.item_type, force_nullable=True)
+        if item is None:
+            return arrow_type
+        # Arrow requires map keys to stay non-nullable; normalize only the item field.
+        return pa.map_(
+            arrow_type.key_field,
+            _field_with_type(arrow_type.item_field, item, force_nullable=True),
+            keys_sorted=arrow_type.keys_sorted,
+        )
     return arrow_type
 
 
 def without_untyped_schema(schema: pa.Schema, *, force_nullable: bool = False) -> pa.Schema:
     """`schema` with its untyped columns dropped and the untyped fields removed from the rest
     (`without_untyped`)."""
-    fields = []
-    for field in schema:
-        typed = without_untyped(field.type, force_nullable=force_nullable)
-        if typed is not None:
-            fields.append(pa.field(field.name, typed, nullable=True if force_nullable else field.nullable))
+    fields = [
+        _field_with_type(f, typed, force_nullable=force_nullable)
+        for f in schema
+        if (typed := without_untyped(f.type, force_nullable=force_nullable)) is not None
+    ]
     return pa.schema(fields)
 
 
@@ -123,22 +148,11 @@ def parquet_type_issue(
     back cleanly via PyArrow on this runtime, else None."""
     ver = pyarrow_version() if pa_ver is None else pa_ver
 
-    # Unwrap extension types (including C++ FixedShapeTensorType, which subclasses
-    # BaseExtensionType rather than ExtensionType) while preserving the field's nullability flags.
-    if isinstance(arrow_type, pa.BaseExtensionType):
+    unwrapped = _unwrap_type(arrow_type)
+    if unwrapped != arrow_type:
         return parquet_type_issue(
             path,
-            arrow_type.storage_type,
-            nullable=nullable,
-            nullable_ancestor=nullable_ancestor,
-            allow_top_empty_struct=False,
-            pa_ver=ver,
-        )
-
-    if pa.types.is_dictionary(arrow_type):
-        return parquet_type_issue(
-            path,
-            arrow_type.value_type,
+            unwrapped,
             nullable=nullable,
             nullable_ancestor=nullable_ancestor,
             allow_top_empty_struct=False,
@@ -264,10 +278,7 @@ def validate_parquet_schema(
 def has_temporal_leaf(arrow_type: pa.DataType) -> bool:
     """Whether `arrow_type` contains a date/time/timestamp/duration leaf whose Python
     materialization (`to_pylist()`) can fail on out-of-range values or missing pandas."""
-    if isinstance(arrow_type, pa.BaseExtensionType):
-        return has_temporal_leaf(arrow_type.storage_type)
-    if pa.types.is_dictionary(arrow_type):
-        return has_temporal_leaf(arrow_type.value_type)
+    arrow_type = _unwrap_type(arrow_type)
     if (
         pa.types.is_timestamp(arrow_type)
         or pa.types.is_date(arrow_type)
@@ -298,11 +309,7 @@ def check_python_materializable(table: pa.Table) -> None:
 def _field_has_non_nullable(field: pa.Field) -> bool:
     if not field.nullable:
         return True
-    dtype = field.type
-    if isinstance(dtype, pa.BaseExtensionType):
-        return _field_has_non_nullable(pa.field(field.name, dtype.storage_type, nullable=True))
-    if pa.types.is_dictionary(dtype):
-        return _field_has_non_nullable(pa.field(field.name, dtype.value_type, nullable=True))
+    dtype = _unwrap_type(field.type)
     return any(_field_has_non_nullable(dtype.field(i)) for i in range(dtype.num_fields))
 
 
@@ -351,12 +358,7 @@ def _check_non_nullable_array(path: str, field: pa.Field, arr: pa.Array) -> None
         _check_non_nullable_array(f"{path}[].{dtype.key_field.name}", dtype.key_field, entries.field(0))
         _check_non_nullable_array(f"{path}[].{dtype.item_field.name}", dtype.item_field, entries.field(1))
         return
-    if (
-        is_list(dtype)
-        or pa.types.is_fixed_size_list(dtype)
-        or pa.types.is_list_view(dtype)
-        or pa.types.is_large_list_view(dtype)
-    ):
+    if _is_sequence(dtype):
         valid = arr.drop_null() if arr.null_count > 0 else arr
         if len(valid) == 0:
             return
@@ -493,16 +495,6 @@ def cast_columns(table: pa.Table, schema: pa.Schema) -> pa.Table:
     return table
 
 
-def _is_declared_sequence(arrow_type: pa.DataType) -> bool:
-    """List-like Arrow types whose items live in `.value_type` (for declared-schema key checks)."""
-    return (
-        is_list(arrow_type)
-        or pa.types.is_fixed_size_list(arrow_type)
-        or pa.types.is_list_view(arrow_type)
-        or pa.types.is_large_list_view(arrow_type)
-    )
-
-
 def _pair_key(item: object) -> str | None:
     """Field name if `item` is a `(str, value)` pair, else None."""
     if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
@@ -555,7 +547,7 @@ def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
     `declared_type` has no struct field for, e.g. "m.b" or "items[].z"."""
     if pa.types.is_struct(declared_type):
         return _undeclared_struct(value, declared_type, path)
-    if isinstance(value, (list, tuple)) and _is_declared_sequence(declared_type):
+    if isinstance(value, (list, tuple)) and _is_sequence(declared_type):
         return [k for item in value for k in _undeclared_keys(item, declared_type.value_type, f"{path}[]")]
     if pa.types.is_map(declared_type):
         if isinstance(value, dict):

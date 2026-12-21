@@ -167,7 +167,7 @@ class SimulatedServer(HttpClient):
 
     def __init__(self, spec: ServerSpec, trace: list[TraceItem], clock: VirtualClock) -> None:
         super().__init__()
-        self.spec = spec
+        self.spec = dataclasses.replace(spec)  # isolate live mutations from caller's ServerSpec
         self.trace = trace
         self.clock = clock
         self.t0 = clock.now

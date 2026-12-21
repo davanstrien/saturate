@@ -20,7 +20,7 @@ import random
 import types
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any
 
 import pytest
 from des_sim import (
@@ -48,7 +48,7 @@ from saturate.controller import Auto, Trial
 from saturate.core import AdaptiveClient
 from saturate.http import Timeouts
 from saturate.telemetry import Tick
-from saturate.transport import Request
+from saturate.transport import FatalTransportError, Request
 
 _DEEP = bool(os.environ.get("SATURATE_DEEP"))
 _EXAMPLES = 200 if _DEEP else 20
@@ -337,7 +337,7 @@ def sustained_trial_regimes(draw: Any) -> Regime:
     initial = draw(st.sampled_from([4, 8, 16]))
     work_s = draw(st.sampled_from([0.5, 1.0, 1.5]))
     mode = draw(st.sampled_from(["normal", "backlog_capped", "sink_wait"]))
-    backlog = initial if mode == "backlog_capped" else None
+    backlog = initial if mode in ("backlog_capped", "sink_wait") else None
     sink_wait_s = 0.4 if mode == "sink_wait" else 0.0
     n_rows = max(320, max_seqs * 24)
     rng = random.Random(draw(st.integers(0, 2**16)))
@@ -552,15 +552,21 @@ def hard_wall_regimes(draw: Any) -> _HardWallRegime:
 def test_des_fuzz_hard_429_wall_ceiling_safety(regime: _HardWallRegime) -> None:
     """Independent hard-wall ceiling oracle: once a cut:bp ceiling is observed, never skip
     checks even if internal ceilings later clear, and compute the permitted +1/8 bound
-    independently of saturate.controller._above."""
+    independently of saturate.controller._above. Tracks release age so a legitimate post-300s
+    re-probe ceiling updates cleanly."""
     observed_ceiling: int | None = None
+    observed_at: float = 0.0
 
     def check_tick(rec: Tick, server: SimulatedServer, clock: VirtualClock) -> None:
-        nonlocal observed_ceiling
+        nonlocal observed_ceiling, observed_at
+        now_t = float(rec["t"])
         if rec["reason"] == "cut:bp":
-            observed_ceiling = (
-                int(rec["limit"]) if observed_ceiling is None else min(observed_ceiling, int(rec["limit"]))
-            )
+            lim = int(rec["limit"])
+            if observed_ceiling is None or now_t - observed_at >= 300.0:
+                observed_ceiling = lim
+            else:
+                observed_ceiling = min(observed_ceiling, lim)
+            observed_at = now_t
         if observed_ceiling is not None:
             bound = _independent_above(observed_ceiling)
             assert int(rec["next_limit"]) <= bound, (rec, observed_ceiling, bound)
@@ -603,18 +609,8 @@ def _can_submit(m: _AdaptiveStackMachine) -> bool:
 class _AdaptiveStackMachine(RuleBasedStateMachine):
     """Live AdaptiveClient + SimulatedServer driven step by step on one VirtualClockLoop."""
 
-    _runs: ClassVar[int] = 0
-    _submitted_total: ClassVar[int] = 0
-    _cancelled_total: ClassVar[int] = 0
-    _outages_total: ClassVar[int] = 0
-    _rate_shifts_total: ClassVar[int] = 0
-    _speed_shifts_total: ClassVar[int] = 0
-    _sink_waits_total: ClassVar[int] = 0
-    _capacity_shifts_total: ClassVar[int] = 0
-
     def __init__(self) -> None:
         super().__init__()
-        type(self)._runs += 1
         self.clock = VirtualClock()
         self.loop = VirtualClockLoop(self.clock)
         self.rng = random.Random(0)
@@ -625,9 +621,11 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
         self.mp.setattr(transport_mod, "time", fake_time)
         self.mp.setattr(transport_mod, "next_wait", self._seeded_next_wait)
 
-        self.spec = ServerSpec("stateful", max_seqs=16, speed_fn=_linear_speed)
         self.trace: list[TraceItem] = []
-        self.server = SimulatedServer(self.spec, self.trace, self.clock)
+        self.server = SimulatedServer(
+            ServerSpec("stateful", max_seqs=16, speed_fn=_linear_speed), self.trace, self.clock
+        )
+        self.spec = self.server.spec
         self.server.timeouts = Timeouts(read=_READ_TIMEOUT_S)
         self.auto = Auto(initial=8, min_limit=1, max_limit=64, seed=0)
         self.client = AdaptiveClient("http://sim.local/v1", window=self.auto, read_timeout=_READ_TIMEOUT_S)
@@ -636,6 +634,7 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
         self.submitted = 0
         self.completed_ok = 0
         self.completed_fail = 0
+        self.fatal_errors = 0
         self.cancelled = 0
         self.inflight_tasks: dict[asyncio.Task[None], int] = {}
         self.all_tasks: list[asyncio.Task[None]] = []
@@ -685,16 +684,11 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
     )
     def setup_stack(self, max_seqs: int, min_limit: int, max_limit: int, initial: int, seed: int) -> None:
         self.rng = random.Random(seed)
-        self.spec.max_seqs = max_seqs
-        self.spec.speed_fn = _linear_speed
-        self.spec.kv_budget = None
-        self.spec.rate_limit = None
-        self.spec.rate_limit_schedule = ()
-        self.spec.retry_after_s = None
-        self.spec.outages = ()
-        self.spec.route = "/chat/completions"
         self.trace = []
-        self.server = SimulatedServer(self.spec, self.trace, self.clock)
+        self.server = SimulatedServer(
+            ServerSpec("stateful", max_seqs=max_seqs, speed_fn=_linear_speed), self.trace, self.clock
+        )
+        self.spec = self.server.spec
         self.server.timeouts = Timeouts(read=_READ_TIMEOUT_S)
         self.auto = Auto(initial=initial, min_limit=min_limit, max_limit=max_limit, seed=seed)
         self.client = AdaptiveClient("http://sim.local/v1", window=self.auto, read_timeout=_READ_TIMEOUT_S)
@@ -710,8 +704,11 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
                 resp, _failure = await self.client.send(req)
             except asyncio.CancelledError:
                 self.cancelled += 1
-                type(self)._cancelled_total += 1
                 raise
+            except FatalTransportError:
+                assert self.client.breaker.dead, "FatalTransportError without dead breaker"
+                self.fatal_errors += 1
+                return
             else:
                 if resp is not None:
                     self.completed_ok += 1
@@ -760,7 +757,6 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
             )
             self.trace.append(item)
             self.submitted += 1
-            type(self)._submitted_total += 1
             self.task_seq += 1
             task: asyncio.Task[None] = self.loop.create_task(self._row(idx, item))
             self.inflight_tasks[task] = self.task_seq
@@ -775,7 +771,6 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
     def inject_outage(self, duration: float) -> None:
         elapsed = self.clock.now - self.server.t0
         self.server.inject_outage(elapsed, elapsed + duration)
-        type(self)._outages_total += 1
 
     @rule(
         cap=st.sampled_from([1, 2, 4, 8, 16, 32]),
@@ -783,26 +778,22 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
     )
     def shift_rate_limit(self, cap: int, retry_after: float | None) -> None:
         self.server.set_capacity(self.spec.max_seqs, cap, retry_after)
-        type(self)._rate_shifts_total += 1
         self._spin()
 
     @rule(scale=st.sampled_from([0.25, 0.5, 1.0, 2.0, 3.0]))
     def shift_speed(self, scale: float) -> None:
         self.server.set_speed_scale(scale)
-        type(self)._speed_shifts_total += 1
         self._spin()
 
     @rule(wait_s=st.sampled_from([0.0, 0.1, 0.25, 0.5, 1.0]))
     def inject_sink_wait(self, wait_s: float) -> None:
         self.sink_wait_s = wait_s
-        type(self)._sink_waits_total += 1
 
     @rule(max_seqs=st.sampled_from([1, 2, 4, 8, 16, 32]))
     def shift_capacity(self, max_seqs: int) -> None:
         self.server.set_capacity(max_seqs, self.spec.rate_limit, self.spec.retry_after_s)
         if self.server.active_count > max_seqs:
             self._cap_shrunk = True
-        type(self)._capacity_shifts_total += 1
         self._spin()
 
     @precondition(_has_in_flight)
@@ -835,9 +826,13 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
         self._last_active = active
 
         still_running = len(self.inflight_tasks)
-        assert self.completed_ok + self.completed_fail + self.cancelled + still_running == self.submitted, (
+        assert (
+            self.completed_ok + self.completed_fail + self.fatal_errors + self.cancelled + still_running
+            == self.submitted
+        ), (
             self.completed_ok,
             self.completed_fail,
+            self.fatal_errors,
             self.cancelled,
             still_running,
             self.submitted,
@@ -874,9 +869,13 @@ class _AdaptiveStackMachine(RuleBasedStateMachine):
                     assert self.server.active_count == 0, self.server.active_count
                     assert self.server.waiting_count == 0, self.server.waiting_count
                     assert not self.server.timer_pending, "server timer leaked after drain"
-                    assert self.completed_ok + self.completed_fail + self.cancelled == self.submitted, (
+                    assert (
+                        self.completed_ok + self.completed_fail + self.fatal_errors + self.cancelled
+                        == self.submitted
+                    ), (
                         self.completed_ok,
                         self.completed_fail,
+                        self.fatal_errors,
                         self.cancelled,
                         self.submitted,
                     )

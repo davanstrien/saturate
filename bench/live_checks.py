@@ -73,15 +73,16 @@ def run(args) -> None:
 
 
 def written(output: str) -> dict:
-    """What the output holds: rows, distinct ids, error rows, empty replies."""
+    """What the output holds: rows, distinct ids, sidecar error rows, empty replies."""
     import pyarrow.parquet as pq
 
     ids, errors, empty = [], 0, 0
     for path in sorted(glob.glob(f"{output}/part-*.parquet")):
         table = pq.read_table(path).to_pylist()
         ids += [r["id"] for r in table]
-        errors += sum(r["error"] is not None for r in table)
-        empty += sum(r["error"] is None and not r.get("reply") for r in table)
+        empty += sum(not r.get("reply") for r in table)
+    for path in sorted(glob.glob(f"{output}/errors/errors-*.parquet")):
+        errors += pq.read_table(path).num_rows
     return {"rows": len(ids), "distinct_ids": len(set(ids)), "error_rows": errors, "empty_replies": empty}
 
 

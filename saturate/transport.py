@@ -222,7 +222,16 @@ class _BreakerAttempt:
     `failed()`) or `__aexit__` (FIFO, cancel-safe via stdlib `asyncio.Lock`). Exiting without
     settling releases the probe lock without resetting the shared outage deadline or `opens`."""
 
-    __slots__ = ("_breaker", "epoch", "is_trial", "deadline", "_can_probe", "_entered", "_settled")
+    __slots__ = (
+        "_breaker",
+        "epoch",
+        "is_trial",
+        "deadline",
+        "_can_probe",
+        "_entered",
+        "_acquired",
+        "_settled",
+    )
 
     def __init__(self, breaker: Breaker, *, can_probe: bool = True) -> None:
         self._breaker = breaker
@@ -231,6 +240,7 @@ class _BreakerAttempt:
         self.is_trial = False
         self.deadline: float | None = None
         self._entered = False
+        self._acquired = False
         self._settled = False
 
     async def __aenter__(self) -> _BreakerAttempt:
@@ -245,17 +255,20 @@ class _BreakerAttempt:
         except BaseException:
             self._entered = False
             raise
+        self._acquired = True
         return self
 
     async def __aexit__(self, *exc: object) -> None:
-        if self.is_trial and not self._settled:
-            self._settled = True
+        if not self._acquired or self._settled:
+            return
+        self._settled = True
+        if self.is_trial:
             self._breaker._release_trial()
 
     def trial_timeout_s(self) -> float | None:
         """Remaining seconds before the shared outage deadline, or None if not an active trial.
         Marks the breaker dead and raises FatalTransportError if already expired."""
-        if not self.is_trial or self._settled or self.deadline is None:
+        if not self._acquired or not self.is_trial or self._settled or self.deadline is None:
             return None
         left = self.deadline - time.monotonic()
         if left <= 0:
@@ -265,8 +278,10 @@ class _BreakerAttempt:
 
     def succeeded(self) -> None:
         """Settle a successful/recovering attempt. Raises FatalTransportError if dead/expired."""
-        if self.is_trial and not self._settled:
-            self._settled = True
+        if not self._acquired or self._settled:
+            return
+        self._settled = True
+        if self.is_trial:
             try:
                 self._breaker._record_success(self.epoch, True)
             finally:
@@ -276,8 +291,10 @@ class _BreakerAttempt:
 
     def failed(self, retry_after: float | None = None) -> None:
         """Settle a breaker-failing attempt. Raises FatalTransportError if a trial expires/dies."""
-        if self.is_trial and not self._settled:
-            self._settled = True
+        if not self._acquired or self._settled:
+            return
+        self._settled = True
+        if self.is_trial:
             try:
                 self._breaker._record_failure(self.epoch, True, retry_after=retry_after)
             finally:
@@ -692,8 +709,6 @@ async def call_endpoint(
             def _before_post() -> float | None:
                 nonlocal sent_once, a0, local_trial_cap, remaining
                 prep_elapsed = time.monotonic() - a0
-                if sent_once and math.isfinite(remaining) and prep_elapsed > 0:
-                    remaining -= prep_elapsed  # account for slow on_admit / multipart reconstruction
                 trial_left: float | None = None
                 if slot.is_trial:
                     trial_left = slot.trial_timeout_s()
@@ -702,6 +717,8 @@ async def call_endpoint(
                     breaker.check_alive()
                     if breaker.is_open or slot.epoch != breaker.opens:
                         raise _Reacquire
+                if (sent_once or not slot.is_trial) and math.isfinite(remaining) and prep_elapsed > 0:
+                    remaining -= prep_elapsed  # account for multipart prep / scheduling gap
                 if sent_once:
                     if not RETRY_ACTIVE or remaining <= 0:
                         raise _BudgetExpired

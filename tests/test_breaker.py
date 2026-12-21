@@ -2054,17 +2054,116 @@ def test_one_shot_multipart_passive_wait_and_fallback_on_probe_cancel(tmp_path):
     asyncio.run(go())
 
 
-def test_breaker_attempt_is_single_use_and_inert_after_settle():
+def test_breaker_attempt_is_single_use_and_inert_after_settle(monkeypatch):
     async def go():
-        b = Breaker(threshold=1, probe_interval=0.0, max_open_s=5.0)
+        # Un-entered lease on a closed epoch-0 breaker cannot mutate consecutive count or mark
+        # itself settled before acquisition.
+        b0 = Breaker(threshold=3, probe_interval=0.0, max_open_s=5.0)
+        fresh = b0.attempt()
+        fresh.failed()
+        assert b0.consecutive == 0
+        b0.fail()
+        assert b0.consecutive == 1
+        fresh.succeeded()
+        assert b0.consecutive == 1  # un-entered succeeded() must NOT clear failure
+        await fresh.__aexit__(None, None, None)
+        async with fresh:
+            fresh.failed()  # still usable once actually acquired!
+        assert b0.consecutive == 2
+
+        # Queued trial lease: calling failed()/succeeded()/__aexit__() BEFORE acquisition completes
+        # must NOT mark it settled prematurely or leak _probe_lock once it acquires.
+        b_q = Breaker(threshold=1, probe_interval=0.0, max_open_s=5.0)
+        b_q.fail()
+        holder = b_q.attempt()
+        await holder.__aenter__()
+        queued = b_q.attempt()
+        t_q = asyncio.create_task(queued.__aenter__())
+        await asyncio.sleep(0)
+        assert not t_q.done()
+        queued.failed()
+        queued.succeeded()
+        await queued.__aexit__(None, None, None)
+        holder.failed()
+        await holder.__aexit__(None, None, None)
+        await asyncio.wait_for(t_q, timeout=1.0)
+        assert queued.is_trial and b_q._probe_lock.locked()
+        await queued.__aexit__(None, None, None)
+        assert not b_q._probe_lock.locked()  # trial lock released cleanly!
+
+        b = Breaker(threshold=2, probe_interval=0.0, max_open_s=5.0)
         b.fail()
+        b.fail()
+        assert b.is_open
+
+        # Settled trial lease: repeated failed() cannot reopen, repeated succeeded() cannot erase
+        # another caller's failure.
         slot = b.attempt()
         async with slot:
             assert slot.is_trial and slot.trial_timeout_s() is not None
             slot.succeeded()
-            assert slot.trial_timeout_s() is None  # inert after settlement
+            assert not b.is_open and slot.trial_timeout_s() is None
+            slot.failed()  # inert!
+            assert not b.is_open and b.consecutive == 0
+            b.fail()  # another request records 1 failure
+            assert b.consecutive == 1
+            slot.succeeded()  # inert: must NOT clear other request's failure!
+            assert b.consecutive == 1
         with pytest.raises(RuntimeError, match="single-use"):
             async with slot:
                 pass
+
+        # Closed lease: repeated failed() counts only once, and post-__aexit__ calls are inert.
+        b2 = Breaker(threshold=3, probe_interval=0.0, max_open_s=5.0)
+        async with b2.attempt() as closed_slot:
+            closed_slot.failed()
+            closed_slot.failed()
+            closed_slot.succeeded()
+            assert b2.consecutive == 1
+        exited = b2.attempt()
+        async with exited:
+            pass
+        exited.failed()
+        exited.succeeded()
+        assert b2.consecutive == 1
+
+        # First closed attempt with slow multipart preparation (advancing clock ONLY on first
+        # conversion) charges prep to `remaining` while still letting attempt #1 run uncapped
+        # (no retry if attempt #1 fails after prep already exceeded budget).
+        now = 0.0
+        seen_timeouts: list[Any] = []
+        attempts: list[Attempt] = []
+        field_calls = 0
+
+        class _SlowFirstField:
+            def __str__(self) -> str:
+                nonlocal now, field_calls
+                field_calls += 1
+                if field_calls == 1:
+                    now += 2.0  # slow ONLY on first attempt!
+                return "val"
+
+        class _FailFirstClient:
+            timeouts = Timeouts()
+
+            async def post(self, *a, timeouts=None, **kw):
+                seen_timeouts.append(timeouts)
+                return Reply(503, {}, b"busy")
+
+        monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
+        monkeypatch.setattr(transport, "BACKOFF_BASE_S", 0.0)
+        b3 = Breaker(threshold=8, probe_interval=0.0, max_open_s=10.0)
+        resp, fail = await call_endpoint(
+            cast(HttpClient, _FailFirstClient()),
+            "http://x",
+            make_multipart_request("/upload", {"k": _SlowFirstField()}, {"file": ("a.bin", b"hi")}),
+            b3,
+            attempts.append,
+            budget_s=1.0,
+        )
+        assert resp is None and fail is not None and fail.kind == "http 503"
+        assert field_calls == 1  # second attempt never even reconstructed form
+        assert len(seen_timeouts) == 1 and seen_timeouts[0] is None  # first POST ran uncapped
+        assert sum(a.retry for a in attempts) == 0  # budget exhausted by first-attempt prep -> no retry!
 
     asyncio.run(go())

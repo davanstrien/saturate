@@ -1380,6 +1380,8 @@ class ParquetSink:
                 salvage = self._batch_needs_salvage
                 if not salvage:
                     try:
+                        for r in successes:
+                            check_dynamic_python_values(r)
                         table = self._conform(self._batch(successes))
                         check_python_materializable(table)
                     except UNSTORABLE:
@@ -1798,7 +1800,13 @@ class ParquetSink:
                 col_tbl = self._drop_untyped(
                     self._conform(pa.Table.from_pylist([{f.name: r.get(f.name)} for r in surviving_recs]))
                 )
-                if col_tbl.schema.field(0).type == f.type:
+                col_type = col_tbl.schema.field(0).type
+                if col_type != f.type and types_compatible(col_type, f.type):
+                    # Align compatible rebuilt structs whose field order differs (e.g. struct<a,b>
+                    # vs unified struct<b,a>) by field name via safe cast_columns().
+                    col_tbl = cast_columns(col_tbl, pa.schema([f]))
+                    col_type = col_tbl.schema.field(0).type
+                if col_type == f.type:
                     check_python_materializable(col_tbl)
                     cols.append(col_tbl.column(0))
                     fields.append(f)

@@ -1332,18 +1332,35 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
             "a": [None, None],
             "b": [],
             "c": pa.scalar([1, 2], type=pa.list_(pa.int64())),
-            "m": {"k": [None, None], "u": None},
+            "m": {"k": [None, None], "b": 1, "u": None},
         }
     )
-    s6.append({"id": "bad", "blob": "not-bytes", "a": [9], "b": "z", "c": [0], "m": {"k": [0], "u": None}})
-    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x", "c": [3, 4], "m": {"k": [1], "u": None}})
+    s6.append(
+        {"id": "bad", "blob": "not-bytes", "a": [9], "b": "z", "c": [0], "m": {"k": [0], "b": 0, "u": None}}
+    )
+    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x", "c": [3, 4], "m": {"k": [1], "b": 2, "u": None}})
     s6.flush()
     got6 = dict(read_output(out6))
     assert got6["r1"]["a"] == [None, None] and got6["r2"]["a"] == [1]
     assert got6["r1"]["b"] is None and got6["r2"]["b"] == "x"
     assert got6["r1"]["c"] == [1, 2] and got6["r2"]["c"] == [3, 4]
-    assert got6["r1"]["m"] == {"k": [None, None]} and got6["r2"]["m"] == {"k": [1]}
+    # Struct field order differed (unified struct<b, k> vs rebuilt struct<k, b>) yet [None, None] survived!
+    assert got6["r1"]["m"] == {"k": [None, None], "b": 1} and got6["r2"]["m"] == {"k": [1], "b": 2}
     assert "bad" in dict(read_errors(out6))
+
+    # (8) In-place mutation of a nested list after probe() (same object identity) is still caught
+    #     at flush() rather than silently coerced by PyArrow batch inference.
+    out8 = tmp_path / "mutated_nested_after_probe"
+    s8 = ParquetSink(out8, flush_every=10)
+    inner: list[Any] = [b"x"]
+    mut_rec: dict[str, Any] = {"id": "mut-bad", "a": inner}
+    s8.probe(mut_rec)
+    inner.append("y")  # in-place mutation of inner list after probe()!
+    s8.append(mut_rec)
+    s8.append({"id": "mut-ok", "a": [b"z"]})
+    s8.flush()
+    assert dict(read_output(out8)) == {"mut-ok": {"a": [b"z"]}}
+    assert set(dict(read_errors(out8))) == {"mut-bad"}
 
     # (7) types_compatible rejects mismatched map keys_sorted consistently with fit().
     from saturate.schema import types_compatible

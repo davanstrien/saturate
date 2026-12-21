@@ -1198,9 +1198,7 @@ class ParquetSink:
             if self._declared is None:
                 if not self._seeded:
                     self._seed_schema()
-                check_dynamic_python_values(payload)
-                row = pa.array([payload])  # one serialisation: types + exact Arrow .nbytes
-                stored = self._stored_types(row)
+                row, stored = self._infer_dynamic_row(payload)
                 self._widen_buffer(stored)
                 self._probe_cache = (record, dict(payload), stored, max(1, row.nbytes))
                 return
@@ -1208,6 +1206,13 @@ class ParquetSink:
             self._probe_cache = (record, dict(payload), None, max(1, probed.nbytes))
         except (pa.ArrowException, NotImplementedError) as e:
             raise ValueError(str(e)) from e
+
+    def _infer_dynamic_row(self, payload: dict[str, Any]) -> tuple[pa.StructArray, pa.Schema]:
+        """Validate raw Python values, serialize one dynamic row to Arrow, and compute its stored
+        types against the effective pin."""
+        check_dynamic_python_values(payload)
+        row = pa.array([payload])
+        return row, self._stored_types(row)
 
     def _stored_types(self, row: pa.StructArray) -> pa.Schema:
         """The types one row (`row`, a struct array of length 1) is stored as, as flush would
@@ -1260,8 +1265,7 @@ class ParquetSink:
             if rec.get("error") is not None:
                 continue
             try:
-                check_dynamic_python_values(rec)
-                stored = self._stored_types(pa.array([rec]))
+                _, stored = self._infer_dynamic_row(rec)
                 buf_schema = (
                     stored if buf_schema is None else self._unify_dynamic_schemas([buf_schema, stored])
                 )
@@ -1302,9 +1306,8 @@ class ParquetSink:
                         self._seed_schema()
                     row: pa.StructArray | None = None
                     try:
-                        check_dynamic_python_values(stored_rec)
-                        row = pa.array([stored_rec])
-                        self._buf_schema = self._widen_buffer(self._stored_types(row))
+                        row, stored = self._infer_dynamic_row(stored_rec)
+                        self._buf_schema = self._widen_buffer(stored)
                     except UNSTORABLE:
                         # Direct unprobed conflict (including str vs binary, which Arrow C++ batch
                         # inference would silently coerce): force per-row salvage at flush().
@@ -1380,8 +1383,9 @@ class ParquetSink:
                 salvage = self._batch_needs_salvage
                 if not salvage:
                     try:
-                        for r in successes:
-                            check_dynamic_python_values(r)
+                        # Shared `seen` across the batch catches both intra-row and cross-row
+                        # in-place str/bytes mutations before Arrow C++ batch inference runs.
+                        check_dynamic_python_values(*successes)
                         table = self._conform(self._batch(successes))
                         check_python_materializable(table)
                     except UNSTORABLE:
@@ -1766,10 +1770,10 @@ class ParquetSink:
     ) -> tuple[pa.Table | None, list[tuple[int, str, str]]]:
         """Per-row fallback over candidate successes only when the batch does not build or conform
         as a whole. Demoted rows are returned separately for the error sidecar and never enter
-        Arrow; if every candidate row is demoted, returns `(None, demoted)`. Surviving rows are
-        rebuilt as one batch when compatible so untyped values (`[None, None]`, `[]`) are
-        preserved when a sibling establishes their column type, falling back to `concat_tables`
-        when a dropped untyped value would clash with a sibling's concrete type (e.g. `[]` + `"x"`)."""
+        Arrow; if every candidate row is demoted, returns `(None, demoted)`. Surviving nested
+        columns are rebuilt individually when compatible so untyped values (`[None, None]`, `[]`)
+        are preserved whenever a sibling establishes that column's type, falling back per column
+        to `concat_tables` on incompatible mixes (e.g. `[]` + `"x"` or mixed `pa.Scalar`)."""
         running = self._schema
         conformed: list[pa.Table | None] = []
         demoted: list[tuple[int, str, str]] = []
@@ -1778,6 +1782,7 @@ class ParquetSink:
                 check_dynamic_python_values(rec)
                 t = self._drop_untyped(self._conform(pa.Table.from_pylist([rec])))
                 check_python_materializable(t)
+                # Incrementally unify so an incompatible later row is demoted while keeping earlier ones.
                 running = t.schema if running is None else self._unify_dynamic_schemas([running, t.schema])
             except UNSTORABLE as e:
                 demoted.append((buf_idx, rec["id"], cap_error(f"parse output not storable: {e}")))
@@ -1790,32 +1795,26 @@ class ParquetSink:
             return None, demoted
         surviving_recs = [successes[i] for i, t in enumerate(tables) if t is not None]
         fallback_table = pa.concat_tables(surviving, promote_options="permissive")
-        # Rebuild surviving columns individually when compatible so untyped values ([None, None],
-        # []) are preserved whenever a sibling establishes THAT column's type, even if an unrelated
-        # column requires the concat_tables fallback (e.g. [] + "x" or mixed pa.Scalar/Python).
         cols: list[pa.Array | pa.ChunkedArray] = []
-        fields: list[pa.Field] = []
         for i, f in enumerate(fallback_table.schema):
+            if not (is_nested(f.type) or pa.types.is_fixed_size_list(f.type) or pa.types.is_map(f.type)):
+                cols.append(fallback_table.column(i))
+                continue
             try:
                 col_tbl = self._drop_untyped(
                     self._conform(pa.Table.from_pylist([{f.name: r.get(f.name)} for r in surviving_recs]))
                 )
                 col_type = col_tbl.schema.field(0).type
                 if col_type != f.type and types_compatible(col_type, f.type):
-                    # Align compatible rebuilt structs whose field order differs (e.g. struct<a,b>
-                    # vs unified struct<b,a>) by field name via safe cast_columns().
                     col_tbl = cast_columns(col_tbl, pa.schema([f]))
                     col_type = col_tbl.schema.field(0).type
                 if col_type == f.type:
-                    check_python_materializable(col_tbl)
                     cols.append(col_tbl.column(0))
-                    fields.append(f)
                     continue
             except UNSTORABLE:
                 pass
             cols.append(fallback_table.column(i))
-            fields.append(f)
-        return pa.Table.from_arrays(cols, schema=pa.schema(fields)), demoted
+        return pa.Table.from_arrays(cols, schema=fallback_table.schema), demoted
 
     def _cast_to_shared_types(
         self,

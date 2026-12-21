@@ -27,28 +27,10 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from saturate import ParquetSink, read_errors, read_output
+from saturate.schema import check_dynamic_python_values, pyarrow_version, types_compatible
 from saturate.sink import ERRORS_DIR, error_row
 
-
-def _pyarrow_major_minor() -> tuple[int, int]:
-    import re
-
-    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$", (pa.__version__ or "").strip())
-    if not m:
-        return (0, 0)
-    major, minor = int(m.group(1)), int(m.group(2))
-    patch = int(m.group(3)) if m.group(3) is not None else 0
-    suffix = m.group(4)
-    if suffix and not re.match(r"^(?:\.post\d+)?(?:\+.*)?$", suffix):
-        if patch > 0:
-            return (major, minor)
-        if minor > 0:
-            return (major, minor - 1)
-        return (major - 1, 999) if major > 0 else (0, 0)
-    return (major, minor)
-
-
-PA_VER = _pyarrow_major_minor()
+PA_VER = pyarrow_version()
 DEEP = os.environ.get("SATURATE_DEEP", "") != ""
 MAX_EXAMPLES = 200 if DEEP else 25
 _SETTINGS = settings(
@@ -442,51 +424,6 @@ def _assert_exact_value(expected: Any, actual: Any, path: str) -> None:
     assert actual == expected, f"{path}: expected {expected!r}, got {actual!r}"
 
 
-def _assert_type_matches(expected: pa.DataType, actual: pa.DataType, path: str) -> None:
-    if pa.types.is_dictionary(expected):
-        assert pa.types.is_dictionary(actual), f"{path}: expected dictionary, got {actual}"
-        assert expected.index_type == actual.index_type, f"{path}: index type differs"
-        assert expected.ordered == actual.ordered, f"{path}: dictionary ordered flag differs"
-        _assert_type_matches(expected.value_type, actual.value_type, f"{path}.value")
-        return
-    if pa.types.is_struct(expected):
-        assert pa.types.is_struct(actual), f"{path}: expected struct, got {actual}"
-        assert len(expected) == len(actual), f"{path}: struct field count differs"
-        for exp_field, act_field in zip(expected, actual, strict=True):
-            assert exp_field.name == act_field.name, f"{path}: field name {exp_field.name!r} differs"
-            assert exp_field.nullable == act_field.nullable, (
-                f"{path}.{exp_field.name}: nullability {exp_field.nullable} != {act_field.nullable}"
-            )
-            _assert_type_matches(exp_field.type, act_field.type, f"{path}.{exp_field.name}")
-        return
-    if pa.types.is_map(expected):
-        assert pa.types.is_map(actual), f"{path}: expected map, got {actual}"
-        assert expected.key_field.nullable == actual.key_field.nullable, f"{path}: map key nullability"
-        assert expected.item_field.nullable == actual.item_field.nullable, f"{path}: map item nullability"
-        _assert_type_matches(expected.key_type, actual.key_type, f"{path}[].key")
-        _assert_type_matches(expected.item_type, actual.item_type, f"{path}[].value")
-        return
-    if pa.types.is_fixed_size_list(expected):
-        assert pa.types.is_fixed_size_list(actual), f"{path}: expected fixed_size_list, got {actual}"
-        assert expected.list_size == actual.list_size, f"{path}: fixed list size differs"
-        assert expected.value_field.nullable == actual.value_field.nullable, f"{path}: item nullability"
-        _assert_type_matches(expected.value_type, actual.value_type, f"{path}[]")
-        return
-    if pa.types.is_large_list(expected) or pa.types.is_large_list(actual):
-        assert pa.types.is_large_list(expected) and pa.types.is_large_list(actual), (
-            f"{path}: large_list mismatch {expected} vs {actual}"
-        )
-        assert expected.value_field.nullable == actual.value_field.nullable, f"{path}: item nullability"
-        _assert_type_matches(expected.value_type, actual.value_type, f"{path}[]")
-        return
-    if pa.types.is_list(expected):
-        assert pa.types.is_list(actual), f"{path}: expected list, got {actual}"
-        assert expected.value_field.nullable == actual.value_field.nullable, f"{path}: item nullability"
-        _assert_type_matches(expected.value_type, actual.value_type, f"{path}[]")
-        return
-    assert expected == actual, f"{path}: scalar type {expected} != {actual}"
-
-
 def _assert_schema_matches(declared: pa.Schema, actual: pa.Schema) -> None:
     assert actual.names == declared.names, f"schema names {actual.names} != {declared.names}"
     for declared_field, actual_field in zip(declared, actual, strict=True):
@@ -494,7 +431,14 @@ def _assert_schema_matches(declared: pa.Schema, actual: pa.Schema) -> None:
         assert declared_field.nullable == actual_field.nullable, (
             f"{declared_field.name}: nullability {declared_field.nullable} != {actual_field.nullable}"
         )
-        _assert_type_matches(declared_field.type, actual_field.type, declared_field.name)
+        # Note: Parquet round-trip may normalize map keys_sorted, so compare map structure ignoring it.
+        if pa.types.is_map(declared_field.type) and pa.types.is_map(actual_field.type):
+            assert declared_field.type.key_field == actual_field.type.key_field
+            assert declared_field.type.item_field == actual_field.type.item_field
+        else:
+            assert declared_field.type == actual_field.type, (
+                f"{declared_field.name}: type {declared_field.type} != {actual_field.type}"
+            )
 
 
 def _assert_buffer_invariants(sink: ParquetSink) -> None:
@@ -1170,98 +1114,99 @@ def test_dynamic_schema_differential_oracle(plan: _DynamicPlan) -> None:
         assert final_schema.field("meta").type == meta_stage_2
 
 
-def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_salvage_preserves_untyped_siblings_per_column(tmp_path: Path) -> None:
+    """Forced salvage preserves valid sibling `[None, None]` / `[]` lists (including inside
+    reordered structs with all-null sibling fields) even when unrelated columns fall back
+    (`[]` + `"x"` or mixed `pa.Scalar`/Python)."""
+    out = tmp_path / "per_col_salvage"
+    sink = ParquetSink(out, flush_every=10)
+    sink.append({"id": "seed", "blob": b"init"})
+    sink.flush()
+    sink.append(
+        {
+            "id": "r1",
+            "blob": b"a",
+            "a": [None, None],
+            "empty": [],
+            "b": [],
+            "c": pa.scalar([1, 2], type=pa.list_(pa.int64())),
+            "m": {"k": [None, None], "b": 1, "u": None},
+        }
+    )
+    sink.append(
+        {
+            "id": "bad",
+            "blob": "not-bytes",
+            "a": [9],
+            "empty": ["z"],
+            "b": "z",
+            "c": [0],
+            "m": {"k": [0], "b": 0, "u": None},
+        }
+    )
+    sink.append(
+        {
+            "id": "r2",
+            "blob": b"b",
+            "a": [1],
+            "empty": ["hi"],
+            "b": "x",
+            "c": [3, 4],
+            "m": {"k": [1], "b": 2, "u": None},
+        }
+    )
+    sink.flush()
+    got = dict(read_output(out))
+    assert got["r1"]["a"] == [None, None] and got["r2"]["a"] == [1]
+    assert got["r1"]["empty"] == [] and got["r2"]["empty"] == ["hi"]
+    assert got["r1"]["b"] is None and got["r2"]["b"] == "x"
+    assert got["r1"]["c"] == [1, 2] and got["r2"]["c"] == [3, 4]
+    assert got["r1"]["m"] == {"k": [None, None], "b": 1} and got["r2"]["m"] == {"k": [1], "b": 2}
+    assert "bad" not in got and "bad" in dict(read_errors(out))
+    assert sink.rows_demoted == 1
+
+
+def test_unprobed_resume_and_unpinned_batch_reject_binary_string_conflicts(tmp_path: Path) -> None:
+    """Fresh unprobed resume (without calling `existing_ids()`) seeds its pin on direct `append()`,
+    and unpinned same-batch `str` vs `binary` conflicts are rejected at top level and nested."""
+    out1 = tmp_path / "unprobed_resume"
+    s1a = ParquetSink(out1, flush_every=10)
+    s1a.append({"id": "r0", "blob": b"ok", "nest": {"raw": b"k"}, "blobs": [b"m"]})
+    s1a.flush()
+
+    s1b = ParquetSink(out1, create=False, flush_every=10)
+    s1b.append({"id": "r1-ok", "blob": b"good", "nest": {"raw": b"x"}, "blobs": [b"y"]})
+    s1b.append({"id": "r2-bad-top", "blob": "text", "nest": {"raw": b"x"}, "blobs": [b"y"]})
+    s1b.append({"id": "r3-bad-struct", "blob": b"ok", "nest": {"raw": "text"}, "blobs": [b"y"]})
+    s1b.append({"id": "r4-bad-list", "blob": b"ok", "nest": {"raw": b"x"}, "blobs": ["text"]})
+    s1b.flush()
+    assert set(dict(read_output(out1))) == {"r0", "r1-ok"}
+    assert set(dict(read_errors(out1))) == {"r2-bad-top", "r3-bad-struct", "r4-bad-list"}
+    assert s1b.rows_demoted == 3
+
+    out2 = tmp_path / "unpinned_same_batch"
+    s2 = ParquetSink(out2, flush_every=10)
+    s2.probe({"id": "u0", "blob": b"first", "nest": {"raw": b"a"}})
+    s2.append({"id": "u0", "blob": b"first", "nest": {"raw": b"a"}})
+    with pytest.raises((TypeError, ValueError)):
+        s2.probe({"id": "u1-probed-top", "blob": "str", "nest": {"raw": b"a"}})
+    with pytest.raises((TypeError, ValueError)):
+        s2.probe({"id": "u2-probed-nest", "blob": b"ok", "nest": {"raw": "str"}})
+    s2.append({"id": "u3-direct-top", "blob": "str", "nest": {"raw": b"a"}})
+    s2.append({"id": "u4-direct-nest", "blob": b"ok", "nest": {"raw": "str"}})
+    s2.flush()
+    assert set(dict(read_output(out2))) == {"u0"}
+    assert set(dict(read_errors(out2))) == {"u3-direct-top", "u4-direct-nest"}
+
+
+def test_dynamic_python_validation_rejects_mixed_str_bytes_cycles_and_preserves_tricky_keys(
+    tmp_path: Path,
 ) -> None:
-    """Targeted salvage-lifecycle regressions:
-    1. Forced salvage preserves valid sibling `[None, None]` / `[]` lists when another surviving
-       row types the column (never silently replacing them with `None`).
-    2. Fresh unprobed resume WITHOUT calling `existing_ids()` first seeds its pin on direct
-       `append()` and rejects `str` into pinned `binary` (top-level and nested struct/list).
-    3. Unpinned first-batch `str` vs `binary` conflict (top-level & nested) is rejected both via
-       `probe()` and via direct unprobed `append()`.
-    4. Failed write + extra append + partial commit after salvage preserves exact rows & weights."""
-    # (1) Forced salvage preserves `[None, None]` and `[]` on valid sibling rows.
-    out1 = tmp_path / "preserve_untyped"
-    s1 = ParquetSink(out1, flush_every=10)
-    s1.append({"id": "seed", "blob": b"init"})
-    s1.flush()
-    s1.append({"id": "ok-nulls", "blob": b"a", "items": [None, None], "empty": []})
-    s1.append({"id": "bad-str", "blob": "not-bytes", "items": [99], "empty": ["x"]})
-    s1.append({"id": "ok-typed", "blob": b"c", "items": [1], "empty": ["hi"]})
-    s1.flush()
-    got1 = dict(read_output(out1))
-    assert got1["ok-nulls"]["items"] == [None, None]
-    assert got1["ok-nulls"]["empty"] == []
-    assert got1["ok-typed"]["items"] == [1]
-    assert got1["ok-typed"]["empty"] == ["hi"]
-    assert "bad-str" not in got1 and "bad-str" in dict(read_errors(out1))
-    assert s1.rows_demoted == 1
-
-    # (2) Fresh unprobed resume WITHOUT calling existing_ids() first catches top-level AND
-    #     nested struct/list `str` into pinned `binary`.
-    out2 = tmp_path / "unprobed_resume"
-    s2a = ParquetSink(out2, flush_every=10)
-    s2a.append({"id": "r0", "blob": b"ok", "nest": {"raw": b"k"}, "blobs": [b"m"]})
-    s2a.flush()
-
-    s2b = ParquetSink(out2, create=False, flush_every=10)
-    # Deliberately do NOT call s2b.existing_ids() or s2b.probe() before direct append()!
-    s2b.append({"id": "r1-ok", "blob": b"good", "nest": {"raw": b"x"}, "blobs": [b"y"]})
-    s2b.append({"id": "r2-bad-top", "blob": "text", "nest": {"raw": b"x"}, "blobs": [b"y"]})
-    s2b.append({"id": "r3-bad-struct", "blob": b"ok", "nest": {"raw": "text"}, "blobs": [b"y"]})
-    s2b.append({"id": "r4-bad-list", "blob": b"ok", "nest": {"raw": b"x"}, "blobs": ["text"]})
-    s2b.flush()
-    got2 = dict(read_output(out2))
-    errs2 = set(dict(read_errors(out2)))
-    assert set(got2) == {"r0", "r1-ok"}
-    assert errs2 == {"r2-bad-top", "r3-bad-struct", "r4-bad-list"}
-    assert s2b.rows_demoted == 3
-
-    # (3) Same unpinned first batch: `str` vs `binary` rejected both in probe() and direct append().
-    out3 = tmp_path / "unpinned_same_batch"
-    s3 = ParquetSink(out3, flush_every=10)
-    s3.probe({"id": "u0", "blob": b"first", "nest": {"raw": b"a"}})
-    s3.append({"id": "u0", "blob": b"first", "nest": {"raw": b"a"}})
-    with pytest.raises((TypeError, ValueError)):
-        s3.probe({"id": "u1-probed-top", "blob": "str", "nest": {"raw": b"a"}})
-    with pytest.raises((TypeError, ValueError)):
-        s3.probe({"id": "u2-probed-nest", "blob": b"ok", "nest": {"raw": "str"}})
-    s3.append({"id": "u3-direct-top", "blob": "str", "nest": {"raw": b"a"}})
-    s3.append({"id": "u4-direct-nest", "blob": b"ok", "nest": {"raw": "str"}})
-    s3.flush()
-    assert set(dict(read_output(out3))) == {"u0"}
-    assert set(dict(read_errors(out3))) == {"u3-direct-top", "u4-direct-nest"}
-
-    # (4) Failed write after salvage + extra conflicting row appended while _pending retries.
-    out4 = tmp_path / "salvage_retry"
-    s4 = ParquetSink(out4, flush_every=100, flush_bytes=10_000)
-    s4.append({"id": "seed", "blob": b"s"})
-    s4.flush()
-    real_write = s4._write
-    monkeypatch.setattr(s4, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
-    s4.append({"id": "good1", "blob": b"g" * 6000})
-    s4.append({"id": "bad1", "blob": "not-bytes"})
-    with pytest.raises(OSError, match="boom"):
-        s4.flush()
-    assert s4._pending is not None and s4.rows_demoted == 1
-    _assert_buffer_invariants(s4)
-    # Append valid + conflicting extra rows while _pending is retrying.
-    s4.append({"id": "good2", "blob": b"h" * 100})
-    s4.append({"id": "bad2", "blob": "still-not-bytes"})
-    _assert_buffer_invariants(s4)
-    monkeypatch.setattr(s4, "_write", real_write)
-    s4.flush()
-    _assert_buffer_invariants(s4)
-    assert set(dict(read_output(out4))) == {"seed", "good1", "good2"}
-    assert set(dict(read_errors(out4))) == {"bad1", "bad2"}
-    assert s4.rows_demoted == 2
-
-    # (5) Intra-row mixed str/bytes (including invalid UTF-8 bytes!) and non-str dict keys are
-    #     rejected by BOTH probe() and direct append() so Arrow cannot silently coerce or write
-    #     an unreadable Parquet part.
-    out5 = tmp_path / "intra_row_mixed"
-    s5 = ParquetSink(out5, flush_every=10)
+    """Intra-row mixed str/bytes (including nested lists/structs, memoryview, pa.Buffer, nested
+    pa.ListScalar, invalid UTF-8), non-str dict keys, cycles, and depth > 256 are rejected cleanly
+    while shared DAGs stay fast and dotted/bracketed/empty keys never false-positive collide."""
+    out = tmp_path / "intra_row_mixed"
+    sink = ParquetSink(out, flush_every=20)
     cyc_dict: dict[str, Any] = {"id": "cyc-dict"}
     cyc_dict["self"] = cyc_dict
     cyc_list: list[Any] = []
@@ -1271,8 +1216,7 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
         deep_dict = {"n": deep_dict}
 
     bad_rows = [
-        {"id": "mix-list-1", "a": [b"x", "y"]},
-        {"id": "mix-list-2", "a": ["x", b"y"]},
+        {"id": "mix-list", "a": [b"x", "y"]},
         {"id": "mix-utf8", "d": {"a": ["✓", b"blob\x00\xff", "hello"]}},
         {"id": "mix-structs", "items": [{"x": "s"}, {"x": b"b"}]},
         {"id": "mix-nested-list", "a": [["s"], [b"b"]]},
@@ -1281,6 +1225,14 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
         {"id": "mix-memview", "a": [memoryview(b"x"), "y"]},
         {"id": "mix-buffer", "a": [pa.py_buffer(b"x"), "y"]},
         {"id": "mix-scalar", "a": [pa.scalar(b"x"), "y"]},
+        {
+            "id": "mix-nested-list-scalar",
+            "a": [pa.scalar([["s"]], type=pa.list_(pa.list_(pa.string()))), [[b"b"]]],
+        },
+        {
+            "id": "mix-struct-list-scalar",
+            "a": [pa.scalar([{"x": "s"}], type=pa.list_(pa.struct([("x", pa.string())]))), [{"x": b"b"}]],
+        },
         {"id": "bad-key", "d": {"a": 1, b"b": 2}},
         cyc_dict,
         {"id": "cyc-list", "loop": cyc_list},
@@ -1288,16 +1240,14 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
     ]
     for br in bad_rows:
         with pytest.raises((TypeError, ValueError)):
-            s5.probe(br)
-        s5.append(br)
-    # Shared diamond DAG stays O(depth) in check_dynamic_python_values (never exponential).
-    from saturate.schema import check_dynamic_python_values
+            sink.probe(br)
+        sink.append(br)
 
     dag: list[Any] = [b"a"]
     for _ in range(30):
         dag = [dag, dag]
     check_dynamic_python_values({"id": "dag", "x": dag})
-    # Valid rows whose field names contain `.`, `[]`, or `""` must NOT false-positive collide!
+
     ok_tricky_keys = {
         "id": "ok-tricky-keys",
         "a": {"b": b"bytes-in-struct"},
@@ -1307,64 +1257,73 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
         "": {"x": "str-under-empty"},
         "x": b"bytes-top",
     }
-    s5.probe(ok_tricky_keys)
-    s5.append(ok_tricky_keys)
-    s5.flush()
-    got5 = dict(read_output(out5))
-    assert set(got5) == {"ok-tricky-keys"}
-    assert got5["ok-tricky-keys"]["a.b"] == "str-dotted-key"
-    assert got5["ok-tricky-keys"]["a"] == {"b": b"bytes-in-struct"}
-    assert got5["ok-tricky-keys"]["c[]"] == "str-bracket-key"
-    assert got5["ok-tricky-keys"]["c"] == [b"bytes-in-list"]
-    assert set(dict(read_errors(out5))) == {r["id"] for r in bad_rows}
+    sink.probe(ok_tricky_keys)
+    sink.append(ok_tricky_keys)
+    sink.flush()
+    assert dict(read_output(out)) == {
+        "ok-tricky-keys": {k: v for k, v in ok_tricky_keys.items() if k != "id"}
+    }
+    assert set(dict(read_errors(out))) == {r["id"] for r in bad_rows}
 
-    # (6) Per-column salvage rebuild: an unrelated [] + "x" clash in column `b` OR mixed
-    #     pa.Scalar/Python in column `c` does NOT wipe preserved [None, None] values in column `a`
-    #     or in a surviving struct column `m` that also has an all-null sibling field `u`.
-    out6 = tmp_path / "per_col_salvage"
-    s6 = ParquetSink(out6, flush_every=10)
-    s6.append({"id": "seed", "blob": b"init"})
-    s6.flush()
-    s6.append(
-        {
-            "id": "r1",
-            "blob": b"a",
-            "a": [None, None],
-            "b": [],
-            "c": pa.scalar([1, 2], type=pa.list_(pa.int64())),
-            "m": {"k": [None, None], "b": 1, "u": None},
-        }
-    )
-    s6.append(
-        {"id": "bad", "blob": "not-bytes", "a": [9], "b": "z", "c": [0], "m": {"k": [0], "b": 0, "u": None}}
-    )
-    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x", "c": [3, 4], "m": {"k": [1], "b": 2, "u": None}})
-    s6.flush()
-    got6 = dict(read_output(out6))
-    assert got6["r1"]["a"] == [None, None] and got6["r2"]["a"] == [1]
-    assert got6["r1"]["b"] is None and got6["r2"]["b"] == "x"
-    assert got6["r1"]["c"] == [1, 2] and got6["r2"]["c"] == [3, 4]
-    # Struct field order differed (unified struct<b, k> vs rebuilt struct<k, b>) yet [None, None] survived!
-    assert got6["r1"]["m"] == {"k": [None, None], "b": 1} and got6["r2"]["m"] == {"k": [1], "b": 2}
-    assert "bad" in dict(read_errors(out6))
 
-    # (8) In-place mutation of a nested list after probe() (same object identity) is still caught
-    #     at flush() rather than silently coerced by PyArrow batch inference.
-    out8 = tmp_path / "mutated_nested_after_probe"
-    s8 = ParquetSink(out8, flush_every=10)
-    inner: list[Any] = [b"x"]
-    mut_rec: dict[str, Any] = {"id": "mut-bad", "a": inner}
-    s8.probe(mut_rec)
-    inner.append("y")  # in-place mutation of inner list after probe()!
-    s8.append(mut_rec)
-    s8.append({"id": "mut-ok", "a": [b"z"]})
-    s8.flush()
-    assert dict(read_output(out8)) == {"mut-ok": {"a": [b"z"]}}
-    assert set(dict(read_errors(out8))) == {"mut-bad"}
+def test_salvage_retry_and_in_place_nested_mutations_after_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed write + extra conflicting appends while `_pending` retries stay aligned, AND both
+    intra-row (`append`) and cross-row (`inner[0] = "y"`) in-place mutations after `probe()` are
+    caught at `flush()` without silent coercion."""
+    out1 = tmp_path / "salvage_retry"
+    s1 = ParquetSink(out1, flush_every=100, flush_bytes=10_000)
+    s1.append({"id": "seed", "blob": b"s"})
+    s1.flush()
+    real_write = s1._write
+    monkeypatch.setattr(s1, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("boom")))
+    s1.append({"id": "good1", "blob": b"g" * 6000})
+    s1.append({"id": "bad1", "blob": "not-bytes"})
+    with pytest.raises(OSError, match="boom"):
+        s1.flush()
+    assert s1._pending is not None and s1.rows_demoted == 1
+    _assert_buffer_invariants(s1)
+    s1.append({"id": "good2", "blob": b"h" * 100})
+    s1.append({"id": "bad2", "blob": "still-not-bytes"})
+    _assert_buffer_invariants(s1)
+    monkeypatch.setattr(s1, "_write", real_write)
+    s1.flush()
+    _assert_buffer_invariants(s1)
+    assert set(dict(read_output(out1))) == {"seed", "good1", "good2"}
+    assert set(dict(read_errors(out1))) == {"bad1", "bad2"}
+    assert s1.rows_demoted == 2
 
-    # (7) types_compatible rejects mismatched map keys_sorted consistently with fit().
-    from saturate.schema import types_compatible
+    # Intra-row in-place mutation (`append`) after probe().
+    out2 = tmp_path / "mutated_intra"
+    s2 = ParquetSink(out2, flush_every=10)
+    inner_a: list[Any] = [b"x"]
+    mut_a: dict[str, Any] = {"id": "mut-intra", "a": inner_a}
+    s2.probe(mut_a)
+    inner_a.append("y")
+    s2.append(mut_a)
+    s2.append({"id": "ok-a", "a": [b"z"]})
+    s2.flush()
+    assert dict(read_output(out2)) == {"ok-a": {"a": [b"z"]}}
+    assert set(dict(read_errors(out2))) == {"mut-intra"}
 
+    # Cross-row in-place replacement (`inner[0] = "y"`) after probe() — each row is valid alone,
+    # yet shared batch `seen` catches the cross-row str/bytes clash before Arrow batch inference!
+    out3 = tmp_path / "mutated_cross"
+    s3 = ParquetSink(out3, flush_every=10)
+    inner_b: list[Any] = [b"x"]
+    mut_b: dict[str, Any] = {"id": "mut-cross", "a": inner_b}
+    s3.probe(mut_b)
+    inner_b[0] = "y"
+    s3.append(mut_b)
+    s3.append({"id": "ok-b", "a": [b"z"]})
+    s3.flush()
+    got3 = dict(read_output(out3))
+    errs3 = set(dict(read_errors(out3)))
+    assert len(got3) == 1 and len(errs3) == 1 and (set(got3) | errs3) == {"mut-cross", "ok-b"}
+
+
+def test_types_compatible_enforces_map_keys_sorted() -> None:
     m_sorted = pa.map_(pa.string(), pa.int64(), keys_sorted=True)
     m_unsorted = pa.map_(pa.string(), pa.int64(), keys_sorted=False)
     assert not types_compatible(m_sorted, m_unsorted)

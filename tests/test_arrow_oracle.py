@@ -31,8 +31,21 @@ from saturate.sink import ERRORS_DIR, error_row
 
 
 def _pyarrow_major_minor() -> tuple[int, int]:
-    version = (pa.__version__ or "0.0").split(".")
-    return (int(version[0]), int(version[1]))
+    import re
+
+    m = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?(.*)$", (pa.__version__ or "").strip())
+    if not m:
+        return (0, 0)
+    major, minor = int(m.group(1)), int(m.group(2))
+    patch = int(m.group(3)) if m.group(3) is not None else 0
+    suffix = m.group(4)
+    if suffix and not re.match(r"^(?:\.post\d+)?(?:\+.*)?$", suffix):
+        if patch > 0:
+            return (major, minor)
+        if minor > 0:
+            return (major, minor - 1)
+        return (major - 1, 999) if major > 0 else (0, 0)
+    return (major, minor)
 
 
 PA_VER = _pyarrow_major_minor()
@@ -1249,6 +1262,14 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
     #     an unreadable Parquet part.
     out5 = tmp_path / "intra_row_mixed"
     s5 = ParquetSink(out5, flush_every=10)
+    cyc_dict: dict[str, Any] = {"id": "cyc-dict"}
+    cyc_dict["self"] = cyc_dict
+    cyc_list: list[Any] = []
+    cyc_list.append(cyc_list)
+    deep_dict: dict[str, Any] = {"leaf": "ok"}
+    for _ in range(280):
+        deep_dict = {"n": deep_dict}
+
     bad_rows = [
         {"id": "mix-list-1", "a": [b"x", "y"]},
         {"id": "mix-list-2", "a": ["x", b"y"]},
@@ -1258,12 +1279,24 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
         {"id": "mix-struct-list", "items": [{"x": ["s"]}, {"x": [b"b"]}]},
         {"id": "mix-deep-struct", "items": [{"x": {"y": "s"}}, {"x": {"y": b"b"}}]},
         {"id": "mix-memview", "a": [memoryview(b"x"), "y"]},
+        {"id": "mix-buffer", "a": [pa.py_buffer(b"x"), "y"]},
+        {"id": "mix-scalar", "a": [pa.scalar(b"x"), "y"]},
         {"id": "bad-key", "d": {"a": 1, b"b": 2}},
+        cyc_dict,
+        {"id": "cyc-list", "loop": cyc_list},
+        {"id": "too-deep", "d": deep_dict},
     ]
     for br in bad_rows:
         with pytest.raises((TypeError, ValueError)):
             s5.probe(br)
         s5.append(br)
+    # Shared diamond DAG stays O(depth) in check_dynamic_python_values (never exponential).
+    from saturate.schema import check_dynamic_python_values
+
+    dag: list[Any] = [b"a"]
+    for _ in range(30):
+        dag = [dag, dag]
+    check_dynamic_python_values({"id": "dag", "x": dag})
     # Valid rows whose field names contain `.`, `[]`, or `""` must NOT false-positive collide!
     ok_tricky_keys = {
         "id": "ok-tricky-keys",
@@ -1286,7 +1319,8 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
     assert set(dict(read_errors(out5))) == {r["id"] for r in bad_rows}
 
     # (6) Per-column salvage rebuild: an unrelated [] + "x" clash in column `b` OR mixed
-    #     pa.Scalar/Python in column `c` does NOT wipe preserved [None, None] values in column `a`!
+    #     pa.Scalar/Python in column `c` does NOT wipe preserved [None, None] values in column `a`
+    #     or in a surviving struct column `m` that also has an all-null sibling field `u`.
     out6 = tmp_path / "per_col_salvage"
     s6 = ParquetSink(out6, flush_every=10)
     s6.append({"id": "seed", "blob": b"init"})
@@ -1298,15 +1332,17 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
             "a": [None, None],
             "b": [],
             "c": pa.scalar([1, 2], type=pa.list_(pa.int64())),
+            "m": {"k": [None, None], "u": None},
         }
     )
-    s6.append({"id": "bad", "blob": "not-bytes", "a": [9], "b": "z", "c": [0]})
-    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x", "c": [3, 4]})
+    s6.append({"id": "bad", "blob": "not-bytes", "a": [9], "b": "z", "c": [0], "m": {"k": [0], "u": None}})
+    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x", "c": [3, 4], "m": {"k": [1], "u": None}})
     s6.flush()
     got6 = dict(read_output(out6))
     assert got6["r1"]["a"] == [None, None] and got6["r2"]["a"] == [1]
     assert got6["r1"]["b"] is None and got6["r2"]["b"] == "x"
     assert got6["r1"]["c"] == [1, 2] and got6["r2"]["c"] == [3, 4]
+    assert got6["r1"]["m"] == {"k": [None, None]} and got6["r2"]["m"] == {"k": [1]}
     assert "bad" in dict(read_errors(out6))
 
     # (7) types_compatible rejects mismatched map keys_sorted consistently with fit().

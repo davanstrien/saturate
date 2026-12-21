@@ -463,30 +463,101 @@ def _format_path(path: tuple[str | None, ...]) -> str:
 
 
 def _check_text_bytes_value(
-    value: object, path: tuple[str | None, ...], seen: dict[tuple[str | None, ...], str]
+    value: object,
+    path: tuple[str | None, ...],
+    seen: dict[tuple[str | None, ...], str],
+    active: set[int],
+    done: set[tuple[int, tuple[str | None, ...]]],
+    keepalive: dict[int, object],
+    depth: int,
 ) -> None:
     """Reject Python containers that PyArrow C++ inference would silently corrupt across kinds:
-    non-str dict keys (dropped), or str mixed with bytes-like values (`bytes`/`bytearray`/
-    `memoryview`) at the same structural path at any nesting depth. Uses injective tuple paths
-    (str for dict keys, None for sequence elements) so keys containing `.` or `[]` never collide."""
+    non-str dict keys (dropped), cyclic/excessively deep containers (prevents C-stack overflow),
+    or str mixed with bytes-like values (`bytes`/`bytearray`/`memoryview`/`pa.Buffer`/`pa.Scalar`)
+    at the same structural path at any nesting depth. Uses injective tuple paths `(str | None, ...)`
+    so keys containing `.`, `[]`, or `""` never collide, and memoizes `(id, path)` so shared
+    DAGs stay O(unique containers * paths) instead of exponential."""
+    if depth > 256:
+        raise ValueError(f"{_format_path(path)}: nesting depth exceeds 256")
+    kind: str | None = None
     if isinstance(value, str):
         kind = "str"
-    elif isinstance(value, (bytes, bytearray, memoryview)):
+    elif isinstance(value, (bytes, bytearray, memoryview, pa.Buffer)):
         kind = "bytes"
+    elif isinstance(value, pa.Scalar):
+        if not value.is_valid:
+            return
+        if _is_text(value.type):
+            kind = "str"
+        elif _is_bytes(value.type):
+            kind = "bytes"
+        elif isinstance(value, pa.StructScalar):
+            cid = id(value)
+            if cid in active:
+                raise ValueError(f"{_format_path(path)}: cyclic container cannot be stored")
+            key_done = (cid, path)
+            if key_done in done:
+                return
+            keepalive[cid] = value
+            active.add(cid)
+            try:
+                for k, v in value.items():
+                    _check_text_bytes_value(v, (*path, k), seen, active, done, keepalive, depth + 1)
+            finally:
+                active.discard(cid)
+            done.add(key_done)
+            return
+        elif isinstance(value, pa.ListScalar) and value.values is not None:
+            if _is_text(value.values.type):
+                kind = "str"
+                path = (*path, None)
+            elif _is_bytes(value.values.type):
+                kind = "bytes"
+                path = (*path, None)
+            else:
+                return
+        else:
+            return
     elif isinstance(value, dict):
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(
-                    f"{_format_path(path)}: non-string dict key {k!r} cannot be stored in a struct"
-                )
-            _check_text_bytes_value(v, (*path, k), seen)
+        cid = id(value)
+        if cid in active:
+            raise ValueError(f"{_format_path(path)}: cyclic container cannot be stored")
+        key_done = (cid, path)
+        if key_done in done:
+            return
+        keepalive[cid] = value
+        active.add(cid)
+        try:
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    raise TypeError(
+                        f"{_format_path(path)}: non-string dict key {k!r} cannot be stored in a struct"
+                    )
+                _check_text_bytes_value(v, (*path, k), seen, active, done, keepalive, depth + 1)
+        finally:
+            active.discard(cid)
+        done.add(key_done)
         return
     elif isinstance(value, (list, tuple)):
+        cid = id(value)
+        if cid in active:
+            raise ValueError(f"{_format_path(path)}: cyclic container cannot be stored")
+        key_done = (cid, path)
+        if key_done in done:
+            return
+        keepalive[cid] = value
+        active.add(cid)
         elem_path = (*path, None)
-        for item in value:
-            _check_text_bytes_value(item, elem_path, seen)
+        try:
+            for item in value:
+                _check_text_bytes_value(item, elem_path, seen, active, done, keepalive, depth + 1)
+        finally:
+            active.discard(cid)
+        done.add(key_done)
         return
     else:
+        return
+    if kind is None:
         return
     prev = seen.get(path)
     if prev is not None and prev != kind:
@@ -496,10 +567,18 @@ def _check_text_bytes_value(
 
 def check_dynamic_python_values(record: dict[str, object]) -> None:
     """Validate raw Python container values before dynamic Arrow inference so PyArrow cannot
-    silently coerce str <-> bytes or drop non-string struct keys."""
+    silently coerce str <-> bytes, drop non-string struct keys, or crash on cyclic containers."""
     seen: dict[tuple[str | None, ...], str] = {}
-    for key, val in record.items():
-        _check_text_bytes_value(val, (key,), seen)
+    active: set[int] = {id(record)}
+    done: set[tuple[int, tuple[str | None, ...]]] = set()
+    keepalive: dict[int, object] = {id(record): record}
+    try:
+        for key, val in record.items():
+            _check_text_bytes_value(val, (key,), seen, active, done, keepalive, 1)
+    except RecursionError as e:
+        raise ValueError(f"container nesting too deep: {e}") from e
+    finally:
+        keepalive.clear()
 
 
 def fit(value_type: pa.DataType, pinned_type: pa.DataType) -> pa.DataType | None:

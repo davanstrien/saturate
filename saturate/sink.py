@@ -1795,8 +1795,8 @@ class ParquetSink:
         fields: list[pa.Field] = []
         for i, f in enumerate(fallback_table.schema):
             try:
-                col_tbl = self._conform(
-                    pa.Table.from_pylist([{f.name: r.get(f.name)} for r in surviving_recs])
+                col_tbl = self._drop_untyped(
+                    self._conform(pa.Table.from_pylist([{f.name: r.get(f.name)} for r in surviving_recs]))
                 )
                 if col_tbl.schema.field(0).type == f.type:
                     check_python_materializable(col_tbl)

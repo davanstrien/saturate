@@ -22,7 +22,6 @@ from sim_engine import (
 )
 
 from saturate.controller import Auto, _above
-from saturate.signals import Capacity
 
 ENGINES: dict[str, dict[str, Any]] = {  # Engine keyword arguments by name
     "sglang-like": dict(curve=SGLANG_LIKE, cap=256),
@@ -33,21 +32,19 @@ ENGINES: dict[str, dict[str, Any]] = {  # Engine keyword arguments by name
 
 
 @pytest.mark.parametrize("noise", [0.0, 0.07])
-@pytest.mark.parametrize("gauges", [False, True], ids=["blind", "gauges"])
 @pytest.mark.parametrize("name", list(ENGINES))
-def test_auto_reaches_most_of_the_best_fixed_window(name, gauges, noise):
+def test_auto_reaches_most_of_the_best_fixed_window(name, noise):
     """After the first 100 ticks, Auto delivers at least 90% of the best fixed window."""
-    engine = Engine(**ENGINES[name], gauges=gauges, noise=noise)
+    engine = Engine(**ENGINES[name], noise=noise)
     ticks = run(Auto(), engine, 600)
     assert share_of_best(ticks[100:], engine) >= 0.9, [t.limit for t in ticks[-10:]]
 
 
-@pytest.mark.parametrize("gauges", [False, True], ids=["blind", "gauges"])
 @pytest.mark.parametrize("name", list(ENGINES))
-def test_auto_ramps_within_the_first_minute(name, gauges):
+def test_auto_ramps_within_the_first_minute(name):
     """A short run must not spend itself ramping: over the first 30 ticks (a minute) Auto
     delivers at least 55% of the best fixed window. Secondary to the steady state."""
-    engine = Engine(**ENGINES[name], gauges=gauges, noise=0.05)
+    engine = Engine(**ENGINES[name], noise=0.05)
     ticks = run(Auto(), engine, 30)
     assert share_of_best(ticks, engine) >= 0.55, [t.limit for t in ticks]
 
@@ -58,7 +55,7 @@ def test_blind_auto_trims_a_window_past_what_the_engine_uses(name):
     a cap of 100). x7/8 moves bring the window back: after warm-up it spends at most a quarter of
     the time more than an eighth past the useful window. Readings without noise: with noisy
     readings a x7/8 move's verdict is often wrong, and the window stays larger."""
-    engine = Engine(**ENGINES[name], gauges=False)
+    engine = Engine(**ENGINES[name])
     ticks = run(Auto(), engine, 600)
     assert share_past_useful(ticks[200:], engine) <= 0.25, [t.limit for t in ticks[-10:]]
 
@@ -67,9 +64,7 @@ SEEDS = range(10)  # each a different noise draw and trial schedule: one run can
 
 
 def hosted(rate_limit: int, seed: int, **over) -> Engine:
-    return Engine(
-        curve=[(1024, 400.0)], cap=1024, rate_limit=rate_limit, gauges=False, noise=0.05, seed=seed, **over
-    )
+    return Engine(curve=[(1024, 400.0)], cap=1024, rate_limit=rate_limit, noise=0.05, seed=seed, **over)
 
 
 @pytest.mark.parametrize("rate_limit", [64, 100, 127, 200])
@@ -137,14 +132,10 @@ def test_a_hard_429_wall_is_never_crossed_far_once_met(cap, initial, seed, rejec
         served = min(seen, cap)
         bp = max(1, served // reject) if seen > cap else 0
         obs = dict(
-            waiting=None,
-            running=None,
             inflight=limit,
             backpressure=bp,
             successes=served,
             input_bound=False,
-            kv=None,
-            hits=None,
             tok_s=served * 100.0,
         )
         limit = ctrl.decide(obs, limit)
@@ -160,7 +151,7 @@ def test_long_generations_survive_a_trial_past_the_read_timeout():
     """12 s requests at the engine's cap and a 60 s read timeout: a doubling trial past the
     timeout makes requests time out, which reports no latency. The cooldown keeps the last
     latency seen, so the late timeouts of the old window do not halve the window again."""
-    engine = Engine(curve=[(100, 8.0)], cap=100, gauges=False, noise=0.05, read_timeout_s=60)
+    engine = Engine(curve=[(100, 8.0)], cap=100, noise=0.05, read_timeout_s=60)
     ticks = run(Auto(), engine, 600)
     assert share_of_best(ticks[100:], engine) >= 0.9, [t.limit for t in ticks[-10:]]
     assert failed_share(ticks) <= 0.1  # one trial past the timeout: Auto does not know the timeout
@@ -169,7 +160,7 @@ def test_long_generations_survive_a_trial_past_the_read_timeout():
 def test_preemption_past_a_batch_size_is_not_worse_than_a_fixed_middle_window():
     """Throughput falls past 192 running requests (vLLM preempting): Auto must not sit far past
     that point."""
-    engine = Engine(curve=PREEMPTING, cap=512, gauges=False)
+    engine = Engine(curve=PREEMPTING, cap=512)
     ticks = run(Auto(), engine, 600)
     assert share_of_best(ticks[100:], engine) >= 0.75, [t.limit for t in ticks[-10:]]
 
@@ -190,9 +181,7 @@ def engines(draw):
         rate *= gain ** (math.log(reach / window) / math.log(widen))
         window = reach
         curve.append((window, rate))
-    return Engine(
-        curve, cap=cap, gauges=False, noise=draw(st.sampled_from([0.0, 0.05])), seed=draw(st.integers(0, 3))
-    )
+    return Engine(curve, cap=cap, noise=draw(st.sampled_from([0.0, 0.05])), seed=draw(st.integers(0, 3)))
 
 
 @settings(max_examples=200, deadline=None, derandomize=True)  # the same engines on every run
@@ -206,87 +195,58 @@ def test_blind_auto_reaches_most_of_the_best_fixed_window_on_any_engine(engine):
     assert share_of_best(ticks[300:], engine) >= 0.75, (engine, [t.limit for t in ticks[-12:]])
 
 
-def test_gauges_cross_a_flat_stretch_three_times_wide():
-    """With gauges, the same moves apply: the x4 move crosses a flat stretch three times wide."""
-    engine = Engine([(16, 5.0), (48, 5.0), (64, 6.5)], cap=64, gauges=True)
+def test_auto_crosses_a_flat_stretch_three_times_wide():
+    """The x4 move crosses a flat stretch three times wide."""
+    engine = Engine([(16, 5.0), (48, 5.0), (64, 6.5)], cap=64)
     ticks = run(Auto(), engine, 400)
     assert share_of_best(ticks[200:], engine) >= 0.85, [t.limit for t in ticks[-12:]]
 
 
-def test_gauges_climb_a_gentle_slope_after_a_flat_stretch():
+def test_auto_climbs_a_gentle_slope_after_a_flat_stretch():
     """A gentle slope after a flat stretch: the x1.5 and x1.25 moves climb it."""
-    engine = Engine([(16, 5.0), (32, 6.5), (64, 6.5), (128, 8.45)], cap=128, gauges=True)
+    engine = Engine([(16, 5.0), (32, 6.5), (64, 6.5), (128, 8.45)], cap=128)
     ticks = run(Auto(), engine, 400)
     assert share_of_best(ticks[200:], engine) >= 0.85, [t.limit for t in ticks[-12:]]
 
 
-# Qwen3.8-27B on one A100 (2026-10-29 matrix, vLLM, short text): flat past 128 requests, the KV
-# gauge at 0.9 from about 120, no preemption up to 256
+# Qwen3.8-27B on one A100 (2026-10-29 matrix, vLLM, short text): flat past 128 requests.
 LARGE_MODEL = [(16, 10.2), (32, 16.6), (64, 25.8), (128, 29.4), (256, 29.2)]
-
-
-def kv_engine(seed: int, **over) -> Engine:
-    kw: dict[str, Any] = dict(
-        curve=LARGE_MODEL, cap=256, kv_cap=133, preempt_past=10**6, hits=0.05, noise=0.05, seed=seed
-    )
-    return Engine(**{**kw, **over})
 
 
 def shares(make_engine) -> list[float]:
     return [share_of_best(run(Auto(seed=seed), make_engine(seed), 600)[100:]) for seed in SEEDS]
 
 
-def test_a_large_model_with_a_full_kv_cache_and_no_preemption_is_not_cut():
-    """A full KV cache with no preemption is a busy engine at its best: the window grows to the
-    flat stretch (a KV-only rule halved it to about 60, 86% of the best on the real engine)."""
-    got = shares(kv_engine)
+def test_a_large_model_reaches_the_flat_stretch():
+    got = shares(lambda seed: Engine(curve=LARGE_MODEL, cap=256, noise=0.05, seed=seed))
     assert statistics.mean(got) >= 0.95 and min(got) >= 0.9, sorted(got)[:3]
 
 
-@pytest.mark.parametrize("past", [160, 192])
-def test_an_engine_that_preempts_is_cut_back_from_preemption(past):
-    """Past `past` requests the engine preempts and throughput falls: with the cache full and
-    preemptions counted, cut:kv halves the window, so it does not stay in preemption."""
-    curve = [(16, 10.2), (64, 25.8), (past, 29.4), (past + 96, 22.0)]
-    got = shares(lambda seed: kv_engine(seed, curve=curve, preempt_past=past))
-    assert statistics.mean(got) >= 0.85 and min(got) >= 0.8, sorted(got)[:3]
-
-
-def test_an_engine_that_does_not_count_preemptions_is_still_cut_on_a_full_kv_cache():
-    """Without a preemption counter the KV gauge is all there is: KV high with low prefix hits
-    halves the window (cut:kv), as before."""
-    ticks = run(Auto(seed=0), kv_engine(0, counts_preempts=False), 300)
-    assert any(t.reason == "cut:kv" for t in ticks)
-
-
-@pytest.mark.parametrize("gauges", [True, False], ids=["gauges", "blind"])
 @pytest.mark.parametrize("rate", [5.5, 4.0], ids=["46s", "64s"])
-def test_slow_requests_scale_past_the_initial_window(rate, gauges):
+def test_slow_requests_scale_past_the_initial_window(rate):
     """Long generations or heavy OCR pages (45–65 s per request, capacity 256): at initial=64,
     MAX_SAMPLES ticks (32 s) deliver fewer than 64 completions, yet Auto must still collect a
     window of evidence and scale to the engine's capacity instead of freezing at 25%."""
-    engine = Engine(curve=[(256, rate)], cap=256, gauges=gauges, noise=0.05, seed=0)
+    engine = Engine(curve=[(256, rate)], cap=256, noise=0.05, seed=0)
     ticks = run(Auto(seed=0), engine, 600)
     assert share_of_best(ticks[250:], engine) >= 0.90, [t.limit for t in ticks[-12:]]
 
 
 def test_slow_overshooting_trial_reverts_instead_of_starving():
-    """Blind engine capped at 64 (2.5 rows/s -> 25.6 s at 64, 51.2 s after doubling to 128):
+    """Engine capped at 64 (2.5 rows/s -> 25.6 s at 64, 51.2 s after doubling to 128):
     once doubled past 32 s latency, Auto must still judge and revert the trial instead of
     sitting at 128 (2x latency) for the rest of the run."""
-    engine = Engine(curve=[(64, 2.5)], cap=64, gauges=False, noise=0.05, seed=0)
+    engine = Engine(curve=[(64, 2.5)], cap=64, noise=0.05, seed=0)
     ticks = run(Auto(seed=0), engine, 600)
     assert latency_inflation(ticks[200:]) <= 1.5, [t.limit for t in ticks[-12:]]
     assert ticks[-1].limit <= 72
 
 
-def test_slow_tei_trims_excess_window_after_capacity_start():
-    """TEI has no waiting gauge and starts at its reported permit limit (512). On slow or
-    batched inputs (~10 rows/s -> 51 s for 512 completions), Auto must still gather evidence
-    and trim the window instead of holding 512 in hold:ack."""
-    ctrl = Auto(seed=0)
-    ctrl.begin(Capacity(512, queues=False, engine="tei"))
-    engine = Engine(curve=[(64, 10.0)], cap=512, gauges=False, noise=0.05, seed=0)
+def test_slow_high_initial_window_trims_excess():
+    """Starting high (initial=512) on slow inputs (~10 rows/s -> 51 s for 512 completions),
+    Auto must still gather evidence and trim the window instead of holding 512 in hold:ack."""
+    ctrl = Auto(initial=512, seed=0)
+    engine = Engine(curve=[(64, 10.0)], cap=512, noise=0.05, seed=0)
     ticks = run(ctrl, engine, 600)
     assert ticks[-1].limit < 256, [t.limit for t in ticks[-12:]]
     assert share_of_best(ticks[200:], engine) >= 0.95

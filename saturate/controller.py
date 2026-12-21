@@ -1,9 +1,7 @@
 """Controllers: pure sans-IO decide(obs, limit) -> new limit.
 
 `Auto` searches for the window with the most delivered throughput (a hill climber) and cuts on
-overload; engine gauges, when there are any, feed the cuts and hold trials while a queue
-stands. The controller never knows where an observation came from (HTTP scrape, in-process
-engine, nowhere) — that's the SignalSource seam's job.
+overload (backpressure or stalls), using client-observed throughput, latency, and outcomes alone.
 """
 
 from __future__ import annotations
@@ -12,13 +10,10 @@ import dataclasses
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from saturate import settings
 from saturate.settings import Setting
-
-if TYPE_CHECKING:  # the controller stays free of I/O imports at run time
-    from saturate.signals import Capacity
 
 TICK_S = 2.0  # nominal tick period: the loop sleeps this long, and tick-count floors are multiples of it
 BP_CEILING_RELEASE_S = 300.0  # backpressure-free seconds before the backpressure ceiling is released
@@ -26,20 +21,15 @@ MAX_SAMPLES = 16  # minimum recent ticks kept; slow windows keep more, up to MAX
 MAX_EVIDENCE_TICKS = 1024  # cap on ticks kept for one evidence window (~34 min at 2 s/tick)
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(kw_only=True)
 class Obs:
-    """One controller observation: signals and counters measured over a tick."""
+    """One controller observation: client-observed counters and timings over a tick."""
 
-    waiting: int | None = None  # engine queue depth (None = no gauges)
-    running: int | None = None
     inflight: int = 0  # our requests currently in flight
     backpressure: int = 0  # saturation-shaped 429/timeout events since last tick
     successes: int = 0  # completed requests since last tick
     input_bound: bool = False  # admission starved by the source, not the engine
-    kv: float | None = None  # kv-cache utilisation gauge (0-1)
-    hits: float | None = None  # prefix-cache hit rate (0-1): SGLang's gauge, or derived from vLLM's counters
     tok_s: float | None = None  # delivered tokens/sec this tick; 0.0 = nothing delivered, None = unobservable
-    preempts: int | None = None  # cumulative preemption count
     latency_s: float | None = None  # p50 duration of recent successful attempts (None = unknown)
     oldest_s: float | None = None  # age of the oldest request in flight (None = nothing in flight)
     tick_s: float | None = None  # seconds since the previous observation (None = TICK_S)
@@ -173,11 +163,8 @@ class State:
     seen_ceiling: Ceiling | None = None  # the last ceiling, kept after it is released
     samples: tuple[Sample, ...] = ()  # evidence since the last change: one per used tick
     latency_s: float | None = None  # the last request latency seen (timeouts report none)
-    acked_ever: bool = False  # queue gauges mean nothing before the first completion ever
     silent_s: float = 0.0  # seconds of a full window with nothing completing
     stall_armed: bool = False  # a completion has arrived since the last change drained
-    preempts: int | None = None  # the engine's preemption counter as last seen (None: not reported)
-    preempted: int = 0  # preemptions since the previous tick
 
 
 # every reason a decision can give: the tick's `reason` in telemetry (CONTRACT §6)
@@ -192,9 +179,7 @@ Reason = Literal[
     "hold:ceiling",
     "hold:floor",
     "cut:bp",
-    "cut:kv",
     "cut:stall",
-    "cut:queue",
     "revert",
     "trial:up",
     "trial:down",
@@ -231,14 +216,10 @@ def _below(ceiling: int) -> int:
 
 MAX_COUNT = 10**9  # any count past this is a typo; past ~10**300 it overflows a float mid-run
 AUTO_SETTINGS = (
-    Setting("target_waiting", whole=True, low=1, high=MAX_COUNT),  # 0 cuts on any queue at all
     Setting("initial", whole=True, low=1, high=MAX_COUNT, optional=True),
     Setting("min_limit", whole=True, low=1, high=MAX_COUNT),  # 0 deadlocks admission
     Setting("max_limit", whole=True, low=1, high=MAX_COUNT),
-    Setting("step", whole=True, low=1, high=MAX_COUNT),
     Setting("stall_ticks", whole=True, low=1, high=MAX_COUNT),
-    Setting("kv_hi", whole=False, low=0, high=1, low_open=True),
-    Setting("hits_lo", whole=False, low=0, high=1),
     Setting("improve", whole=False, low=1, low_open=True, high_open=True),  # at 1, noise alone keeps moves up
     Setting("bp_frac", whole=False, low=0, high=1),
     Setting("seed", whole=True, optional=True),
@@ -263,9 +244,7 @@ class Auto:
       rarely but never given up on, so a later rise in capacity is found.
     The x4 move crosses a stretch where throughput is flat (SGLang's from 32 to 64) that a
     doubling cannot see past; x7/8 trims a window that overshot the engine's cap. The window
-    starts at `initial` if given; else at the engine's reported capacity when the engine
-    reports one (begin: SGLang, llama.cpp, TEI, TensorRT-LLM 1.3 or later); else at 64, so most
-    of a short run is not spent ramping.
+    starts at `initial` if given, else at `DEFAULT_INITIAL` (64).
 
     A trial's readings arrive one request latency late, and a wider window has a longer latency
     at flat throughput (Little's law), so a trial is judged only after two latencies at its
@@ -286,51 +265,42 @@ class Auto:
        continues, in which case halve (capacity dropped).
        A ceiling is released after BP_CEILING_RELEASE_S, because a provider's limit can rise;
        the first move past it then goes at most an eighth past it, never x2 or x4.
-    3. cut:kv — KV high with a low (or absent) prefix-hit rate and, where the engine counts
-       preemptions (vLLM; SGLang's retractions), a preemption this tick: halve.
-    4. cut:stall — window full and nothing completing for `stall_ticks` ticks, or 3x the
+    3. cut:stall — window full and nothing completing for `stall_ticks` ticks, or 3x the
        latency when known, whichever is longer: halve. Once per episode: the next needs a
        completion after the last cut has drained (a trial revert keeps stall armed).
-    5. hold:input_bound — the source, not the engine, is starving admission.
-    6. cut:queue — engine queue above target (waiting > hi): step down by the excess, at least
-       `step`, at most half the window (the queue may hold other clients' requests). Not before
-       the first completion ever: a cold engine queues the whole initial window.
-    7. hold — wire activity is tracked, nothing completed this tick, and no attempt has been
+    4. hold:input_bound — the source, not the engine, is starving admission.
+    5. hold — wire activity is tracked, nothing completed this tick, and no attempt has been
        continuously active across the tick (all admitted rows parked in a paced 429 Retry-After
        sleep or retry backoff, or only brief retry probes started during this tick): hold the
        window and search state without judging an open trial on stale evidence or opening a new one.
-    8. hold:kept / revert / hold:ack — a trial is open: judge it once its evidence is in.
-    9. hold — window under 80% used (the source sets the pace), or a queue in band.
-    10. hold:ack / hold:plateau / hold:jitter / trial:up / trial:down / hold:ceiling / hold:floor
+    6. hold:kept / revert / hold:ack — a trial is open: judge it once its evidence is in.
+    7. hold — window under 80% used (the source sets the pace).
+    8. hold:ack / hold:plateau / hold:jitter / trial:up / trial:down / hold:ceiling / hold:floor
        — steady: wait for an evidence window (`limit` completions and two throughput samples),
        wait out the backoff and, after a failed trial, a random 0 to JITTER_TICKS more ticks on
        which the trial is due (clients sharing one endpoint must not open trials in lockstep;
-       `seed` fixes the schedule), then open the next trial. A move that the bounds or the ceiling make empty
-       is skipped; there is no move down at a backpressure ceiling (nothing waits there).
+       `seed` fixes the schedule), then open the next trial. A move that the bounds or the ceiling
+       make empty is skipped; there is no move down at a backpressure ceiling (nothing waits there).
 
     A cut during a trial counts as a failed trial: the window goes no higher than where the
-    trial began (except a queue cut, which steps by what the gauge shows). Every rule in RULES is
-    a sans-IO function of (Auto, State, Obs, limit) (the only thing it changes is the jitter's
-    random generator, auto.rng); the state is frozen dataclasses (State, and
-    its phase: Steady, Trial or Settling). Durations are integrated in seconds from the
-    observed `tick_s` (TICK_S when absent).
+    trial began. Every rule in RULES is a sans-IO function of (Auto, State, Obs, limit) (the only
+    thing it changes is the jitter's random generator, auto.rng); the state is frozen dataclasses
+    (State, and its phase: Steady, Trial or Settling). Durations are integrated in seconds from
+    the observed `tick_s` (TICK_S when absent).
     """
 
     MOVES: tuple[float, ...] = (2.0, 4.0, 1.5, 1.25, 0.875)
     MAX_BACKOFF = 32  # evidence windows between trials on a long plateau
     JITTER_TICKS = 4  # after a failed trial, a due trial waits a random 0 to this many due ticks
 
-    DEFAULT_INITIAL = 64  # the start when neither the caller nor the engine says otherwise
+    DEFAULT_INITIAL = 64  # default start when `initial` is not specified
 
     def __init__(
         self,
-        target_waiting: int = 8,
+        *,
         initial: int | None = None,
         min_limit: int = 2,
         max_limit: int = 512,
-        step: int = 8,
-        kv_hi: float = 0.9,
-        hits_lo: float = 0.5,
         improve: float = 1.05,
         stall_ticks: int = 3,
         bp_frac: float = 0.05,
@@ -340,35 +310,34 @@ class Auto:
             "Auto",
             AUTO_SETTINGS,
             dict(
-                target_waiting=target_waiting,
                 initial=initial,
                 min_limit=min_limit,
                 max_limit=max_limit,
-                step=step,
-                kv_hi=kv_hi,
-                hits_lo=hits_lo,
                 improve=improve,
                 stall_ticks=stall_ticks,
                 bp_frac=bp_frac,
                 seed=seed,
             ),
         )
-        target_waiting, initial = vals["target_waiting"], vals["initial"]
-        min_limit, max_limit, step = vals["min_limit"], vals["max_limit"], vals["step"]
-        kv_hi, hits_lo, improve = vals["kv_hi"], vals["hits_lo"], vals["improve"]
-        stall_ticks, bp_frac, seed = vals["stall_ticks"], vals["bp_frac"], vals["seed"]
+        initial = vals["initial"]
+        min_limit, max_limit = vals["min_limit"], vals["max_limit"]
+        improve, stall_ticks, bp_frac, seed = (
+            vals["improve"],
+            vals["stall_ticks"],
+            vals["bp_frac"],
+            vals["seed"],
+        )
         if max_limit < min_limit:
             raise ValueError(f"Auto requires min_limit <= max_limit, not {min_limit} > {max_limit}")
-        self.lo, self.hi = max(1, target_waiting // 4), target_waiting * 2
-        self.step = step
-        self.kv_hi, self.hits_lo, self.improve = kv_hi, hits_lo, improve
+        self.improve = improve
         self.stall_ticks, self.bp_frac = stall_ticks, bp_frac
-        # the caller's configuration, never changed: each run's bounds are worked out from it (begin)
-        self.config = (initial, min_limit, max_limit)
+        self.min, self.max = min_limit, max_limit
+        start = self.DEFAULT_INITIAL if initial is None else initial
+        self.initial = min(self.max, max(self.min, start))
         # trial jitter: clients sharing one endpoint must not open trials in lockstep, so each
         # draws its own delays (None: from the OS, so no two Autos share a schedule)
         self.rng = random.Random(seed)
-        self.begin(None)
+        self.reset()
 
     def decide(self, obs: Obs | dict, limit: int) -> int:
         obs = as_obs(obs)
@@ -380,34 +349,14 @@ class Auto:
                 return new
         raise AssertionError("RULES must end in a rule that always applies")
 
-    def begin(self, capacity: Capacity | None) -> None:
-        """Start a run: this run's bounds and start, from the caller's configuration and the
-        engine's reported `capacity` (None: none reported), and a fresh search state. The same
-        Auto can run again, against the same engine or another.
-
-        An engine that queues past its capacity starts above it, by min(capacity, 2 x
-        target_waiting): a few waiting requests refill a slot as soon as it frees, which a window
-        of exactly the capacity does not (llama.cpp, 8 slots: a window of 16 beat 8 by 9%), and
-        that queue sits inside the band the queue cut allows. An engine that rejects past its
-        capacity (TEI: 429s) starts at it and never goes above it, the caller's own start and
-        bounds included. The caller's `initial` otherwise wins; with neither, DEFAULT_INITIAL."""
-        initial, min_limit, max_limit = self.config
-        self.min, self.max = min_limit, max_limit
-        start = initial
-        if capacity is not None and capacity.requests > 0:
-            n = capacity.requests
-            if not capacity.queues:  # a hard limit: nothing above it is ever admitted
-                self.max, self.min = min(self.max, n), min(self.min, n)
-            if start is None:
-                start = n + min(n, self.hi) if capacity.queues else n
-        start = self.DEFAULT_INITIAL if start is None else start
-        self.initial = min(self.max, max(self.min, start))
+    def reset(self) -> None:
+        """Reset search state for a fresh run while keeping bounds and configuration intact."""
         self.state = State()
         self.last_reason: Reason = "hold"
 
     def note_pause(self) -> None:
         """Hold search state across an external pause (e.g. open circuit breaker) so paused
-        ticks do not trigger false stall/KV cuts, dilute throughput samples, or judge a
+        ticks do not trigger false stall cuts, dilute throughput samples, or judge a
         pre-outage Trial against cold post-recovery traffic."""
         phase = Steady() if isinstance(self.state.phase, (Trial, Settling)) else self.state.phase
         self.state = replace(
@@ -415,8 +364,6 @@ class Auto:
             phase=phase,
             samples=(),
             silent_s=0.0,
-            preempts=None,
-            preempted=0,
         )
         self.last_reason = "hold"
 
@@ -448,15 +395,12 @@ class Auto:
             stall_armed=False if disarm_stall else state.stall_armed,
         )
 
-    def cut(
-        self, state: State, obs: Obs, limit: int, new: int, reason: Reason, keep_target: bool = False
-    ) -> Decision:
+    def cut(self, state: State, obs: Obs, limit: int, new: int, reason: Reason) -> Decision:
         """The one way down that is not a trial. A trial that meets a cut failed: the next trial
-        tries the next move, and the window goes no higher than where the trial began, unless
-        `keep_target` (a queue gauge says exactly how far to step down)."""
+        tries the next move, and the window goes no higher than where the trial began."""
         then = Steady()
         if isinstance(state.phase, Trial):
-            new = new if keep_target else min(new, state.phase.origin)
+            new = min(new, state.phase.origin)
             then = Steady(backoff=min(self.MAX_BACKOFF, state.phase.backoff * 2), move=state.phase.move + 1)
         new = self.clamp(state, new)
         if new >= limit:  # at the floor already
@@ -505,19 +449,8 @@ def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> State:
     state = replace(
         state,
         clock=state.clock + tick,
-        acked_ever=state.acked_ever or obs.successes > 0,
         latency_s=obs.latency_s if obs.latency_s is not None else state.latency_s,
     )
-    # the engine's preemption counter, every tick (in a cooldown too, so the next window is not
-    # charged with the last one's): preemptions since the previous reading. A missing reading
-    # starts over, so a later one is not charged with what happened in the gap. A counter that
-    # goes down (an engine, or one of several summed, restarted) may hide preemptions, so that
-    # tick counts as one: the KV rule then acts as it would without a counter.
-    if obs.preempts is None:
-        state = replace(state, preempts=None, preempted=0)
-    else:
-        since = obs.preempts - state.preempts if state.preempts is not None else 0
-        state = replace(state, preempts=obs.preempts, preempted=since if since >= 0 else 1)
     if state.ceiling is not None and state.clock - state.ceiling.met >= BP_CEILING_RELEASE_S:
         state = replace(state, ceiling=None, seen_ceiling=replace(state.ceiling, stepped=False))
     if isinstance(state.phase, Trial):
@@ -611,17 +544,6 @@ def overloaded(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
     return bool(obs.backpressure) and obs.backpressure >= auto.bp_frac * (obs.backpressure + obs.successes)
 
 
-def kv_full(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    """KV high and prefix hits low; with no hit rate this tick (prefix caching off, or on vLLM
-    no new query since the last scrape), high KV is unverifiably benign, so it counts as full.
-    Where the engine counts preemptions (vLLM; SGLang's retractions), only with a preemption
-    this tick as well: a full cache without one is a busy engine at its best, as a large model
-    runs."""
-    if obs.preempts is not None and state.preempted == 0:
-        return False
-    return obs.kv is not None and obs.kv >= auto.kv_hi and (obs.hits is None or obs.hits < auto.hits_lo)
-
-
 def stalled(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
     patience = auto.patience_s(obs, state.latency_s)
     if not (state.stall_armed and state.silent_s >= patience):
@@ -635,12 +557,6 @@ def input_bound(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
     return obs.input_bound
 
 
-def queue_above_band(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    """More waiting than the band allows, once anything has completed (a cold engine queues the
-    whole initial window)."""
-    return state.acked_ever and obs.waiting is not None and obs.waiting > auto.hi
-
-
 def parked(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
     return _is_parked(obs, _tick(obs))
 
@@ -649,12 +565,9 @@ def trial_open(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
     return isinstance(state.phase, Trial)
 
 
-def underused_or_queue_in_band(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    """Under 80% of the window in flight (the source sets the pace), or a queue at or above the
-    band's lower bound: a queue in band, or (before the first completion, when queue_above_band
-    does not apply yet) above it."""
-    headroom = obs.waiting is None or obs.waiting < auto.lo
-    return not (headroom and obs.inflight >= int(limit * 0.8))
+def underused(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
+    """Under 80% of the window in flight (the source sets the pace)."""
+    return obs.inflight < int(limit * 0.8)
 
 
 def always(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
@@ -680,15 +593,6 @@ def cut_for_backpressure(auto: Auto, state: State, obs: Obs, limit: int) -> Deci
     state = replace(state, ceiling=Ceiling(lowest, state.clock, stepped=stepped))
     new = _below(limit) if at_known else limit // 2
     return auto.cut(state, obs, limit, new, "cut:bp")
-
-
-def step_down_by_queue(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
-    """Step down by the excess the gauge shows, at least `step` and at most half the window (the
-    queue may hold other clients' requests). During a trial too: the queue says where the
-    engine's limit is, which is finer than going back to where the trial began."""
-    assert obs.waiting is not None
-    down = min(max(auto.step, obs.waiting - auto.hi), limit // 2)
-    return auto.cut(state, obs, limit, limit - down, "cut:queue", keep_target=True)
 
 
 def judge_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
@@ -767,12 +671,10 @@ def _wait_for_trial(auto: Auto, state: State, limit: int) -> Decision | None:
 RULES: tuple[Rule, ...] = (
     when(settling, hold("hold:cooldown")),
     when(overloaded, cut_for_backpressure),
-    when(kv_full, halve("cut:kv")),
     when(stalled, halve("cut:stall")),
     when(input_bound, hold("hold:input_bound")),
-    when(queue_above_band, step_down_by_queue),
     when(parked, hold("hold")),
     when(trial_open, judge_trial),
-    when(underused_or_queue_in_band, hold("hold")),
+    when(underused, hold("hold")),
     when(always, open_trial),
 )

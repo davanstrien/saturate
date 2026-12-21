@@ -126,25 +126,17 @@ def test_blocked_loop_with_a_full_window_reads_loop():
 
 
 @pytest.mark.internals
-def test_full_window_with_a_high_engine_queue_still_steps_down_under_on_loop_prep():
+def test_full_window_with_backpressure_still_cuts_under_on_loop_prep():
     """The `prep` verdict with a full window is not input-bound evidence: `Auto` must still
-    see the queue and cut, not answer hold:input_bound."""
-
-    class Gauges:
-        waiting = 5  # in band
-
-        async def read(self):
-            return {"waiting": self.waiting, "running": 4}
-
-    gauges = Gauges()
-    lim = AdaptiveLimiter(window=Auto(initial=4, target_waiting=8), signals=gauges)
+    see backpressure and cut, not answer hold:input_bound."""
+    lim = AdaptiveLimiter(window=Auto(initial=4))
 
     async def go():
         async with lim.slot(), lim.slot(), lim.slot(), lim.slot():
-            lim.observe(Attempt(ok=True, tokens=10))  # the first completion ever: gauges now count
+            lim.observe(Attempt(ok=True, tokens=10))
             lim._t_last -= 1.0
             await lim._tick()
-            gauges.waiting = 40  # above hi
+            lim.observe(Attempt(pressure=True))
             lim.note_prep(0.6)
             lim._t_last -= 1.0
             await lim._tick()
@@ -153,7 +145,7 @@ def test_full_window_with_a_high_engine_queue_still_steps_down_under_on_loop_pre
     lim = asyncio.run(go())
     rec = lim.ticks[-1]
     assert (rec["bound_by"], rec["input_bound"]) == ("prep", False)
-    assert rec["reason"] == "cut:queue" and lim.limit < 4
+    assert rec["reason"] == "cut:bp" and lim.limit < 4
 
 
 def test_stats_carry_ticks_per_verdict():
@@ -170,7 +162,6 @@ def test_tick_record_carries_the_verdict_and_stage_times():
         1.0,
         8,
         2,
-        None,
         0,
         3,
         True,
@@ -185,7 +176,7 @@ def test_tick_record_carries_the_verdict_and_stage_times():
     )
     assert (rec["bound_by"], rec["source_s"], rec["prep_s"]) == ("prep", 0.012, 0.5)
     assert (rec["prep_n"], rec["prep_workers"], rec["loop_lag_s"]) == (7, 2, 0.25)
-    rec = tick_record(1.0, 8, 2, None, 0, 3, False, 10.0, "hold")
+    rec = tick_record(1.0, 8, 2, 0, 3, False, 10.0, "hold")
     assert (rec["bound_by"], rec["source_s"], rec["prep_s"], rec["prep_n"]) == (None, 0.0, 0.0, 0)
 
 

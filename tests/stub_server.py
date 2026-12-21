@@ -69,6 +69,7 @@ class StubServer:
         self.port = 0
         self.requests = 0  # completion requests served (any status), probes excluded
         self.probe_log: list[tuple[str, dict]] = []  # (path, body) of every x-saturate-probe request
+        self.get_paths: list[str] = []  # paths of every GET request received (health, /metrics, probes)
         self.inflight = 0
         self.peak_inflight = 0
         # diagnostics for a slow test (conftest.py): requests being handled (any kind), the longest
@@ -195,6 +196,8 @@ class StubServer:
             self.idle_since = now
 
     async def _respond(self, method: str, path: str, body: bytes, headers: dict) -> tuple[int, str, bytes]:
+        if method == "GET":
+            self.get_paths.append(path)
         if method == "GET" and path == "/health":
             return 200, "text/plain", b"ok"
         if method == "GET" and path in self.json_routes:

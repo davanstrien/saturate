@@ -604,7 +604,7 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
         from saturate import AdaptiveClient, through
 
         with StubServer() as stub:
-            async with AdaptiveClient(stub.endpoint, window=Fixed(1), signal_source="none") as client:
+            async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
                 async with through(
                     client,
                     [("long-err-row", {"id": "long-err-row"})],
@@ -629,7 +629,6 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
             window=Fixed(1),
             id_key="id",
             fail_fast=0,
-            signal_source="none",
         )
     assert (stats.rows_processed, stats.rows_failed) == (0, 1)
     assert list(out_up.glob("part-*.parquet")) == []
@@ -1745,7 +1744,6 @@ def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp
                 window=Fixed(2),
                 id_key="id",
                 fail_fast=0,
-                signal_source="none",
             )
         assert sink._pending is not None
 
@@ -1761,7 +1759,6 @@ def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp
                 window=Fixed(2),
                 id_key="id",
                 fail_fast=0,
-                signal_source="none",
             )
 
         # Resolving _pending via flush() then re-running pump() produces ZERO duplicate rows!
@@ -1776,7 +1773,6 @@ def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp
             window=Fixed(2),
             id_key="id",
             fail_fast=0,
-            signal_source="none",
         )
     assert stats2.rows_done_prior == 2 and stats2.rows_processed == 0
     raw_rows = pq.read_table(out).to_pylist()

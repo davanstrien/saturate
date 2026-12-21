@@ -99,7 +99,7 @@ def python_with(
     return sys.executable
 
 
-# boot templates per engine; ceiling flags live in signals.CEILING_FLAG
+# boot templates per engine
 def _boot(
     engine: str,
     model: str,

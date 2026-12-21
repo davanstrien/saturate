@@ -106,7 +106,6 @@ def test_sink_contract_resume_dedup_and_reserved_columns(case: SinkCase, tmp_pat
             output=sink,
             window=Fixed(2),
             id_key="id",
-            signal_source="none",
         )
         assert (stats1.rows_total, stats1.rows_deduped, stats1.rows_processed, stats1.rows_failed) == (
             3,
@@ -127,7 +126,6 @@ def test_sink_contract_resume_dedup_and_reserved_columns(case: SinkCase, tmp_pat
             output=sink,
             window=Fixed(2),
             id_key="id",
-            signal_source="none",
         )
         assert (stats2.rows_done_prior, stats2.rows_processed, stats2.rows_failed) == (2, 1, 0)
         assert stub.requests == 3
@@ -151,7 +149,6 @@ def test_sink_contract_error_and_retry_semantics(case: SinkCase, tmp_path: pathl
             output=sink,
             window=Fixed(2),
             id_key="id",
-            signal_source="none",
         )
         assert (s1.rows_processed, s1.rows_failed) == (2, 1)
 
@@ -164,7 +161,6 @@ def test_sink_contract_error_and_retry_semantics(case: SinkCase, tmp_path: pathl
             output=sink,
             window=Fixed(2),
             id_key="id",
-            signal_source="none",
         )
         if case.durable_errors:
             assert (s2.rows_done_prior, s2.rows_errored_prior, s2.rows_processed) == (3, 1, 0)
@@ -177,7 +173,6 @@ def test_sink_contract_error_and_retry_semantics(case: SinkCase, tmp_path: pathl
                 window=Fixed(2),
                 id_key="id",
                 retry_errors=True,
-                signal_source="none",
             )
             assert (s3.rows_done_prior, s3.rows_processed, s3.rows_failed) == (2, 1, 0)
         else:
@@ -405,7 +400,6 @@ def test_pipeline_snapshots_mutable_buffers_before_writer_handoff(tmp_path: path
             output=sink,
             window=Fixed(4),
             id_key="id",
-            signal_source="none",
         )
     assert (stats.rows_processed, stats.rows_failed) == (25, 0)
     for i in range(25):

@@ -1165,16 +1165,14 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
 
             # A: Zero-inflight recovery + parked on_admit + Auto pause collapsing Trial/samples/silent_s.
             auto = Auto(initial=4, min_limit=2, max_limit=16, stall_ticks=2)
-            async with AdaptiveClient(endpoint, window=auto, signal_source="none") as client:
-                # Seed an active Trial + non-empty samples + accumulated silent_s + preempts baseline.
+            async with AdaptiveClient(endpoint, window=auto) as client:
+                # Seed an active Trial + non-empty samples + accumulated silent_s.
                 auto.state = replace(
                     auto.state,
                     phase=Trial(origin=4, ref=Reading(50.0, 5.0), opened=0.0, widen=2.0, move=0, backoff=1),
                     samples=(Sample(1.0, 50.0, 5.0, 5),),
                     silent_s=4.0,
                     stall_armed=True,
-                    preempts=3.0,
-                    preempted=1.0,
                 )
                 # Two failures open breaker and leave inflight == 0.
                 _, f1 = await client.send(make_json_request("/r", {}))
@@ -1183,7 +1181,7 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
                 assert client.breaker.is_open and client.limiter.inflight == 0
 
                 # Hold a full window (inflight == limit == 4) while open and tick 4 times:
-                # note_pause() collapses Trial -> Steady, clears samples/silent_s/preempts, never cuts.
+                # note_pause() collapses Trial -> Steady, clears samples/silent_s, never cuts.
                 limit_before = client.limiter.limit
                 slots = [client.limiter.slot() for _ in range(limit_before)]
                 for s in slots:
@@ -1199,7 +1197,6 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
                 assert client.limiter.ticks[-1]["reason"] == "hold"
                 assert isinstance(auto.state.phase, Steady)
                 assert auto.state.samples == () and auto.state.silent_s == 0.0
-                assert auto.state.preempts is None and auto.state.preempted == 0
 
                 # While a trial lease is held, a parked caller's on_admit MUST NOT fire until recovery.
                 admitted_parked: list[int] = []
@@ -1219,7 +1216,7 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
                 assert client.limiter.ticks[-1]["reason"] == "hold" and client.limiter.limit == limit_before
 
             # B: Dead breaker with a full Fixed(1) window fails before slot acquisition (kills M23).
-            async with AdaptiveClient(endpoint, window=Fixed(1), signal_source="none") as client2:
+            async with AdaptiveClient(endpoint, window=Fixed(1)) as client2:
                 client2.breaker._die()
                 admit2: list[int] = []
                 async with client2.limiter.slot():  # occupies the sole window slot!
@@ -1344,7 +1341,6 @@ def test_seam_7_one_shot_multipart_and_strict_binary_tts_recovery(tmp_path, monk
             output=FileSink(out_dir, ext=".wav", key="audio"),
             window=Fixed(3),
             id_key="id",
-            signal_source="none",
         )
         assert stats.breaker_opens >= 1 and (stats.rows_processed, stats.rows_failed) == (6, 0)
         assert all("messages" not in p and "text" in p for p in seen_payloads)

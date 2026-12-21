@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# bench/live_checks.py against one real engine inside one HF Job: the signals check (probe,
-# capacity, gauges) and the four row-count checks. ENGINE picks the engine and its image:
+# bench/live_checks.py against one real engine inside one HF Job: four row-count checks
+# (complete, high-window, resume, engine-restart). ENGINE picks the engine and its image:
 #
 #   ENGINE=sglang; IMAGE=lmsysorg/sglang:latest
 #   hf jobs run --flavor a10g-small --secrets HF_TOKEN -e ENGINE=$ENGINE -e REF=origin/main \
@@ -9,7 +9,6 @@
 #
 # Images: vllm/vllm-openai:latest, lmsysorg/sglang:latest, ghcr.io/ggml-org/llama.cpp:server-cuda,
 # ghcr.io/huggingface/text-embeddings-inference:86-latest (an A10G is compute capability 8.6).
-# The engine starts with the flags EXPECT in live_checks.py assumes (llama.cpp: --parallel 8).
 # Results: the JSON lines in the Job log, and in RESULTS_URI when HF_TOKEN is set.
 set -uo pipefail
 ENGINE="${ENGINE:?vllm, sglang, llamacpp or tei}"
@@ -51,7 +50,7 @@ done
 echo "engine $ENGINE ready; /metrics HTTP $(curl -s -o /dev/null -w '%{http_code}' localhost:8000/metrics)"
 
 /work/v/bin/python bench/live_checks.py --endpoint http://127.0.0.1:8000/v1 --model "$MODEL" \
-  --engine "$ENGINE" --kind "$KIND" 2>"$OUT/checks.stderr" | tee "$OUT/checks.jsonl"
+  --kind "$KIND" 2>"$OUT/checks.stderr" | tee "$OUT/checks.jsonl"
 CHECKS_EXIT=${PIPESTATUS[0]}
 cp /tmp/engine-restart.log "$OUT/" 2>/dev/null || true
 
@@ -62,7 +61,7 @@ records = [json.loads(line) for line in open(sys.argv[1]) if line.startswith("{"
 for r in records:
     print(f"{r['check']:15} {'PASS' if r['pass'] else 'FAIL'}  {r.get('failures') or ''}")
 print(f"{sum(r['pass'] for r in records)}/{len(records)} passed")
-sys.exit(0 if len(records) == 5 and all(r["pass"] for r in records) else 1)
+sys.exit(0 if len(records) == 4 and all(r["pass"] for r in records) else 1)
 PY
 SUMMARY_EXIT=$?
 

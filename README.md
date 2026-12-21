@@ -401,9 +401,7 @@ async with through(client, rows, to_request, parse) as results:
 ## Hosted APIs
 
 Works with HF Inference Providers, OpenAI, OpenRouter, or any OpenAI-compatible API. Pass your
-bearer token in `headers=` and set `signal_source="none"` to skip the startup engine probe and
-`/metrics` scrapes (`signal_source="auto"`, the default, also falls back quietly on a 404 from
-`/metrics`):
+bearer token in `headers=`:
 
 ```python
 import os
@@ -427,7 +425,6 @@ stats = pump(
     output="out",
     headers={"Authorization": f"Bearer {os.environ['HF_TOKEN']}"},
     window=Auto(initial=16, max_limit=64),
-    signal_source="none",
 )
 ```
 

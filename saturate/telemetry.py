@@ -1,12 +1,10 @@
-"""Telemetry ticks (CONTRACT §6) + the run-end advisor."""
+"""Telemetry ticks (CONTRACT §6) + client-side bottleneck advisor."""
 
 from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any, TypedDict
-
-from saturate.signals import Gauges
 
 
 class Tick(TypedDict):
@@ -15,16 +13,11 @@ class Tick(TypedDict):
     t: float  # seconds since the run began
     limit: int
     inflight: int
-    waiting: int | None
-    running: int | None
     bp: int
     ok: int
     retries: int
     input_bound: bool
     tok_s: float
-    kv: float | None
-    hits: float | None
-    preempts: int | None
     reason: str
     latency_s: float | None
     bound_by: str | None
@@ -45,7 +38,6 @@ def tick_record(
     t: float,
     limit: int,
     inflight: int,
-    gauges: Gauges | None,
     bp: int,
     ok: int,
     input_bound: bool,
@@ -61,21 +53,15 @@ def tick_record(
     loop_lag_s: float = 0.0,
     retries: int = 0,
 ) -> Tick:
-    g: Gauges = gauges or {}
     return {
         "t": round(t, 1),
         "limit": limit,
         "inflight": inflight,
-        "waiting": g.get("waiting"),
-        "running": g.get("running"),
         "bp": bp,
         "ok": ok,
         "retries": retries,
         "input_bound": input_bound,
         "tok_s": round(tok_s, 1),
-        "kv": g.get("kv"),
-        "hits": g.get("hits"),
-        "preempts": g.get("preempts"),
         "reason": reason,
         "latency_s": None if latency_s is None else round(latency_s, 3),
         "bound_by": bound_by,
@@ -151,28 +137,3 @@ def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
             "to_request work off the loop"
         )
     return hints
-
-
-def advise(
-    telemetry: Telemetry, dialect: str | None, final_limit: int, ceiling_flags: Mapping[str, str]
-) -> list[str]:
-    """Server-ceiling detection: `running` modally pinned below our limit while
-    a queue stands — the server, not the client, is the bottleneck; hand back
-    the exact relaunch flag."""
-    ticks = [t for t in telemetry if t.get("running") is not None]
-    if len(ticks) < 5:
-        return []
-    queued = [t for t in ticks if (t.get("waiting") or 0) > 0]
-    if len(queued) / len(ticks) < 0.5:
-        return []  # no standing queue -> engine wasn't the ceiling
-    mode, freq = Counter(t["running"] for t in queued).most_common(1)[0]
-    if mode == 0:
-        return []  # running reads 0 under a queue: the gauge does not count this work (vLLM pooling routes)
-    if freq / len(queued) >= 0.7 and mode < final_limit:
-        flag = ceiling_flags.get(dialect or "", "raise the server's max concurrent requests")
-        return [
-            f"server ceiling: running pinned at {mode} with a standing queue for "
-            f"{100 * len(queued) // len(ticks)}% of the run — relaunch with "
-            f"{flag.format(n=mode * 2)}"
-        ]
-    return []

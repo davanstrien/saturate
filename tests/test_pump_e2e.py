@@ -35,16 +35,11 @@ TELEMETRY_KEYS = {
     "t",
     "limit",
     "inflight",
-    "waiting",
-    "running",
     "bp",
     "ok",
     "retries",
     "input_bound",
     "tok_s",
-    "kv",
-    "hits",
-    "preempts",
     "reason",
     "latency_s",
     "bound_by",
@@ -100,7 +95,7 @@ def read_ticks(out):
 @pytest.mark.internals
 def test_contract_key_sets_match_definitions():
     assert TELEMETRY_KEYS == set(Tick.__annotations__)
-    sample = tick_record(0.0, 1, 0, None, 0, 0, False, 0.0, "hold")
+    sample = tick_record(0.0, 1, 0, 0, 0, False, 0.0, "hold")
     assert set(sample) == TELEMETRY_KEYS
     assert STATS_KEYS == set(json.loads(Stats().to_json()))
 
@@ -170,7 +165,8 @@ def test_pump_happy_path(stub, tmp_path):
     ticks = read_ticks(tmp_path)
     assert ticks
     assert all(TELEMETRY_KEYS <= t.keys() for t in ticks)  # frozen keys; additive keys allowed
-    assert all(t["running"] is not None for t in ticks)  # the /metrics scrape fed the controller
+    assert stub.get_paths == [] and stub.probes == 0  # zero startup/metrics GETs or probes sent
+    assert stats.final_limit > 4  # blind Auto widened cleanly from initial=4
 
 
 def test_pump_resume_is_exact(stub, tmp_path):
@@ -756,7 +752,6 @@ def test_a_slow_parse_reads_loop_bound(stub, tmp_path):
         endpoint=stub.endpoint,
         output=str(tmp_path / "slow"),
         window=Fixed(6),
-        signal_source="none",
     )
     assert stats.rows_processed == 60
     assert stats.bound_by.get("loop", 0) > sum(stats.bound_by.values()) / 2, stats.bound_by
@@ -771,7 +766,6 @@ def test_a_slow_parse_reads_loop_bound(stub, tmp_path):
         endpoint=stub.endpoint,
         output=str(tmp_path / "fast"),
         window=Fixed(6),
-        signal_source="none",
     )
     assert stats.bound_by.get("loop", 0) < sum(stats.bound_by.values()) / 2, stats.bound_by
     assert not any(h.startswith("LOOP-BOUND") for h in stats.hints), stats.hints
@@ -1144,7 +1138,6 @@ def test_auto_widens_on_requests_slower_than_max_samples_ticks(stub, tmp_path, m
         endpoint=stub.endpoint,
         output=str(tmp_path),
         window=Auto(initial=6, max_limit=16, seed=0),
-        signal_source="none",
     )
     assert (stats.rows_processed, stats.rows_failed) == (24, 0)
     ticks = read_ticks(tmp_path)

@@ -15,23 +15,17 @@ import saturate.core as core
 import saturate.transport as transport
 from saturate import AdaptiveClient, AdaptiveLimiter, Fixed
 from saturate.controller import Auto, Obs, Reading, Settling, Steady, Trial, as_obs
-from saturate.core import _EngineBudget
 from saturate.http import HttpClient, Reply, Timeouts
-from saturate.signals import Capacity
 from saturate.transport import make_json_request
 
 
 def healthy(limit, **over):
     """A saturated, well-served window; override anything to shape the tick."""
     obs = dict(
-        waiting=0,
-        running=limit,
         inflight=limit,
         backpressure=0,
         successes=limit * 4,
         input_bound=False,
-        kv=0.2,
-        hits=0.9,
         tok_s=limit * 100.0,
         latency_s=1.0,
     )
@@ -74,7 +68,7 @@ class _StubHttp(HttpClient):
 
 
 def _stub_client(window, respond) -> tuple[AdaptiveClient, _StubHttp]:
-    client = AdaptiveClient("http://stub", window=window, signal_source="none")
+    client = AdaptiveClient("http://stub", window=window)
     stub = _StubHttp(respond)
     stub.limiter = client.limiter
     client._client = stub
@@ -89,11 +83,11 @@ def test_parked_rows_hold_without_stall_cut_samples_or_pause(monkeypatch):
     note_pause is not called."""
     paused: list[int] = []
     monkeypatch.setattr(Auto, "note_pause", lambda self: paused.append(1))
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=32, step=8, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=32, seed=0)
     limit = 8
     for _ in range(2):
-        limit = ctrl.decide(healthy(limit, waiting=4, active=limit), limit)
-        assert (limit, ctrl.last_reason) == (8, "hold")
+        limit = ctrl.decide(healthy(limit, successes=3, active=limit), limit)
+        assert (limit, ctrl.last_reason) == (8, "hold:ack")
     # give the steady state an anchor too, so its preservation is explicit
     ctrl.state = dataclasses.replace(
         ctrl.state, phase=Steady(move=4, anchor=Reading(tok_s=800.0, rows_s=8.0))
@@ -104,14 +98,10 @@ def test_parked_rows_hold_without_stall_cut_samples_or_pause(monkeypatch):
     assert before.stall_armed and len(before.samples) == 2
 
     parked = Obs(
-        waiting=0,
-        running=8,
         inflight=8,
         backpressure=0,
         successes=0,
         input_bound=False,
-        kv=0.2,
-        hits=0.9,
         tok_s=0.0,
         latency_s=1.0,
         oldest_s=30.0,
@@ -135,11 +125,11 @@ def test_parked_rows_do_not_advance_or_judge_an_open_trial(monkeypatch):
     evidence; real completions afterwards still settle and judge the trial normally."""
     paused: list[int] = []
     monkeypatch.setattr(Auto, "note_pause", lambda self: paused.append(1))
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=32, step=8, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=32, seed=0)
     limit = 8
     for _ in range(2):
-        limit = ctrl.decide(healthy(limit, waiting=4, active=limit), limit)
-    limit = ctrl.decide(healthy(limit, waiting=0, active=limit), limit)
+        limit = ctrl.decide(healthy(limit, successes=3, active=limit), limit)
+    limit = ctrl.decide(healthy(limit, active=limit), limit)
     assert (limit, ctrl.last_reason) == (16, "trial:up")
     trial = ctrl.state.phase
     assert isinstance(trial, Trial) and trial.ticks == 0
@@ -147,14 +137,10 @@ def test_parked_rows_do_not_advance_or_judge_an_open_trial(monkeypatch):
     elapsed = ctrl.state.clock - trial.opened
 
     parked = Obs(
-        waiting=0,
-        running=16,
         inflight=16,
         backpressure=0,
         successes=0,
         input_bound=False,
-        kv=0.2,
-        hits=0.9,
         tok_s=0.0,
         latency_s=1.0,
         active=0,
@@ -183,16 +169,16 @@ def test_parked_rows_do_not_advance_or_judge_an_open_trial(monkeypatch):
 def test_fast_endpoint_completions_before_tick_are_not_parked():
     """active == 0 with successes > 0 delivered real completions: samples record and trials
     advance normally."""
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=32, step=8, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=32, seed=0)
     limit = 8
-    fast = healthy(8, waiting=4, active=0, successes=4, tok_s=400.0)
+    fast = healthy(8, active=0, successes=3, tok_s=400.0)
     for _ in range(2):
         limit = ctrl.decide(fast, limit)
-        assert (limit, ctrl.last_reason) == (8, "hold")
+        assert (limit, ctrl.last_reason) == (8, "hold:ack")
     assert len(ctrl.state.samples) == 2 and ctrl.state.stall_armed
-    limit = ctrl.decide(healthy(8, waiting=0, active=0, successes=4, tok_s=400.0), limit)
+    limit = ctrl.decide(healthy(8, active=0, successes=4, tok_s=400.0), limit)
     assert (limit, ctrl.last_reason) == (16, "trial:up")
-    limit = ctrl.decide(healthy(limit, waiting=0, active=0, successes=4, tok_s=400.0), limit)
+    limit = ctrl.decide(healthy(limit, active=0, successes=4, tok_s=400.0), limit)
     assert ctrl.last_reason == "hold:ack"
     phase = ctrl.state.phase
     assert isinstance(phase, Trial) and phase.ticks == 1
@@ -200,14 +186,14 @@ def test_fast_endpoint_completions_before_tick_are_not_parked():
 
 def test_overloaded_tick_while_all_rows_parked_still_cuts():
     """Real backpressure still cuts before the parked hold rule runs."""
-    ctrl = Auto(target_waiting=8, initial=64, min_limit=2, max_limit=64, step=8, seed=0)
+    ctrl = Auto(initial=64, min_limit=2, max_limit=64, seed=0)
     obs = Obs(inflight=64, backpressure=4, successes=0, active=0, latency_s=1.0)
     assert (ctrl.decide(obs, 64), ctrl.last_reason) == (32, "cut:bp")
 
 
 def test_brief_active_retries_never_false_cut_stall():
     """Repeated brief on-wire retries over more than the stall patience never trigger cut:stall."""
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=8, step=8, stall_ticks=3, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=8, stall_ticks=3, seed=0)
     limit = ctrl.decide(healthy(8, active=8), 8)
     assert limit == 8 and ctrl.state.stall_armed
     patience = ctrl.patience_s(Obs(latency_s=1.0), ctrl.state.latency_s)
@@ -220,7 +206,6 @@ def test_brief_active_retries_never_false_cut_stall():
         successes=0,
         tok_s=0.0,
         latency_s=1.0,
-        waiting=0,
     )
     for _ in range(10):  # 20 s of ticks, well past patience
         limit = ctrl.decide(retry, limit)
@@ -231,22 +216,18 @@ def test_brief_active_retries_do_not_contaminate_trial_evidence():
     """Brief retry probes (few active slots, 0 completions) never enter throughput samples, so
     a trial opened after them references the healthy 800 tok/s reading and a real 50% drop at
     the trial window reverts instead of being masked by polluted evidence."""
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=32, step=8, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=32, seed=0)
     limit = 8
-    healthy_obs = healthy(8, waiting=4, active=8)
+    healthy_obs = healthy(8, successes=3, active=8)
     for _ in range(2):
         limit = ctrl.decide(healthy_obs, limit)
-        assert (limit, ctrl.last_reason) == (8, "hold")
+        assert (limit, ctrl.last_reason) == (8, "hold:ack")
     before_samples = ctrl.state.samples
     retry = Obs(
-        waiting=4,
-        running=8,
         inflight=8,
         backpressure=0,
         successes=0,
         input_bound=False,
-        kv=0.2,
-        hits=0.9,
         tok_s=0.0,
         latency_s=1.0,
         active=2,
@@ -257,14 +238,14 @@ def test_brief_active_retries_do_not_contaminate_trial_evidence():
         limit = ctrl.decide(retry, limit)
         assert (limit, ctrl.last_reason) == (8, "hold")
     assert ctrl.state.samples == before_samples
-    limit = ctrl.decide(healthy(8, waiting=0, active=8, tok_s=800.0), limit)
+    limit = ctrl.decide(healthy(8, active=8, tok_s=800.0), limit)
     assert (limit, ctrl.last_reason) == (16, "trial:up")
     trial = ctrl.state.phase
     assert isinstance(trial, Trial)
     assert trial.ref.tok_s == pytest.approx(800.0)
     reasons = []
     for _ in range(3):
-        limit = ctrl.decide(healthy(16, waiting=0, active=16, tok_s=400.0), limit)
+        limit = ctrl.decide(healthy(16, active=16, tok_s=400.0), limit)
         reasons.append(ctrl.last_reason)
     assert reasons == ["hold:ack", "hold:ack", "revert"]
     assert limit == 8
@@ -273,24 +254,20 @@ def test_brief_active_retries_do_not_contaminate_trial_evidence():
 def test_brief_active_retries_do_not_advance_or_settle_an_open_trial():
     """Brief retry probes during an open trial neither increment Trial.ticks nor consume the
     trial's settle time."""
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=32, step=8, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=32, seed=0)
     limit = 8
     for _ in range(2):
-        limit = ctrl.decide(healthy(limit, waiting=4, active=limit), limit)
-    limit = ctrl.decide(healthy(limit, waiting=0, active=limit), limit)
+        limit = ctrl.decide(healthy(limit, successes=3, active=limit), limit)
+    limit = ctrl.decide(healthy(limit, active=limit), limit)
     assert (limit, ctrl.last_reason) == (16, "trial:up")
     trial = ctrl.state.phase
     assert isinstance(trial, Trial) and trial.ticks == 0
     elapsed = ctrl.state.clock - trial.opened
     retry = Obs(
-        waiting=0,
-        running=16,
         inflight=16,
         backpressure=0,
         successes=0,
         input_bound=False,
-        kv=0.2,
-        hits=0.9,
         tok_s=0.0,
         latency_s=1.0,
         active=2,
@@ -312,7 +289,7 @@ def test_brief_active_retries_do_not_advance_or_settle_an_open_trial():
 def test_genuine_hang_cuts_stall_for_partial_and_full_active_windows(active):
     """A genuinely hung on-wire request older than patience cuts even when other rows are retrying
     or the full window is hung."""
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=8, step=8, stall_ticks=3, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=8, stall_ticks=3, seed=0)
     ctrl.decide(healthy(8, active=8), 8)
     patience = ctrl.patience_s(Obs(latency_s=1.0), ctrl.state.latency_s)
     hung = Obs(
@@ -322,7 +299,6 @@ def test_genuine_hang_cuts_stall_for_partial_and_full_active_windows(active):
         successes=0,
         tok_s=0.0,
         latency_s=1.0,
-        waiting=0,
     )
     limit = 8
     reasons = []
@@ -342,24 +318,22 @@ def test_genuine_hang_cuts_stall_for_partial_and_full_active_windows(active):
     ],
     ids=["older_than_tick", "fresh_just_under_tick", "mixed_fresh_and_retry"],
 )
-def test_engine_budget_constrained_trial_retains_genuine_zero_ticks(second_oldest_s, active_retries):
-    """When an engine budget caps active wire concurrency below 80% of the admitted window
-    (e.g. 4 admitted rows, 2 active on TEI permits), genuine zero-completion ticks must stay in
-    the sample window whenever at least one active attempt is a fresh first attempt (even if
-    younger than one tick or alongside an active retry) so throughput is not biased upward and a
-    losing trial reverts."""
-    ctrl = Auto(target_waiting=8, initial=2, min_limit=1, max_limit=8, step=2, seed=0)
+def test_partial_active_trial_retains_genuine_zero_ticks(second_oldest_s, active_retries):
+    """When active wire concurrency is below the admitted window, genuine zero-completion ticks
+    must stay in the sample window whenever at least one active attempt is a fresh first attempt
+    (even if younger than one tick or alongside an active retry) so throughput is not biased
+    upward and a losing trial reverts."""
+    ctrl = Auto(initial=2, min_limit=1, max_limit=8, seed=0)
     limit = 2
     # establish 200 tok/s reference at limit=2 and open a 2 -> 4 trial
-    for waiting in (4, 4, 0):
+    for ok in (1, 0, 2):
         limit = ctrl.decide(
             Obs(
-                waiting=waiting,
                 inflight=2,
                 active=2,
                 oldest_active_s=0.1,
-                successes=2,
-                tok_s=200.0,
+                successes=ok,
+                tok_s=200.0 if ok else 200.0,
                 latency_s=0.2,
             ),
             limit,
@@ -372,16 +346,13 @@ def test_engine_budget_constrained_trial_retains_genuine_zero_ticks(second_oldes
     # 0 completions (even with oldest_active_s=1.999 and active_retries=1) and is NOT parked.
     # After dropping sample 0, mean is (0 + 220)/2 = 110 -> reverts to 2.
     first_obs = (
-        Obs(waiting=0, inflight=3, active=0, oldest_active_s=None, successes=2, tok_s=200.0, latency_s=0.2)
+        Obs(inflight=3, active=0, oldest_active_s=None, successes=2, tok_s=200.0, latency_s=0.2)
         if second_oldest_s < 2.0
-        else Obs(
-            waiting=0, inflight=4, active=2, oldest_active_s=0.1, successes=2, tok_s=200.0, latency_s=0.2
-        )
+        else Obs(inflight=4, active=2, oldest_active_s=0.1, successes=2, tok_s=200.0, latency_s=0.2)
     )
     ticks = [
         first_obs,
         Obs(
-            waiting=0,
             inflight=4,
             active=2,
             oldest_active_s=second_oldest_s,
@@ -390,7 +361,7 @@ def test_engine_budget_constrained_trial_retains_genuine_zero_ticks(second_oldes
             tok_s=0.0,
             latency_s=0.2,
         ),
-        Obs(waiting=0, inflight=4, active=2, oldest_active_s=0.1, successes=2, tok_s=220.0, latency_s=0.2),
+        Obs(inflight=4, active=2, oldest_active_s=0.1, successes=2, tok_s=220.0, latency_s=0.2),
     ]
     reasons = []
     for obs in ticks:
@@ -401,9 +372,9 @@ def test_engine_budget_constrained_trial_retains_genuine_zero_ticks(second_oldes
 
 
 def _cut_auto() -> Auto:
-    ctrl = Auto(target_waiting=8, initial=64, min_limit=2, max_limit=64, step=8, seed=0)
-    ctrl.decide(healthy(64, waiting=4, active=64), 64)
-    new = ctrl.decide(healthy(64, waiting=4, active=64, backpressure=64, successes=5), 64)
+    ctrl = Auto(initial=64, min_limit=2, max_limit=64, seed=0)
+    ctrl.decide(healthy(64, active=64), 64)
+    new = ctrl.decide(healthy(64, active=64, backpressure=64, successes=5), 64)
     assert (new, ctrl.last_reason) == (32, "cut:bp")
     assert isinstance(ctrl.state.phase, Settling)
     return ctrl
@@ -412,9 +383,7 @@ def _cut_auto() -> Auto:
 def test_settling_drain_uses_oldest_active_when_tracked():
     """Sleeping retries with a stale oldest_s do not block settling when oldest_active_s is None,
     while an active pre-cut POST (oldest_active_s > age) does block settling."""
-    cooldown = Obs(
-        **healthy(32, waiting=0, active=0, oldest_s=1000.0, oldest_active_s=None, successes=0, tok_s=0.0)
-    )
+    cooldown = Obs(**healthy(32, active=0, oldest_s=1000.0, oldest_active_s=None, successes=0, tok_s=0.0))
     ctrl = _cut_auto()
     for _ in range(2):  # until clock=8: still inside Settling.until
         new = ctrl.decide(cooldown, 32)
@@ -444,7 +413,7 @@ def test_settling_drain_uses_oldest_active_when_tracked():
 def test_standalone_limiter_and_untracked_obs_keep_inflight_fallback():
     """Standalone AdaptiveLimiter stays untracked (active=None) and Auto's untracked behavior is
     unchanged for stall and settling drain."""
-    ctrl = Auto(target_waiting=8, initial=8, min_limit=2, max_limit=8, step=8, stall_ticks=3, seed=0)
+    ctrl = Auto(initial=8, min_limit=2, max_limit=8, stall_ticks=3, seed=0)
     ctrl.decide(healthy(8, active=None), 8)
     hang = Obs(
         inflight=8,
@@ -453,7 +422,6 @@ def test_standalone_limiter_and_untracked_obs_keep_inflight_fallback():
         successes=0,
         tok_s=0.0,
         latency_s=1.0,
-        waiting=0,
     )
     limit = 8
     reasons = []
@@ -463,11 +431,11 @@ def test_standalone_limiter_and_untracked_obs_keep_inflight_fallback():
     assert reasons == ["hold:ack", "hold:ack", "cut:stall"]
     assert limit == 4
 
-    ctrl = Auto(target_waiting=8, initial=64, min_limit=2, max_limit=64, step=8, seed=0)
-    ctrl.decide(healthy(64, waiting=4, active=None), 64)
-    ctrl.decide(healthy(64, waiting=4, active=None, backpressure=64, successes=5), 64)
+    ctrl = Auto(initial=64, min_limit=2, max_limit=64, seed=0)
+    ctrl.decide(healthy(64, active=None), 64)
+    ctrl.decide(healthy(64, active=None, backpressure=64, successes=5), 64)
     assert isinstance(ctrl.state.phase, Settling)
-    stuck = healthy(32, waiting=0, active=None, oldest_s=1000.0, successes=0, tok_s=0.0)
+    stuck = healthy(32, active=None, oldest_s=1000.0, successes=0, tok_s=0.0)
     for _ in range(2):
         assert ctrl.decide(stuck, 32) == 32 and ctrl.last_reason == "hold:cooldown"
     # untracked fallback: old oldest_s keeps holding cooldown past Settling.until
@@ -766,96 +734,15 @@ def test_attempt_timeout_leaks_no_active_token(monkeypatch):
 
 
 @pytest.mark.internals
-def test_engine_budget_wait_is_inflight_not_active():
-    """Rows waiting in _EngineBudget.hold() before posting hold a slot (inflight) but are not
-    active until on the wire; normal exit leaks nothing."""
-
-    async def go():
-        started, release = asyncio.Event(), asyncio.Event()
-        calls = 0
-
-        async def respond(stub, url, body):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                started.set()
-                await release.wait()
-            return _ok_reply()
-
-        client, stub = _stub_client(Fixed(4), respond)
-        budget = _EngineBudget(Capacity(2, False, "tei"))
-        async with client:
-            client._budget = budget
-            first = asyncio.create_task(client.send(make_json_request("/embed", {"inputs": ["a", "b"]})))
-            await started.wait()
-            second = asyncio.create_task(client.send(make_json_request("/embed", {"inputs": ["c"]})))
-            for _ in range(5):
-                await asyncio.sleep(0)
-            assert client.limiter.inflight == 2
-            assert client.limiter.active == 1
-            assert stub.posts == 1
-            release.set()
-            results = await asyncio.gather(first, second)
-            assert all(f is None and r is not None for r, f in results)
-            assert client.limiter.inflight == 0
-            assert client.limiter.active == 0
-            assert client.limiter.oldest_active_s is None
-            assert budget.free == 2
-
-    asyncio.run(go())
-
-
-@pytest.mark.internals
-def test_engine_budget_wait_cancellation_leaks_nothing():
-    async def go():
-        started, never = asyncio.Event(), asyncio.Event()
-
-        async def respond(stub, url, body):
-            started.set()
-            await never.wait()
-
-        client, stub = _stub_client(Fixed(4), respond)
-        budget = _EngineBudget(Capacity(2, False, "tei"))
-        async with client:
-            client._budget = budget
-            on_wire = asyncio.create_task(client.send(make_json_request("/embed", {"inputs": ["a", "b"]})))
-            await started.wait()
-            waiting = asyncio.create_task(client.send(make_json_request("/embed", {"inputs": ["c"]})))
-            for _ in range(5):
-                await asyncio.sleep(0)
-            assert client.limiter.inflight == 2
-            assert client.limiter.active == 1
-            assert stub.posts == 1
-            waiting.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await waiting
-            assert client.limiter.inflight == 1
-            assert client.limiter.active == 1
-            assert client.limiter.oldest_active_s is not None
-            on_wire.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await on_wire
-            assert client.limiter.inflight == 0
-            assert client.limiter.active == 0
-            assert client.limiter.oldest_active_s is None
-            assert budget.free == 2
-
-    asyncio.run(go())
-
-
-@pytest.mark.internals
 @given(
     n_rows=st.integers(2, 8),
     cancel_mask=st.integers(0, 255),
-    units=st.lists(st.integers(1, 3), min_size=8, max_size=8),
     seed=st.integers(0, 2**16),
 )
 @settings(max_examples=25, deadline=None)
-def test_active_attempts_never_exceed_inflight_and_drain_on_finish_or_cancel(
-    n_rows, cancel_mask, units, seed
-):
-    """Randomized concurrency check over AdaptiveLimiter._active_attempt() + _EngineBudget +
-    slot(): active <= inflight always, and active drops to 0 when all tasks finish or cancel."""
+def test_active_attempts_never_exceed_inflight_and_drain_on_finish_or_cancel(n_rows, cancel_mask, seed):
+    """Randomized concurrency check over AdaptiveLimiter._active_attempt() + slot():
+    active <= inflight always, and active drops to 0 when all tasks finish or cancel."""
 
     async def go():
         gate = asyncio.Event()
@@ -868,14 +755,9 @@ def test_active_attempts_never_exceed_inflight_and_drain_on_finish_or_cancel(
             return _ok_reply()
 
         client, _ = _stub_client(Fixed(n_rows), respond)
-        budget = _EngineBudget(Capacity(3, False, "tei"))
         async with client:
-            client._budget = budget
             tasks = [
-                asyncio.create_task(
-                    client.send(make_json_request("/embed", {"inputs": [f"x{j}" for j in range(units[i])]}))
-                )
-                for i in range(n_rows)
+                asyncio.create_task(client.send(make_json_request("/r", {"i": i}))) for i in range(n_rows)
             ]
             for _ in range(8):
                 await asyncio.sleep(0)
@@ -899,6 +781,5 @@ def test_active_attempts_never_exceed_inflight_and_drain_on_finish_or_cancel(
             assert client.limiter.active == 0
             assert client.limiter.oldest_active_s is None
             assert client.limiter.inflight == 0
-            assert budget.free == budget.total
 
     asyncio.run(go())

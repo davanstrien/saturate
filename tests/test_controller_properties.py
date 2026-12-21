@@ -24,10 +24,7 @@ from saturate.controller import (
     Trial,
     _below,
 )
-from saturate.signals import Capacity
 
-maybe_count = st.one_of(st.none(), st.integers(0, 2000))
-maybe_share = st.one_of(st.none(), st.floats(0.0, 1.0))
 maybe_seconds = st.one_of(st.none(), st.floats(0.0, 600.0, allow_nan=False))
 
 
@@ -36,14 +33,10 @@ def observations(draw, limit: int):
     """One tick's observation for a window of `limit`."""
     successes = draw(st.integers(0, 4 * limit + 4))
     return dict(
-        waiting=draw(maybe_count),
-        running=draw(maybe_count),
         inflight=draw(st.integers(0, limit)),
         backpressure=draw(st.integers(0, limit + 4)),
         successes=successes,
         input_bound=draw(st.booleans()),
-        kv=draw(maybe_share),
-        hits=draw(maybe_share),
         tok_s=draw(st.one_of(st.none(), st.just(0.0), st.floats(0.0, 1e6, allow_nan=False))),
         latency_s=draw(maybe_seconds),
         oldest_s=draw(maybe_seconds),
@@ -55,18 +48,13 @@ def observations(draw, limit: int):
 def autos(draw):
     min_limit = draw(st.integers(1, 64))
     max_limit = draw(st.integers(min_limit, 1024))
-    auto = Auto(
-        target_waiting=draw(st.integers(1, 64)),
+    return Auto(
         initial=draw(st.one_of(st.none(), st.integers(1, 2048))),
         min_limit=min_limit,
         max_limit=max_limit,
-        step=draw(st.integers(1, 32)),
         bp_frac=draw(st.floats(0.0, 1.0)),
         seed=draw(st.integers(0, 2**32)),
     )
-    if draw(st.booleans()):
-        auto.begin(Capacity(draw(st.integers(1, 1024)), draw(st.booleans()), "any"))
-    return auto
 
 
 def check_invariants(auto: Auto, state: State, limit: int) -> None:
@@ -97,8 +85,6 @@ def check_invariants(auto: Auto, state: State, limit: int) -> None:
     assert len(state.samples) <= MAX_EVIDENCE_TICKS, len(state.samples)
     if sum(s.completions for s in state.samples) > 0:
         assert state.stall_armed, state
-    if state.stall_armed:
-        assert state.acked_ever, state
 
 
 @st.composite
@@ -159,7 +145,6 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
             ticks=ticks,
         )
         stall_armed = True
-        acked_ever = True
     elif phase_kind == "settling":
         then = Steady(
             waits=0,
@@ -169,7 +154,6 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
         since = draw(st.floats(0.0, clock, allow_nan=False))
         phase = Settling(since=since, until=since + draw(st.floats(0.0, 30.0, allow_nan=False)), then=then)
         stall_armed = draw(st.booleans())
-        acked_ever = True if stall_armed else draw(st.booleans())
     else:
         move = draw(st.integers(0, 9))
         backoff = draw(st.sampled_from(backoffs))
@@ -185,7 +169,6 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
         anchor = Reading(tok_s=1000.0, rows_s=10.0) if (is_down and draw(st.booleans())) else None
         phase = Steady(waits=waits, backoff=backoff, move=move, anchor=anchor, jitter=jitter)
         stall_armed = draw(st.booleans())
-        acked_ever = True if stall_armed else draw(st.booleans())
 
     if phase_kind != "settling" and draw(st.integers(0, 3)) > 0:
         completions = draw(st.integers(limit, limit + 4))
@@ -200,7 +183,6 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
             Sample(clock=clock, tok_s=1000.0, rows_s=float(completions), completions=completions),
         )
         stall_armed = True
-        acked_ever = True
     else:
         samples = ()
 
@@ -211,11 +193,8 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
         seen_ceiling=seen_ceiling,
         samples=samples,
         latency_s=draw(st.one_of(st.none(), st.floats(0.1, 60.0, allow_nan=False))),
-        acked_ever=acked_ever,
         silent_s=0.0 if samples else draw(st.floats(0.0, 20.0, allow_nan=False)),
         stall_armed=stall_armed,
-        preempts=draw(st.one_of(st.none(), st.integers(0, 100))),
-        preempted=0,
     )
     return state, limit
 
@@ -267,14 +246,10 @@ def mixed_observations(draw, limit: int):
     """Mostly clean evidence ticks plus chaotic ticks so trials, skips, and verdicts are hit often."""
     if draw(st.integers(0, 2)) > 0:
         return dict(
-            waiting=draw(st.one_of(st.none(), st.just(0))),
-            running=limit,
             inflight=limit,
             backpressure=0,
             successes=draw(st.integers(limit, limit + 4)),
             input_bound=False,
-            kv=None,
-            hits=None,
             tok_s=draw(st.floats(100.0, 2000.0, allow_nan=False)),
             latency_s=draw(st.floats(0.1, 5.0, allow_nan=False)),
             oldest_s=0.0,
@@ -404,8 +379,7 @@ def test_trials_at_a_backpressure_wall_each_wait_their_own_jitter(cap, seed):
 
 
 def test_a_hold_every_client_sees_does_not_spend_the_jitter():
-    """A queue in band holds every client sharing the engine; if those ticks spent the jitter,
-    the clients would all open their next trial on the same tick after it."""
+    """An input-bound or underused hold must not spend the jitter counter while a trial is due."""
 
     class Longest(random.Random):
         """Always draws the longest jitter, JITTER_TICKS."""
@@ -417,19 +391,18 @@ def test_a_hold_every_client_sees_does_not_spend_the_jitter():
     auto.rng = Longest()
     limit = auto.initial
     for _ in range(200):  # until a trial fails and the next one is due
-        limit = auto.decide(
-            dict(inflight=limit, successes=limit, tok_s=100.0 * 64, waiting=0, running=limit), limit
-        )
+        limit = auto.decide(dict(inflight=limit, successes=limit, tok_s=100.0 * 64), limit)
         if auto.last_reason == "hold:jitter":
             break
     assert auto.last_reason == "hold:jitter", auto.last_reason
     assert isinstance(auto.state.phase, Steady), auto.state.phase
     left = auto.state.phase.jitter
     assert left == auto.JITTER_TICKS - 1
-    for _ in range(10):  # a queue in band: hold
-        limit = auto.decide(
-            dict(inflight=limit, successes=limit, tok_s=100.0 * 64, waiting=4, running=limit), limit
-        )
+    for _ in range(5):  # input-bound hold
+        limit = auto.decide(dict(inflight=limit, successes=limit, tok_s=100.0 * 64, input_bound=True), limit)
+        assert auto.last_reason == "hold:input_bound"
+    for _ in range(5):  # underused window hold
+        limit = auto.decide(dict(inflight=0, successes=0, tok_s=0.0), limit)
         assert auto.last_reason == "hold"
     assert auto.state.phase.jitter == left
 
@@ -449,14 +422,10 @@ real = st.one_of(
     st.decimals(allow_nan=True, allow_infinity=True),
 )
 SETTINGS = dict(
-    target_waiting=whole,
     initial=st.one_of(st.none(), whole),
     min_limit=whole,
     max_limit=whole,
-    step=whole,
     stall_ticks=whole,
-    kv_hi=real,
-    hits_lo=real,
     improve=real,
     bp_frac=real,
 )
@@ -489,12 +458,9 @@ def test_decimal_and_fraction_settings_work_through_down_trials():
             max_limit=16,
             improve=improve,  # ty: ignore[invalid-argument-type]
             bp_frac=Decimal("0.05"),  # ty: ignore[invalid-argument-type]
-            kv_hi=Decimal("0.9"),  # ty: ignore[invalid-argument-type]
-            hits_lo=Decimal("0.5"),  # ty: ignore[invalid-argument-type]
             seed=0,
         )
         assert type(auto.improve) is float and type(auto.bp_frac) is float
-        assert type(auto.kv_hi) is float and type(auto.hits_lo) is float
         limit = auto.initial
         seen_down = False
         seen_verdict = False
@@ -512,8 +478,6 @@ def test_decimal_and_fraction_settings_work_through_down_trials():
         Auto(improve=Decimal("1e500"))  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="improve"):
         Auto(improve=Fraction(10**400, 1))  # ty: ignore[invalid-argument-type]
-    with pytest.raises(ValueError, match="kv_hi"):
-        Auto(kv_hi=Decimal("1e-500"))  # ty: ignore[invalid-argument-type]
     # Finite Decimal overflowing to inf must be refused even when the Setting's inf bound is closed
     closed_inf = _settings.Setting("budget", whole=False, low=0)
     with pytest.raises(ValueError, match="budget"):
@@ -524,32 +488,22 @@ def test_decimal_and_fraction_settings_work_through_down_trials():
 @pytest.mark.parametrize(
     "kwargs",
     [
-        dict(target_waiting=0),
         dict(initial=0),
         dict(initial=-3),
-        dict(kv_hi=0.0),
-        dict(kv_hi=1.5),
-        dict(hits_lo=-0.1),
-        dict(hits_lo=1.1),
         dict(improve=1.0),
         dict(improve=0.9),
         dict(improve=float("nan")),
         dict(bp_frac=float("nan")),
         dict(min_limit=0),
         dict(max_limit=1, min_limit=2),
-        dict(step=0),
         dict(stall_ticks=0),
         dict(improve=float("inf")),
-        dict(target_waiting=True),
-        dict(kv_hi=True),
         dict(bp_frac=False),
         dict(seed=True),
         dict(max_limit=float("nan")),
         dict(stall_ticks=float("nan")),
-        dict(step=2.5),
         dict(initial=float("inf")),
         dict(min_limit=4.0),
-        dict(target_waiting="8"),
         dict(seed=1.5),
     ],
 )
@@ -577,7 +531,6 @@ def test_a_trial_always_terminates_while_completions_arrive(initial, latency_s, 
         carry += rate * 2.0
         ok, carry = int(carry), carry - int(carry)
         obs = dict(
-            waiting=None,
             inflight=limit,
             successes=ok,
             tok_s=rate * 100.0,
@@ -599,7 +552,6 @@ def test_a_trial_always_terminates_while_completions_arrive(initial, latency_s, 
         carry += trial_rate * 2.0
         ok, carry = int(carry), carry - int(carry)
         obs = dict(
-            waiting=None,
             inflight=limit,
             successes=ok,
             tok_s=trial_rate * 100.0,

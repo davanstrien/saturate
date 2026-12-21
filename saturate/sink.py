@@ -781,6 +781,8 @@ def _read_file_with_retry(
         try:
             with fs.open(path, "rb") as f:
                 return reader(f)
+        except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled):
+            raise
         except corrupt_errors as e:
             log.warning(f"{prefix}skipping unreadable {path}: {e}")
             return None
@@ -1624,7 +1626,10 @@ class ParquetSink:
                     log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
         finally:
             if self._hf_fs:
-                self._invalidate_hf_cache(pending)
+                try:
+                    self._invalidate_hf_cache(pending)
+                except Exception as inv_err:
+                    log.warning(f"cache invalidation after flush failed (non-fatal): {inv_err}")
 
     def _hf_target(self) -> tuple[str, str, str] | None:
         """`(kind, repo_id, prefix)` for a real HfFileSystem bucket or dataset root, else None.
@@ -1690,6 +1695,10 @@ class ParquetSink:
         delete_keys = [*man_keys, *err_keys, *part_keys]
 
         if not items:
+            try:
+                self._invalidate_hf_cache(pending)
+            except Exception as inv_err:
+                log.warning(f"cache invalidation after acknowledged flush failed (non-fatal): {inv_err}")
             return
 
         if kind == "buckets":

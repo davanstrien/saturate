@@ -1919,3 +1919,193 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
         sink_r.flush()
     assert sink_r._pending is None
     assert dict(read_errors(out_rem)) == {"r1": "remote-short"}
+
+
+def test_dynamic_map_preserves_keys_sorted_and_accepts_non_nullable_items_across_flushes(tmp_path):
+    """Map columns with non-nullable items and/or keys_sorted=True must remain compatible across
+    subsequent dynamic flushes after force_nullable normalization, while rejecting unsorted maps
+    into a keys_sorted=True pin."""
+    from saturate.schema import fit, without_untyped
+
+    map_type = pa.map_(pa.string(), pa.field("value", pa.int64(), nullable=False), keys_sorted=True)
+    normalized = without_untyped(map_type, force_nullable=True)
+    assert normalized is not None and pa.types.is_map(normalized)
+    assert normalized.keys_sorted is True
+    assert normalized.item_field.nullable is True
+    assert fit(map_type, normalized) == normalized
+
+    # Unsorted map cannot silently claim keys_sorted=True.
+    unsorted_type = pa.map_(pa.string(), pa.field("value", pa.int64(), nullable=False), keys_sorted=False)
+    assert fit(unsorted_type, normalized) is None
+
+    # End-to-end across two dynamic flushes: second flush with identical MapScalar succeeds!
+    out = tmp_path / "dyn_map"
+    sink = ParquetSink(out, flush_every=1)
+    s1 = pa.scalar([("a", 1), ("b", 2)], type=map_type)
+    s2 = pa.scalar([("c", 3)], type=map_type)
+    sink.probe({"id": "r1", "m": s1})
+    sink.append({"id": "r1", "m": s1})
+    sink.probe({"id": "r2", "m": s2})
+    sink.append({"id": "r2", "m": s2})
+    assert dict(read_errors(out)) == {}
+    got = dict(read_output(out))
+    assert got == {"r1": {"m": [("a", 1), ("b", 2)]}, "r2": {"m": [("c", 3)]}}
+
+    # Declared non-nullable map resumed dynamically preserves keys_sorted and accepts MapScalar.
+    out_decl = tmp_path / "decl_to_dyn_map"
+    decl = pa.schema([pa.field("id", pa.string(), nullable=False), pa.field("m", map_type, nullable=False)])
+    sink_d = ParquetSink(out_decl, schema=decl, flush_every=1)
+    sink_d.append({"id": "d1", "m": [("a", 1)]})
+    sink_dyn = ParquetSink(out_decl, flush_every=1)
+    sink_dyn.probe({"id": "d2", "m": s2})
+    sink_dyn.append({"id": "d2", "m": s2})
+    assert dict(read_errors(out_decl)) == {}
+    assert dict(read_output(out_decl)) == {"d1": {"m": [("a", 1)]}, "d2": {"m": [("c", 3)]}}
+
+    # FixedSizeList nullable normalization + length mismatch rejection in fit().
+    fsl_nn = pa.list_(pa.field("item", pa.int64(), nullable=False), 2)
+    fsl_norm = without_untyped(fsl_nn, force_nullable=True)
+    assert fsl_norm is not None and pa.types.is_fixed_size_list(fsl_norm)
+    assert fsl_norm.value_field.nullable is True
+    assert fit(fsl_nn, fsl_norm) == fsl_norm
+    assert fit(pa.list_(pa.field("item", pa.int64(), nullable=False), 3), fsl_norm) is None
+
+
+def test_read_file_with_retry_propagates_memory_and_cancel_errors(tmp_path):
+    """MemoryError, ArrowMemoryError, and ArrowCancelled must propagate immediately even with
+    propagate_io=False (manifests/schema seeding) instead of retrying or returning None."""
+    p = tmp_path / "f.parquet"
+    p.write_bytes(b"placeholder")
+    sink = ParquetSink(tmp_path)
+
+    for exc_type in (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled):
+        calls = 0
+
+        def boom(_f, _exc=exc_type):
+            nonlocal calls
+            calls += 1
+            raise _exc("resource failure")
+
+        with pytest.raises(exc_type):
+            sink_mod._read_file_with_retry(
+                sink.fs,
+                str(p),
+                boom,
+                sink_mod._PARQUET_CORRUPT_ERRORS,
+                attempts=3,
+                propagate_io=False,
+            )
+        assert calls == 1  # propagated immediately with zero retries
+
+
+def test_hf_cache_invalidation_non_fatal_on_revision_and_retried_after_ack_interrupt(monkeypatch):
+    """1) Explicit @revision HF paths (generic _write_pending path) treat cache-invalidation
+    failures as non-fatal so they never block _commit_pending() or mask write errors.
+    2) If KeyboardInterrupt interrupts cache invalidation after an acknowledged HF flush, a retry
+    flush() skips re-uploading while still retrying cache invalidation."""
+    import huggingface_hub
+
+    # (1) @revision fallback: cache invalidation raises on both path and full clear -> flush still
+    # commits pending rows without raising, and an authoritative write error is not masked.
+    class FakeRevFS:
+        def __init__(self, *, fail_write: bool = False):
+            self.files: dict[str, bytes] = {}
+            self.fail_write = fail_write
+
+        def makedirs(self, *_a, **_kw):
+            pass
+
+        def glob(self, *_a, **_kw):
+            return []
+
+        def open(self, path, mode="rb", **_kw):
+            if "w" in mode:
+                if self.fail_write:
+                    raise OSError("disk full")
+
+                class _Buf:
+                    def __init__(self, store, key):
+                        self._store, self._key = store, key
+                        self._parts: list[bytes] = []
+
+                    def write(self, data: bytes) -> int:
+                        self._parts.append(data)
+                        return len(data)
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        self._store[self._key] = b"".join(self._parts)
+
+                return _Buf(self.files, path)
+            raise FileNotFoundError(path)
+
+        def rm(self, path):
+            self.files.pop(path, None)
+
+        def invalidate_cache(self, path=None):
+            raise RuntimeError("cache clear failed")
+
+    import fsspec
+
+    class _NoopApi:
+        def create_repo(self, *a, **kw):
+            pass
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _NoopApi)
+
+    def _make_rev_sink(*, fail_write: bool = False) -> ParquetSink:
+        fs = FakeRevFS(fail_write=fail_write)
+        with monkeypatch.context() as mp:
+            mp.setattr(fsspec, "url_to_fs", lambda _uri: (fs, "datasets/owner/ds@rev/data"))
+            sink = ParquetSink("hf://datasets/owner/ds@rev/data", flush_every=1)
+        sink._local = False
+        sink._hf_fs = True
+        assert sink._hf_target() is None  # explicit @revision uses generic _write_pending path
+        return sink
+
+    sink_ok = _make_rev_sink(fail_write=False)
+    sink_ok.append({"id": "rev1", "v": 1})
+    assert sink_ok._pending is None and sink_ok.rows_written == 1  # committed despite invalidation error!
+
+    sink_err = _make_rev_sink(fail_write=True)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    with pytest.raises(OSError, match="disk full"):  # original write error NOT masked by cache failure!
+        sink_err.append({"id": "rev2", "v": 2})
+
+    # (2) KeyboardInterrupt during cache invalidation after acknowledged bucket upload:
+    # subsequent flush() skips re-uploading (0 extra batch_bucket_files calls) AND retries invalidation!
+    uploads: list[list[str]] = []
+    inv_calls: list[str | None] = []
+    interrupt_first = {"on": True}
+
+    class AckBucketApi:
+        def create_bucket(self, *a, **kw):
+            pass
+
+        def batch_bucket_files(self, repo_id, *, add=None, delete=None):
+            if add:
+                uploads.append([k for _, k in add])
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", AckBucketApi)
+    sink_b = ParquetSink("hf://buckets/owner/bkt/out", flush_every=1)
+    monkeypatch.setattr(sink_b.fs, "glob", lambda *a, **k: [])
+
+    def flaky_inv(path=None):
+        inv_calls.append(path)
+        if interrupt_first["on"]:
+            interrupt_first["on"] = False
+            raise KeyboardInterrupt("ctrl-c during cache clear")
+
+    monkeypatch.setattr(sink_b.fs, "invalidate_cache", flaky_inv)
+    with pytest.raises(KeyboardInterrupt):
+        sink_b.append({"id": "b1", "v": 1})
+    assert len(uploads) == 1 and len(inv_calls) == 1
+    assert sink_b._pending is not None and sink_b._pending.part_written and sink_b._pending.manifest_written
+
+    # Retry flush(): must NOT upload again, MUST retry cache invalidation, and clear _pending!
+    sink_b.flush()
+    assert len(uploads) == 1  # zero duplicate uploads
+    assert len(inv_calls) == 2  # cache invalidation retried!
+    assert sink_b._pending is None and sink_b.rows_written == 1

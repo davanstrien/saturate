@@ -91,7 +91,11 @@ def without_untyped(arrow_type: pa.DataType, *, force_nullable: bool = False) ->
             item = without_untyped(arrow_type.item_type, force_nullable=True)
             if item is not None:
                 itf = arrow_type.item_field
-                return pa.map_(arrow_type.key_field, pa.field(itf.name, item, nullable=True))
+                return pa.map_(
+                    arrow_type.key_field,
+                    pa.field(itf.name, item, nullable=True),
+                    keys_sorted=arrow_type.keys_sorted,
+                )
     return arrow_type
 
 
@@ -431,7 +435,31 @@ def fit(value_type: pa.DataType, pinned_type: pa.DataType) -> pa.DataType | None
         item = fit(value_type.value_type, pinned_type.value_type)
         if item is None:
             return None
-        return pa.large_list(item) if pa.types.is_large_list(pinned_type) else pa.list_(item)
+        vf = pinned_type.value_field
+        item_field = pa.field(vf.name, item, vf.nullable)
+        return pa.large_list(item_field) if pa.types.is_large_list(pinned_type) else pa.list_(item_field)
+    if pa.types.is_fixed_size_list(value_type) and pa.types.is_fixed_size_list(pinned_type):
+        if value_type.list_size != pinned_type.list_size:
+            return None
+        item = fit(value_type.value_type, pinned_type.value_type)
+        if item is None:
+            return None
+        vf = pinned_type.value_field
+        return pa.list_(pa.field(vf.name, item, vf.nullable), pinned_type.list_size)
+    if pa.types.is_map(value_type) and pa.types.is_map(pinned_type):
+        if pinned_type.keys_sorted and not value_type.keys_sorted:
+            return None
+        if value_type.key_type != pinned_type.key_type:
+            return None
+        item = fit(value_type.item_type, pinned_type.item_type)
+        if item is None:
+            return None
+        itf = pinned_type.item_field
+        return pa.map_(
+            pinned_type.key_field,
+            pa.field(itf.name, item, itf.nullable),
+            keys_sorted=pinned_type.keys_sorted,
+        )
     return pinned_type if same_kind(value_type, pinned_type) else None
 
 

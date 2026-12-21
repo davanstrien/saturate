@@ -11,17 +11,22 @@ class Tick(TypedDict):
     """One controller tick as it is recorded: the keys of a telemetry line (CONTRACT §6)."""
 
     t: float  # seconds since the run began
+    dt_s: float  # actual tick duration in seconds
     limit: int
+    next_limit: int
     inflight: int
+    active: int | None
+    breaker_open: bool
     bp: int
     ok: int
     retries: int
     input_bound: bool
-    tok_s: float
+    tok_s: float | None
     reason: str
     latency_s: float | None
     bound_by: str | None
     source_s: float
+    source_n: int
     prep_s: float
     sink_s: float
     prep_n: int
@@ -41,7 +46,7 @@ def tick_record(
     bp: int,
     ok: int,
     input_bound: bool,
-    tok_s: float,
+    tok_s: float | None,
     reason: str,
     latency_s: float | None = None,
     bound_by: str | None = None,
@@ -52,20 +57,31 @@ def tick_record(
     sink_s: float = 0.0,
     loop_lag_s: float = 0.0,
     retries: int = 0,
+    *,
+    next_limit: int | None = None,
+    dt_s: float = 0.0,
+    active: int | None = None,
+    breaker_open: bool = False,
+    source_n: int = 0,
 ) -> Tick:
     return {
         "t": round(t, 1),
+        "dt_s": round(dt_s, 3),
         "limit": limit,
+        "next_limit": limit if next_limit is None else next_limit,
         "inflight": inflight,
+        "active": active,
+        "breaker_open": breaker_open,
         "bp": bp,
         "ok": ok,
         "retries": retries,
         "input_bound": input_bound,
-        "tok_s": round(tok_s, 1),
+        "tok_s": None if tok_s is None else round(tok_s, 1),
         "reason": reason,
         "latency_s": None if latency_s is None else round(latency_s, 3),
         "bound_by": bound_by,
         "source_s": round(source_s, 3),
+        "source_n": source_n,
         "prep_s": round(prep_s, 3),
         "sink_s": round(sink_s, 3),
         "prep_n": prep_n,
@@ -114,7 +130,9 @@ def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
                 "GIL (Pillow, ffmpeg, I/O) set pump(prepare_workers=4), otherwise prepare rows "
                 "ahead of the pump with prepare_ahead(rows, fn, executor=ProcessPoolExecutor())"
             )
-    source_rows = sum(t.get("ok", 0) + t.get("bp", 0) for t in telemetry)
+    source_rows = sum(
+        t["source_n"] if "source_n" in t else t.get("ok", 0) + t.get("bp", 0) for t in telemetry
+    )
     if counts.get("source", 0) / len(telemetry) >= 0.3 and source_rows >= MIN_INPUT_ADVICE_ROWS:
         ms = 1000 * sum(t.get("source_s", 0.0) for t in telemetry) / source_rows
         hints.append(

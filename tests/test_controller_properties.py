@@ -30,17 +30,45 @@ maybe_seconds = st.one_of(st.none(), st.floats(0.0, 600.0, allow_nan=False))
 
 @st.composite
 def observations(draw, limit: int):
-    """One tick's observation for a window of `limit`."""
+    """One tick's observation for a window of `limit`, including post-shrink over-capacity
+    draining (`inflight > limit`), tracked wire occupancy, clean/retried completions, metric
+    identities, and p90 latency."""
+    inflight = draw(st.integers(0, 2 * limit))
     successes = draw(st.integers(0, 4 * limit + 4))
+    tracked = draw(st.booleans())
+    active = draw(st.integers(0, inflight)) if tracked else None
+    peak_hi = max(active, inflight, limit) if active is not None else limit
+    peak_active = draw(st.integers(active, peak_hi)) if active is not None else None
+    active_retries = draw(st.integers(0, active)) if active is not None else 0
+    clean_successes = draw(st.one_of(st.none(), st.integers(0, successes)))
+    lat50 = draw(maybe_seconds)
+    lat90 = (
+        draw(st.one_of(st.none(), st.floats(lat50, 600.0, allow_nan=False)))
+        if lat50 is not None
+        else draw(maybe_seconds)
+    )
+    tok_s = draw(st.one_of(st.none(), st.just(0.0), st.floats(0.0, 1e6, allow_nan=False)))
+    tok_metric = (
+        draw(st.sampled_from(["completion", "prompt", "rows"]))
+        if tok_s is not None
+        else draw(st.one_of(st.none(), st.just("rows")))
+    )
     return dict(
-        inflight=draw(st.integers(0, limit)),
+        inflight=inflight,
         backpressure=draw(st.integers(0, limit + 4)),
         successes=successes,
+        clean_successes=clean_successes,
         input_bound=draw(st.booleans()),
-        tok_s=draw(st.one_of(st.none(), st.just(0.0), st.floats(0.0, 1e6, allow_nan=False))),
-        latency_s=draw(maybe_seconds),
+        tok_s=tok_s,
+        tok_metric=tok_metric,
+        latency_s=lat50,
+        latency_p90_s=lat90,
         oldest_s=draw(maybe_seconds),
         tick_s=draw(st.one_of(st.none(), st.floats(0.1, 10.0))),
+        active=active,
+        peak_active=peak_active,
+        oldest_active_s=draw(maybe_seconds) if active else None,
+        active_retries=active_retries,
     )
 
 
@@ -80,6 +108,7 @@ def check_invariants(auto: Auto, state: State, limit: int) -> None:
             assert auto.MOVES[phase.move % len(auto.MOVES)] < 1, phase
     elif isinstance(phase, Settling):
         assert 1 <= phase.then.backoff <= auto.MAX_BACKOFF, phase
+        assert 0 <= phase.then.waits < phase.then.backoff, phase
         assert phase.then.jitter is None and phase.then.anchor is None, phase
         assert not state.samples, state
     assert len(state.samples) <= MAX_EVIDENCE_TICKS, len(state.samples)
@@ -107,7 +136,7 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
             met=draw(st.floats(0.0, clock, allow_nan=False)),
             stepped=False,
         )
-        if ceiling is None and draw(st.booleans())
+        if draw(st.booleans())
         else None
     )
     hi_limit = max(auto.min, min(auto.max, _below(ceiling.limit))) if ceiling is not None else auto.max
@@ -136,13 +165,15 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
         valid_moves = [i for i in range(10) if (auto.MOVES[i % len(auto.MOVES)] > 1) == (limit > origin)]
         phase: Steady | Trial | Settling = Trial(
             origin=origin,
-            ref=Reading(tok_s=1000.0, rows_s=10.0),
+            ref=Reading(tok_s=1000.0, rows_s=10.0, metric="completion"),
             opened=opened,
             widen=widen,
             move=draw(st.sampled_from(valid_moves)),
             backoff=draw(st.sampled_from(backoffs)),
             latency_s=trial_lat,
+            inconclusive_latency_s=draw(st.floats(trial_lat, max(trial_lat, 30.0), allow_nan=False)),
             ticks=ticks,
+            underused_s=draw(st.floats(0.0, 30.0, allow_nan=False)),
         )
         stall_armed = True
     elif phase_kind == "settling":
@@ -162,37 +193,69 @@ def valid_states(draw, auto: Auto) -> tuple[State, int]:
             waits = backoff - 1
             jitter = 0 if backoff > 1 else None
         else:
-            waits = draw(st.integers(0, backoff))
+            waits = draw(st.integers(0, backoff - 1))
             can_jitter = backoff > 1 and waits + 1 >= backoff
             jitter = draw(st.one_of(st.none(), st.integers(0, auto.JITTER_TICKS))) if can_jitter else None
         is_down = auto.MOVES[move % len(auto.MOVES)] < 1
-        anchor = Reading(tok_s=1000.0, rows_s=10.0) if (is_down and draw(st.booleans())) else None
+        anchor = (
+            Reading(tok_s=1000.0, rows_s=10.0, metric="completion")
+            if (is_down and draw(st.booleans()))
+            else None
+        )
         phase = Steady(waits=waits, backoff=backoff, move=move, anchor=anchor, jitter=jitter)
         stall_armed = draw(st.booleans())
 
     if phase_kind != "settling" and draw(st.integers(0, 3)) > 0:
         completions = draw(st.integers(limit, limit + 4))
+        metric1 = draw(st.sampled_from(["completion", "prompt", "rows"]))
+        # Usually uniform metrics, sometimes mixed across samples to fuzz evidence() fallback.
+        metric2 = (
+            metric1
+            if draw(st.integers(0, 3)) > 0
+            else draw(st.sampled_from(["completion", "prompt", "rows"]))
+        )
+        tok1 = None if metric1 == "rows" else 1000.0
+        tok2 = None if metric2 == "rows" else 1000.0
+        clean = 0 if draw(st.integers(0, 4)) == 0 else completions
         # Two samples satisfy evidence()'s len >= 2 requirement on the very first tick
         samples: tuple[Sample, ...] = (
             Sample(
                 clock=max(0.0, clock - 2.0),
-                tok_s=1000.0,
-                rows_s=float(completions),
+                tok_s=tok1,
+                rows_s=float(completions) / 2.0,
                 completions=completions,
+                dt_s=2.0,
+                metric=metric1,
+                clean_completions=clean,
             ),
-            Sample(clock=clock, tok_s=1000.0, rows_s=float(completions), completions=completions),
+            Sample(
+                clock=clock,
+                tok_s=tok2,
+                rows_s=float(completions) / 2.0,
+                completions=completions,
+                dt_s=2.0,
+                metric=metric2,
+                clean_completions=clean,
+            ),
         )
         stall_armed = True
     else:
         samples = ()
 
+    lat50_s = draw(st.one_of(st.none(), st.floats(0.1, 60.0, allow_nan=False)))
+    lat90_s = (
+        draw(st.one_of(st.none(), st.floats(lat50_s, 120.0, allow_nan=False)))
+        if lat50_s is not None
+        else None
+    )
     state = State(
         clock=clock,
         phase=phase,
         ceiling=ceiling,
         seen_ceiling=seen_ceiling,
         samples=samples,
-        latency_s=draw(st.one_of(st.none(), st.floats(0.1, 60.0, allow_nan=False))),
+        latency_s=lat50_s,
+        latency_p90_s=lat90_s,
         silent_s=0.0 if samples else draw(st.floats(0.0, 20.0, allow_nan=False)),
         stall_armed=stall_armed,
     )
@@ -208,7 +271,7 @@ def check_transition(auto: Auto, before: State, limit: int, new: int) -> None:
         assert new == limit, (reason, limit, new)
     if reason.startswith("cut"):
         assert new < limit, (reason, limit, new)
-    if reason == "revert":
+    if reason in ("revert", "trial:inconclusive"):
         assert isinstance(before.phase, Trial), before.phase
         expected = auto.clamp(auto.state, before.phase.origin)
         assert new == expected, (reason, limit, new, expected, before.phase, auto.state.ceiling)
@@ -403,7 +466,7 @@ def test_a_hold_every_client_sees_does_not_spend_the_jitter():
         assert auto.last_reason == "hold:input_bound"
     for _ in range(5):  # underused window hold
         limit = auto.decide(dict(inflight=0, successes=0, tok_s=0.0), limit)
-        assert auto.last_reason == "hold"
+        assert auto.last_reason == "hold:underused"
     assert auto.state.phase.jitter == left
 
 
@@ -543,6 +606,7 @@ def test_a_trial_always_terminates_while_completions_arrive(initial, latency_s, 
     assert isinstance(auto.state.phase, Trial), (initial, latency_s, auto.last_reason)
 
     # Now at the trial window, throughput is rate * trial_gain (and latency scales by Little's law)
+    is_up = auto.state.phase.widen > 1.0
     trial_rate = rate * trial_gain
     trial_latency = limit / trial_rate
     carry = 0.0
@@ -560,8 +624,41 @@ def test_a_trial_always_terminates_while_completions_arrive(initial, latency_s, 
         )
         limit = auto.decide(obs, limit)
         if not isinstance(auto.state.phase, Trial):
+            assert auto.last_reason in ("hold:kept", "revert"), (auto.last_reason, trial_gain)
+            if trial_gain == 1.5:
+                assert auto.last_reason == "hold:kept"
+            elif trial_gain == 0.5:
+                assert auto.last_reason == "revert"
+            elif trial_gain == 1.0:
+                assert auto.last_reason == ("revert" if is_up else "hold:kept")
             return
     raise AssertionError(
         f"Trial stuck after {max_judge} ticks: initial={initial}, limit={limit}, "
         f"latency_s={latency_s:.1f}, trial_latency={trial_latency:.1f}, phase={auto.state.phase}"
     )
+
+
+@given(st.data())
+def test_note_pause_reverts_upward_trials_and_preserves_invariants(data):
+    """note_pause(limit) from any valid state preserves invariants, ceiling/seen_ceiling/stall_armed,
+    collapses Trial/Settling to fresh Steady(), clears samples/silent_s, reports hold:breaker,
+    and never blesses an upward Trial."""
+    auto = data.draw(autos())
+    state, limit = data.draw(valid_states(auto))
+    auto.state = state
+    reverted = auto.note_pause(limit)
+    assert reverted is not None and auto.last_reason == "hold:breaker"
+    check_invariants(auto, auto.state, reverted)
+    assert isinstance(auto.state.phase, Steady)
+    if isinstance(state.phase, Steady):
+        assert auto.state.phase == state.phase
+    else:
+        assert auto.state.phase == Steady()
+    assert auto.state.ceiling == state.ceiling
+    assert auto.state.seen_ceiling == state.seen_ceiling
+    assert auto.state.stall_armed == state.stall_armed
+    assert auto.state.samples == () and auto.state.silent_s == 0.0
+    if isinstance(state.phase, Trial) and limit > state.phase.origin:
+        assert reverted == auto.clamp(state, state.phase.origin)
+    else:
+        assert reverted == limit

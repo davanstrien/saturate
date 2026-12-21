@@ -156,3 +156,72 @@ def test_observations_reset_atomically_each_tick():
     assert lim.ticks[0]["retries"] == 1
     assert (ctrl.seen[1].backpressure, ctrl.seen[1].successes) == (0, 0)
     assert lim.ticks[1]["retries"] == 0
+
+
+@pytest.mark.internals
+def test_limiter_separates_completion_and_prompt_token_metrics_and_tracks_peak_clean_p90():
+    """Chat completions track completion_tokens/s, embeddings/decisions track prompt_tokens/s,
+    heterogeneous ticks fall back to 'rows' (never fabricating 0.0 completion tok/s), tokenless
+    ticks emit Tick['tok_s'] == None, peak_active survives bursts that finish before the tick,
+    clean_successes excludes retried completions, and p90 reflects bimodal latency."""
+    ctrl = Recorder()
+
+    async def go():
+        lim = AdaptiveLimiter(window=cast(Fixed, ctrl), _track_active=True)
+        async with lim.slot():
+            # 1. Chat: prompt=1000, completion=10 -> controller sees exact completion numerator (10)
+            lim.observe(Attempt(ok=True, tokens=1010, prompt_tokens=1000, completion_tokens=10))
+            lim._t_last -= 1.0
+            await lim._tick()
+            # 2. Embeddings / Decisions: prompt=500, completion=0 -> exact prompt numerator (500)
+            lim.observe(Attempt(ok=True, tokens=500, prompt_tokens=500, completion_tokens=0))
+            lim._t_last -= 1.0
+            await lim._tick()
+            # 3a. Parked tick (inflight=1, active=0, successes=0) under _track_active=True must
+            #     emit tok_s=None / tok_metric='rows' instead of fabricating 0.0 prompt tok/s.
+            await lim._tick()
+            # 3b. Active on-wire tick (active=1, successes=0) preserves prompt metric (tok_s == 0.0).
+            with lim._active_attempt():
+                await lim._tick()
+            # 4. Heterogeneous tick (1 completion-only + 1 prompt-only) -> falls back to 'rows', None
+            lim.observe(Attempt(ok=True, tokens=20, prompt_tokens=0, completion_tokens=20))
+            lim.observe(Attempt(ok=True, tokens=500, prompt_tokens=500, completion_tokens=0))
+            await lim._tick()
+            # 5. Tokenless audio/image -> rows metric and Tick['tok_s'] is None
+            lim.observe(Attempt(ok=True, tokens=0, tokens_reported=False))
+            await lim._tick()
+            # 6. Burst peak_active=3 that finishes before tick, mixed clean/retried, bimodal p90
+            with lim._active_attempt(), lim._active_attempt(), lim._active_attempt():
+                pass
+            assert lim.active == 0  # all 3 finished before tick!
+            for _ in range(8):
+                lim.observe(Attempt(ok=True, latency_s=1.0, retried=False))
+            for _ in range(2):
+                lim.observe(Attempt(ok=True, latency_s=20.0, retried=True))
+            lim.note_source_wait(0.01)
+            lim.note_source_wait(0.02)
+            await lim._tick()
+            # 7. Next tick resets peak_active, clean_successes, source_n cleanly
+            await lim._tick()
+        return lim
+
+    lim = run(go())
+    o_chat, o_embed, o_parked, o_slow, o_mix, o_audio, o_burst, o_reset = ctrl.seen
+    assert o_chat.tok_metric == "completion" and o_chat.tok_s is not None and o_chat.tick_s is not None
+    assert o_chat.tok_s * o_chat.tick_s == pytest.approx(10.0, rel=1e-3)
+    assert lim.ticks[0]["tok_s"] is not None
+    assert lim.ticks[0]["tok_s"] * lim.ticks[0]["dt_s"] == pytest.approx(1010.0, rel=0.05)
+
+    assert o_embed.tok_metric == "prompt" and o_embed.tok_s is not None and o_embed.tick_s is not None
+    assert o_embed.tok_s * o_embed.tick_s == pytest.approx(500.0, rel=1e-3)
+
+    assert o_parked.active == 0 and o_parked.tok_metric == "rows" and o_parked.tok_s is None
+    assert o_slow.active == 1 and o_slow.tok_metric == "prompt" and o_slow.tok_s == 0.0
+    assert o_mix.tok_metric == "rows" and o_mix.tok_s is None
+    assert o_audio.tok_metric == "rows" and o_audio.tok_s is None and lim.ticks[5]["tok_s"] is None
+
+    assert (o_burst.active, o_burst.peak_active) == (0, 3)
+    assert (o_burst.successes, o_burst.clean_successes) == (10, 8)
+    assert o_burst.latency_s == pytest.approx(1.0) and o_burst.latency_p90_s == pytest.approx(20.0)
+    assert lim.ticks[6]["source_n"] == 2 and lim.ticks[6]["active"] == 0
+    assert (o_reset.peak_active, o_reset.clean_successes, lim.ticks[7]["source_n"]) == (0, 0, 0)

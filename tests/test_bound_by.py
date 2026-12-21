@@ -324,3 +324,36 @@ def test_prepare_workers_run_to_request_in_threads_and_errors_stay_row_errors():
     by_id = {d.id: d for d in done}
     assert by_id["3"].out is None and by_id["3"].error == "client: ValueError: bad row"
     assert {d.out["n"] for d in done if d.out} == {0, 1, 2, 4, 5, 6, 7}
+
+
+def test_advise_input_uses_source_n_when_present_and_falls_back_otherwise():
+    """source_n (actual rows yielded by the source) is used as the SOURCE-BOUND denominator
+    when present, distinct from ok + bp; legacy tick dicts without source_n still fall back,
+    and mixed-version telemetry applies the fallback per record."""
+    ticks_with_n = [
+        {"bound_by": "source", "source_s": 0.5, "source_n": 10, "ok": 2, "bp": 0} for _ in range(4)
+    ]
+    hints = advise_input(ticks_with_n)
+    # 2.0 s / 40 source rows = 50 ms/row (exact phrase; rejects wrong 250 ms/row!)
+    assert len(hints) == 1 and "the source took 50 ms/row;" in hints[0], hints
+
+    # ok + bp = 4 (< MIN_INPUT_ADVICE_ROWS=8), but source_n = 20 (>= 8) -> hint STILL fires!
+    low_ok_high_src = [
+        {"bound_by": "source", "source_s": 0.5, "source_n": 5, "ok": 1, "bp": 0} for _ in range(4)
+    ]
+    hints2 = advise_input(low_ok_high_src)
+    assert len(hints2) == 1 and "the source took 100 ms/row;" in hints2[0], hints2
+
+    # Mixed-version telemetry: 2 new records (source_n=5) + 2 legacy records (ok=5) -> 20 rows, 100 ms/row.
+    mixed = [
+        {"bound_by": "source", "source_s": 0.5, "source_n": 5, "ok": 1, "bp": 0},
+        {"bound_by": "source", "source_s": 0.5, "source_n": 5, "ok": 1, "bp": 0},
+        {"bound_by": "source", "source_s": 0.5, "ok": 5, "bp": 0},
+        {"bound_by": "source", "source_s": 0.5, "ok": 5, "bp": 0},
+    ]
+    hints_mix = advise_input(mixed)
+    assert len(hints_mix) == 1 and "the source took 100 ms/row;" in hints_mix[0], hints_mix
+
+    legacy_ticks = [{"bound_by": "source", "source_s": 0.5, "ok": 4, "bp": 0} for _ in range(4)]
+    legacy_hints = advise_input(legacy_ticks)
+    assert len(legacy_hints) == 1 and "the source took 125 ms/row;" in legacy_hints[0], legacy_hints

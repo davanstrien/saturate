@@ -27,7 +27,7 @@ from typing import Any
 import anyio
 
 from saturate import settings, transport
-from saturate.controller import TICK_S, Auto, Fixed, Obs
+from saturate.controller import TICK_S, Auto, Fixed, Obs, TokenMetric
 from saturate.http import HttpClient, Timeouts
 from saturate.telemetry import Tick, tick_record
 from saturate.transport import (
@@ -49,7 +49,13 @@ class _TickCounts:
     """What the attempts reported since the last tick."""
 
     successes: int = 0
-    token_successes: int = 0  # successes that reported a token count (even 0)
+    clean_successes: int = 0  # first-attempt completions (never retried)
+    completion_tokens: int = 0
+    prompt_tokens: int = 0
+    comp_token_successes: int = 0  # successes reporting positive completion tokens
+    prompt_token_successes: int = 0  # successes reporting positive prompt tokens
+    explicit_zero_token_successes: int = 0  # successes explicitly reporting 0 tokens
+    token_successes: int = 0  # successes that reported any token count (even 0)
     backpressure: int = 0  # rows, not attempts: each row reports its pressure once
     retries: int = 0
     latencies: list[float] = dataclasses.field(default_factory=list)
@@ -161,6 +167,7 @@ class AdaptiveLimiter:
         self.controller = window or Auto()
         self._track_active = _track_active
         self._active: dict[object, tuple[float, bool]] = {}  # attempt token -> (start monotonic, is_retry)
+        self._peak_active = 0
         self.on_tick = on_tick
         self._breaker = _breaker
         self._last_breaker_opens = _breaker.opens if _breaker is not None else 0
@@ -179,6 +186,7 @@ class AdaptiveLimiter:
             "sink": 0.0,
             "parse": 0.0,
         }  # seconds since the last tick
+        self._source_n = 0  # source rows yielded since the last tick
         self._prep_n = 0  # to_request calls measured since the last tick
         self.prep_workers = 0  # threads running to_request; 0 = on the event loop itself
         self._admitted: dict[_Slot, float] = {}  # admission time of every request in flight
@@ -187,7 +195,7 @@ class AdaptiveLimiter:
         self._closing = False  # __aexit__ has begun: the controller loop is being stopped
         self._t0 = self._t_last = time.monotonic()
         self._last_tokens = 0
-        self._reports_tokens = False  # updated per tick with completions (never sticks across tokenless runs)
+        self._token_metric: TokenMetric = "rows"  # updated per tick with completions
 
     def slot(self) -> _Slot:
         return _Slot(self)
@@ -231,6 +239,8 @@ class AdaptiveLimiter:
         """Mark one wire POST as active. Synchronous enter/exit: no await point can leak a token."""
         token = object()
         self._active[token] = (time.monotonic(), retry)
+        if len(self._active) > self._peak_active:
+            self._peak_active = len(self._active)
         try:
             yield
         finally:
@@ -245,10 +255,25 @@ class AdaptiveLimiter:
         counts = self._counts
         if attempt.ok:
             counts.successes += 1
+            if not attempt.retried:
+                counts.clean_successes += 1
             self.tokens_total += attempt.tokens
             reported = attempt.tokens_reported if attempt.tokens_reported is not None else attempt.tokens > 0
             if reported:
                 counts.token_successes += 1
+            comp = attempt.completion_tokens
+            prompt = attempt.prompt_tokens
+            # Direct embedders passing legacy `tokens=N` without separate prompt/completion counts.
+            if comp == 0 and prompt == 0 and attempt.tokens > 0:
+                comp = attempt.tokens
+            if comp > 0:
+                counts.completion_tokens += comp
+                counts.comp_token_successes += 1
+            if prompt > 0:
+                counts.prompt_tokens += prompt
+                counts.prompt_token_successes += 1
+            if reported and comp == 0 and prompt == 0:
+                counts.explicit_zero_token_successes += 1
             if attempt.latency_s is not None:
                 counts.latencies.append(attempt.latency_s)
         if attempt.pressure:
@@ -260,6 +285,7 @@ class AdaptiveLimiter:
     def note_source_wait(self, seconds: float) -> None:
         """Time the source iterator took to yield a row."""
         self._wait["source"] += seconds
+        self._source_n += 1
 
     def note_sink_wait(self, seconds: float) -> None:
         """Time a new row waited for room in the backlog: the output, not the engine, was behind."""
@@ -312,6 +338,15 @@ class AdaptiveLimiter:
         return statistics.median(self._latencies) if self._latencies else None
 
     @property
+    def latency_p90_s(self) -> float | None:
+        """p90 duration of recent successful attempts (None before the first)."""
+        if not self._latencies:
+            return None
+        ordered = sorted(self._latencies)
+        idx = min(len(ordered) - 1, max(0, int(0.9 * len(ordered) + 0.999999) - 1))
+        return ordered[idx]
+
+    @property
     def oldest_s(self) -> float | None:
         """Age of the oldest request in flight (None when nothing is in flight)."""
         return time.monotonic() - min(self._admitted.values()) if self._admitted else None
@@ -320,8 +355,13 @@ class AdaptiveLimiter:
         self._t0 = self._t_last = time.monotonic()
         self._closing = False  # entered again after an earlier exit: supervise the new loop
         self._counts = _TickCounts()  # fresh run: discard any unticked counts from a prior exit
+        self._wait = dict.fromkeys(self._wait, 0.0)
+        self._prep_n = 0
+        self._source_n = 0
+        self._latencies.clear()
         self._last_tokens = self.tokens_total
-        self._reports_tokens = False  # fresh run: don't carry token-reporting state across runs
+        self._token_metric = "rows"  # fresh run: don't carry token-reporting state across runs
+        self._peak_active = len(self._active)
         self._last_breaker_opens = self._breaker.opens if self._breaker is not None else 0
         self._breaker_was_open = self._breaker.is_open if self._breaker is not None else False
         self._task = asyncio.create_task(self._loop())
@@ -353,37 +393,55 @@ class AdaptiveLimiter:
 
     async def _tick(self):
         counts, self._counts = self._counts, _TickCounts()
+        peak_active = max(len(self._active), self._peak_active)
+        self._peak_active = len(self._active)
         self._latencies.extend(counts.latencies)
         now = time.monotonic()
         dt = now - self._t_last
-        tok_s = (self.tokens_total - self._last_tokens) / dt if dt > 0 else 0.0
+        tick_tokens = self.tokens_total - self._last_tokens
+        total_tok_s = tick_tokens / dt if dt > 0 else 0.0
         self._last_tokens, self._t_last = self.tokens_total, now
         loop_lag_s = max(0.0, dt - TICK_S, self._wait["parse"])
         bound_by, input_bound = self._bound_by(dt, loop_lag_s)
-        # A tick whose completions reported tokens sets _reports_tokens=True and feeds tok_s
-        # (including explicit 0-token reports); a tick whose completions were all tokenless
-        # clears _reports_tokens so mixed workloads fall back cleanly to rows/s instead of
-        # freezing at tok_s=0.0. Zero completions while requests sit on the wire on a
-        # token-reporting endpoint reads 0.0 (stall signal); when tracked, rows parked off the
-        # wire in retry/quota sleeps read None.
+        # 3-tier token metric identity: uniform completion_tokens (chat/responses) -> uniform
+        # prompt_tokens (/v1/embeddings, /v1/decisions) -> rows (audio/images/mixed/explicit-0).
+        # Heterogeneous ticks (e.g. mixing prompt-only and completion-only) fall back to "rows"
+        # instead of fabricating 0.0 completion throughput; all-explicit-zero ticks preserve
+        # obs_tok_s=0.0 with metric="rows" so positive completion evidence is never diluted.
         if counts.successes > 0:
-            self._reports_tokens = counts.token_successes > 0
-            obs_tok_s: float | None = tok_s if self._reports_tokens else None
-        elif (self.active > 0 if self._track_active else self.inflight > 0) and self._reports_tokens:
+            if counts.comp_token_successes == counts.successes:
+                self._token_metric = "completion"
+                obs_tok_s: float | None = counts.completion_tokens / dt if dt > 0 else 0.0
+            elif counts.prompt_token_successes == counts.successes:
+                self._token_metric = "prompt"
+                obs_tok_s = counts.prompt_tokens / dt if dt > 0 else 0.0
+            elif counts.explicit_zero_token_successes == counts.successes:
+                self._token_metric = "rows"
+                obs_tok_s = 0.0
+            else:
+                self._token_metric = "rows"
+                obs_tok_s = None
+        elif (self.active > 0 if self._track_active else self.inflight > 0) and self._token_metric != "rows":
             obs_tok_s = 0.0
         else:
             obs_tok_s = None
         latency_s = self.latency_s
+        latency_p90_s = self.latency_p90_s
         obs = Obs(
             inflight=self.inflight,
             backpressure=counts.backpressure,
             successes=counts.successes,
+            clean_successes=counts.clean_successes,
+            retries=counts.retries,
             input_bound=input_bound,
             tok_s=obs_tok_s,
+            tok_metric=self._token_metric if obs_tok_s is not None else "rows",
             latency_s=latency_s,
+            latency_p90_s=latency_p90_s,
             oldest_s=self.oldest_s,
             tick_s=dt if dt > 0 else None,
             active=self.active if self._track_active else None,
+            peak_active=peak_active if self._track_active else None,
             oldest_active_s=self.oldest_active_s if self._track_active else None,
             active_retries=self.active_retries if self._track_active else 0,
         )
@@ -397,12 +455,17 @@ class AdaptiveLimiter:
             self._breaker_was_open = is_open
         if breaker_paused:
             if isinstance(self.controller, Auto):
-                self.controller.note_pause()
-            new_limit = self.limit
-            reason = "hold"
+                reverted = self.controller.note_pause(self.limit)
+                new_limit = self.limit if reverted is None else reverted
+            else:
+                new_limit = self.limit
+            reason = "hold:breaker"
         else:
             new_limit = self.controller.decide(obs, self.limit)
             reason = self.controller.last_reason
+        tick_tok_s: float | None = (
+            total_tok_s if (counts.token_successes > 0 or self._token_metric != "rows") else None
+        )
         rec = tick_record(
             now - self._t0,
             self.limit,
@@ -410,7 +473,7 @@ class AdaptiveLimiter:
             counts.backpressure,
             counts.successes,
             input_bound,
-            tok_s,
+            tick_tok_s,
             reason,
             latency_s,
             bound_by=bound_by,
@@ -421,11 +484,17 @@ class AdaptiveLimiter:
             prep_workers=self.prep_workers,
             loop_lag_s=loop_lag_s,
             retries=counts.retries,
+            next_limit=int(new_limit),
+            dt_s=dt,
+            active=self.active if self._track_active else None,
+            breaker_open=breaker_paused,
+            source_n=self._source_n,
         )
         self.ticks.append(rec)
         if self.on_tick:
             self.on_tick(rec)
         self._wait = dict.fromkeys(self._wait, 0.0)
+        self._source_n = 0
         self._prep_n = 0
         self._capacity.total_tokens = int(new_limit)  # the setter takes an int, never a float
 

@@ -1166,7 +1166,10 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
             # A: Zero-inflight recovery + parked on_admit + Auto pause collapsing Trial/samples/silent_s.
             auto = Auto(initial=4, min_limit=2, max_limit=16, stall_ticks=2)
             async with AdaptiveClient(endpoint, window=auto) as client:
-                # Seed an active Trial + non-empty samples + accumulated silent_s.
+                # Seed an active UPWARD Trial (origin=4, limit=8) + samples + silent_s:
+                # note_pause(limit) must revert limit back to 4 (never bless unconfirmed 8!),
+                # collapse Trial -> Steady, clear samples/silent_s, and report hold:breaker.
+                client.limiter.set_limit(8)
                 auto.state = replace(
                     auto.state,
                     phase=Trial(origin=4, ref=Reading(50.0, 5.0), opened=0.0, widen=2.0, move=0, backoff=1),
@@ -1180,21 +1183,25 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
                 assert f1 is not None and f2 is not None
                 assert client.breaker.is_open and client.limiter.inflight == 0
 
-                # Hold a full window (inflight == limit == 4) while open and tick 4 times:
-                # note_pause() collapses Trial -> Steady, clears samples/silent_s, never cuts.
-                limit_before = client.limiter.limit
-                slots = [client.limiter.slot() for _ in range(limit_before)]
+                # Hold the FULL 8-slot window while open and tick 4 times:
+                # first paused tick must revert 8 -> 4 with reason='hold:breaker' and breaker_open=True,
+                # collapse Trial -> Steady, and clear samples/silent_s.
+                slots = [client.limiter.slot() for _ in range(8)]
                 for s in slots:
                     await s.__aenter__()
                 try:
-                    assert client.limiter.inflight == limit_before
+                    assert client.limiter.inflight == 8
                     for _ in range(4):
                         await client.limiter._tick()
                 finally:
                     for s in slots:
                         await s.__aexit__(None, None, None)
-                assert client.limiter.limit == limit_before
-                assert client.limiter.ticks[-1]["reason"] == "hold"
+                first_paused = client.limiter.ticks[0]
+                assert (first_paused["limit"], first_paused["next_limit"]) == (8, 4)
+                assert first_paused["reason"] == "hold:breaker" and first_paused["breaker_open"] is True
+                assert client.limiter.limit == 4
+                assert client.limiter.ticks[-1]["reason"] == "hold:breaker"
+                assert client.limiter.ticks[-1]["breaker_open"] is True
                 assert isinstance(auto.state.phase, Steady)
                 assert auto.state.samples == () and auto.state.silent_s == 0.0
 
@@ -1213,7 +1220,7 @@ def test_seam_6_admission_dead_full_window_zero_inflight_and_auto_pause(monkeypa
                 assert f3 is None and resp3 is not None and admitted_parked == [1]
                 assert not client.breaker.is_open and client.breaker.opens == 1
                 await client.limiter._tick()
-                assert client.limiter.ticks[-1]["reason"] == "hold" and client.limiter.limit == limit_before
+                assert client.limiter.ticks[-1]["reason"] == "hold:breaker" and client.limiter.limit == 4
 
             # B: Dead breaker with a full Fixed(1) window fails before slot acquisition (kills M23).
             async with AdaptiveClient(endpoint, window=Fixed(1)) as client2:

@@ -1,14 +1,14 @@
 """Controllers: pure sans-IO decide(obs, limit) -> new limit.
 
-`Auto` searches for the window with the most delivered throughput (a hill climber) and cuts on
-overload (backpressure or stalls), using client-observed throughput, latency, and outcomes alone.
+`Auto` searches for the smallest window that delivers peak throughput (a knee-seeking hill
+climber) and cuts on backpressure or stalls, using client-observed throughput, latency, wire
+occupancy, and outcomes alone. Every transition is implemented by the pure function `step()`.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import random
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -20,20 +20,49 @@ BP_CEILING_RELEASE_S = 300.0  # backpressure-free seconds before the backpressur
 MAX_SAMPLES = 16  # minimum recent ticks kept; slow windows keep more, up to MAX_EVIDENCE_TICKS
 MAX_EVIDENCE_TICKS = 1024  # cap on ticks kept for one evidence window (~34 min at 2 s/tick)
 
+TokenMetric = Literal["completion", "prompt", "rows"]
+
+# every reason a decision can give: the tick's `reason` in telemetry (CONTRACT §6)
+Reason = Literal[
+    "hold",
+    "hold:ack",
+    "hold:breaker",
+    "hold:cooldown",
+    "hold:input_bound",
+    "hold:kept",
+    "hold:parked",
+    "hold:plateau",
+    "hold:jitter",
+    "hold:ceiling",
+    "hold:floor",
+    "hold:underused",
+    "cut:bp",
+    "cut:stall",
+    "revert",
+    "trial:up",
+    "trial:down",
+    "trial:inconclusive",
+]
+
 
 @dataclasses.dataclass(kw_only=True)
 class Obs:
     """One controller observation: client-observed counters and timings over a tick."""
 
-    inflight: int = 0  # our requests currently in flight
-    backpressure: int = 0  # saturation-shaped 429/timeout events since last tick
+    inflight: int = 0  # admitted rows currently holding a slot
+    backpressure: int = 0  # saturation-shaped 429/timeout/5xx events since last tick
     successes: int = 0  # completed requests since last tick
-    input_bound: bool = False  # admission starved by the source, not the engine
-    tok_s: float | None = None  # delivered tokens/sec this tick; 0.0 = nothing delivered, None = unobservable
+    clean_successes: int | None = None  # first-attempt completions (None = untracked, treat as successes)
+    retries: int = 0  # retry attempts started since last tick
+    input_bound: bool = False  # admission starved by the source/prep/sink, not the engine
+    tok_s: float | None = None  # delivered tokens/sec this tick (0.0 = active silence; None = tokenless)
+    tok_metric: TokenMetric | None = None  # metric identity for tok_s (None = infer from tok_s)
     latency_s: float | None = None  # p50 duration of recent successful attempts (None = unknown)
-    oldest_s: float | None = None  # age of the oldest request in flight (None = nothing in flight)
+    latency_p90_s: float | None = None  # p90 duration of recent successful attempts (None = use latency_s)
+    oldest_s: float | None = None  # age of the oldest admitted row (None = nothing in flight)
     tick_s: float | None = None  # seconds since the previous observation (None = TICK_S)
     active: int | None = None  # requests currently on the wire (None = not tracked; fall back to inflight)
+    peak_active: int | None = None  # peak on-wire requests during this tick (None = use active)
     oldest_active_s: float | None = None  # age of oldest on-wire POST (None when none active or untracked)
     active_retries: int = 0  # active on-wire attempts that are retries (0 <= active_retries <= active)
 
@@ -66,32 +95,43 @@ class Fixed:
 
 @dataclass(frozen=True)
 class Sample:
-    """One tick's throughput: tokens/s when the engine reports them, and completions/s."""
+    """One tick's throughput sample with duration weight and metric identity."""
 
     clock: float
     tok_s: float | None
     rows_s: float
     completions: int
+    dt_s: float = TICK_S
+    metric: TokenMetric = "rows"
+    clean_completions: int = 0
 
 
 @dataclass(frozen=True)
 class Reading:
-    """Mean throughput over some samples. `tok_s` is None unless every sample had tokens."""
+    """dt-weighted mean throughput over an evidence window, tagged with its metric identity."""
 
     tok_s: float | None
     rows_s: float
+    metric: TokenMetric = "rows"
 
     def ratio(self, other: Reading) -> float:
-        """self / other, in tokens when both have positive token throughput, else in completions
-        (like with like: zero-token successes are compared by rows/s)."""
-        if self.tok_s is not None and other.tok_s is not None and self.tok_s > 0 and other.tok_s > 0:
+        """self / other, in tokens only when both readings share the same positive token metric
+        (`completion` or `prompt`), else like-for-like in completions/s (`rows_s`)."""
+        if (
+            self.metric != "rows"
+            and self.metric == other.metric
+            and self.tok_s is not None
+            and other.tok_s is not None
+            and self.tok_s > 0
+            and other.tok_s > 0
+        ):
             return self.tok_s / other.tok_s
         return self.rows_s / other.rows_s if other.rows_s else float("inf")
 
     @property
     def nothing(self) -> bool:
         """Nothing delivered: no completed rows, so no basis to compare a trial with. Explicit
-        zero tokens on successful rows is not nothing: throughput then falls back to rows/s."""
+        zero tokens on successful rows is not nothing: throughput falls back to rows/s."""
         return self.rows_s == 0
 
 
@@ -100,10 +140,7 @@ class Steady:
     """Holding the window. The next trial opens once `backoff` evidence windows have passed
     (`waits` counts them) and moves the window by MOVES[move]. `anchor` is the reading where a
     run of kept moves down began: every move in the run is judged against it, so small losses
-    cannot add up. `jitter` is the number of due ticks the trial still waits after a failed
-    trial (drawn once the backoff is out; None until then). It counts only ticks on which the
-    trial was due, so a hold that every client sharing an endpoint sees (a queue in band, a
-    starved source) does not spend it and put them back in step."""
+    cannot add up. `jitter` counts only due ticks after a failed trial."""
 
     waits: int = 0
     backoff: int = 1
@@ -114,29 +151,30 @@ class Steady:
 
 @dataclass(frozen=True)
 class Trial:
-    """The window moved from `origin` by MOVES[move] (`widen` = new / origin). It is judged
-    against `ref`, the reading just before the move, once three ticks and two latencies at the
-    trial window have passed: the latency at the start (or the first one seen, if none was
-    known), times `widen` (at flat throughput latency grows with the window, by Little's law)."""
+    """The window moved from `origin` by MOVES[move] (`widen` = new / origin). Judged against
+    `ref` once three ticks and two p50 latencies at the trial window have passed, or exited
+    as `trial:inconclusive` if the window stays continuously underused (e.g. external backlog)."""
 
     origin: int
-    ref: Reading  # the reading before the move (for a move down: the run's anchor)
+    ref: Reading
     opened: float
     widen: float
     move: int
     backoff: int
-    latency_s: float = 0.0  # the latency the trial's wait is based on (0 until one is known)
+    latency_s: float = 0.0  # p50 latency at open (trial settling horizon & widening efficiency)
+    inconclusive_latency_s: float = 0.0  # p90 latency at open (underused inconclusive horizon)
     ticks: int = 0
+    underused_s: float = 0.0
 
     def settled_by(self) -> float:
-        """The clock time from which the trial window's own readings have arrived."""
+        """Clock time from which the trial window's own readings have arrived."""
         return self.opened + 2 * self.latency_s * max(1.0, self.widen)
 
 
 @dataclass(frozen=True)
 class Settling:
-    """After a cut or a revert at clock `since`, the old window's requests drain until `until`
-    (longer while the oldest request in flight predates the change); then `then`."""
+    """After a cut or revert at clock `since`, old-window requests drain until `until` (longer
+    while the oldest active request predates the change); then `then`."""
 
     since: float
     until: float
@@ -145,10 +183,9 @@ class Settling:
 
 @dataclass(frozen=True)
 class Ceiling:
-    """The lowest window that met backpressure, at clock `met`; released BP_CEILING_RELEASE_S
-    later, because a provider's limit can rise. `stepped` marks a ceiling set by a 1/8
-    backpressure step below a ceiling while holding, so continued backpressure halves instead
-    of ratcheting down by 1/8 per cut when capacity drops."""
+    """Lowest window that met backpressure, at clock `met`; released BP_CEILING_RELEASE_S
+    later. `stepped` marks a 1/8 step below a ceiling while holding so continued backpressure
+    halves when capacity drops."""
 
     limit: int
     met: float
@@ -157,33 +194,17 @@ class Ceiling:
 
 @dataclass(frozen=True)
 class State:
-    clock: float = 0.0  # seconds observed so far
+    clock: float = 0.0
     phase: Steady | Trial | Settling = Steady()
     ceiling: Ceiling | None = None
-    seen_ceiling: Ceiling | None = None  # the last ceiling, kept after it is released
-    samples: tuple[Sample, ...] = ()  # evidence since the last change: one per used tick
-    latency_s: float | None = None  # the last request latency seen (timeouts report none)
-    silent_s: float = 0.0  # seconds of a full window with nothing completing
-    stall_armed: bool = False  # a completion has arrived since the last change drained
+    seen_ceiling: Ceiling | None = None
+    samples: tuple[Sample, ...] = ()
+    latency_s: float | None = None  # latest p50 latency seen
+    latency_p90_s: float | None = None  # latest p90 latency seen (for stall/settle patience)
+    silent_s: float = 0.0
+    stall_armed: bool = False
 
 
-# every reason a decision can give: the tick's `reason` in telemetry (CONTRACT §6)
-Reason = Literal[
-    "hold",
-    "hold:ack",
-    "hold:cooldown",
-    "hold:input_bound",
-    "hold:kept",
-    "hold:plateau",
-    "hold:jitter",
-    "hold:ceiling",
-    "hold:floor",
-    "cut:bp",
-    "cut:stall",
-    "revert",
-    "trial:up",
-    "trial:down",
-]
 Decision = tuple[int, Reason, State]
 
 
@@ -191,11 +212,24 @@ def _tick(obs: Obs) -> float:
     return obs.tick_s or TICK_S
 
 
+def _obs_metric(obs: Obs) -> TokenMetric:
+    if obs.tok_metric is not None:
+        return obs.tok_metric if obs.tok_s is not None else "rows"
+    return "completion" if obs.tok_s is not None else "rows"
+
+
+def _wire_occupancy(obs: Obs) -> int:
+    """Effective wire occupancy for growth gating: peak on-wire active count when tracked,
+    falling back to inflight when untracked."""
+    if obs.active is None:
+        return obs.inflight
+    return max(obs.active, obs.peak_active or 0)
+
+
 def _is_parked(obs: Obs, tick: float) -> bool:
     """True when wire activity is tracked, nothing completed this tick, and either no attempt is
-    on the wire (all admitted rows are parked in sleeps/waits) or every active on-wire attempt
-    is a brief retry probe (active_retries >= active and oldest_active_s < tick). Any active
-    fresh first attempt keeps the tick unparked."""
+    on the wire (all admitted rows parked in sleeps/waits) or every active attempt is a brief
+    retry probe (active_retries >= active and oldest_active_s < tick)."""
     if obs.active is None or obs.successes > 0:
         return False
     if obs.active == 0:
@@ -204,102 +238,47 @@ def _is_parked(obs: Obs, tick: float) -> bool:
 
 
 def _above(ceiling: int) -> int:
-    """The window an eighth over a backpressure ceiling, and at least one over it: the most a
-    probe of it may try."""
     return max(ceiling + 1, ceiling * 9 // 8)
 
 
 def _below(ceiling: int) -> int:
-    """The window an eighth under a backpressure ceiling: where growth stops."""
     return ceiling - max(1, ceiling // 8)
 
 
-MAX_COUNT = 10**9  # any count past this is a typo; past ~10**300 it overflows a float mid-run
+MAX_COUNT = 10**9
 AUTO_SETTINGS = (
     Setting("initial", whole=True, low=1, high=MAX_COUNT, optional=True),
-    Setting("min_limit", whole=True, low=1, high=MAX_COUNT),  # 0 deadlocks admission
+    Setting("min_limit", whole=True, low=1, high=MAX_COUNT),
     Setting("max_limit", whole=True, low=1, high=MAX_COUNT),
     Setting("stall_ticks", whole=True, low=1, high=MAX_COUNT),
-    Setting("improve", whole=False, low=1, low_open=True, high_open=True),  # at 1, noise alone keeps moves up
+    Setting("improve", whole=False, low=1, low_open=True, high_open=True),
     Setting("bp_frac", whole=False, low=0, high=1),
     Setting("seed", whole=True, optional=True),
 )
 
 
 class Auto:
-    """Find the window with the most throughput by trial and error; cut on overload.
+    """Knee-seeking hill-climbing concurrency controller.
 
-    The search is a hill climber. Holding a window, Auto measures its throughput (tokens/s, or
-    rows/s when tokens are absent or explicit 0; `tok_s` is compared only when both readings
-    have positive token throughput). Then it tries one move, a *trial*: the window
-    times the next factor of MOVES (x2, x4, x1.5, x1.25, x7/8, then over again). Once the trial
-    window's own readings have arrived, its throughput is compared with the reading just before
-    the move:
-    - kept: up by `improve` (5%) for a wider window, or not down by `improve` for a narrower
-      one. A kept move up starts MOVES over at x2, so while each doubling pays, Auto keeps
-      doubling (slow-start). A kept move down tries down again, and every move in such a run
-      is judged against the reading where the run began, so small losses cannot add up.
-    - reverted: anything else. Auto goes back, moves on to the next factor, and waits twice as
-      many evidence windows before the next trial (1, 2, 4 ... 32). A plateau is retried
-      rarely but never given up on, so a later rise in capacity is found.
-    The x4 move crosses a stretch where throughput is flat (SGLang's from 32 to 64) that a
-    doubling cannot see past; x7/8 trims a window that overshot the engine's cap. The window
-    starts at `initial` if given, else at `DEFAULT_INITIAL` (64).
-
-    A trial's readings arrive one request latency late, and a wider window has a longer latency
-    at flat throughput (Little's law), so a trial is judged only after two latencies at its
-    window and three ticks. A gain is kept as soon as it shows; a loss waits until then.
-
-    decide() tries these rules in order; the first that applies sets the window and names
-    itself in `last_reason`:
-
-    1. hold:cooldown — after a cut or revert, hold while the old window's requests drain: at
-       least max(2 ticks, the last latency seen) (3 ticks before any latency), and longer while
-       the oldest request in flight predates the change (draining capped at the stall patience).
-       Nothing the old window does meanwhile is evidence.
-    2. cut:bp — backpressure (429/timeout/5xx) on at least `bp_frac` of this tick's outcomes:
-       halve, and remember the window as a ceiling; growth then stops an eighth under it. A
-       share, not any event: one row that always fails is not overload. At a ceiling met
-       before (this one, or one released earlier), step just under it instead of halving —
-       unless the previous cut already stepped below a ceiling while holding and backpressure
-       continues, in which case halve (capacity dropped).
-       A ceiling is released after BP_CEILING_RELEASE_S, because a provider's limit can rise;
-       the first move past it then goes at most an eighth past it, never x2 or x4.
-    3. cut:stall — window full and nothing completing for `stall_ticks` ticks, or 3x the
-       latency when known, whichever is longer: halve. Once per episode: the next needs a
-       completion after the last cut has drained (a trial revert keeps stall armed).
-    4. hold:input_bound — the source, not the engine, is starving admission.
-    5. hold — wire activity is tracked, nothing completed this tick, and no attempt has been
-       continuously active across the tick (all admitted rows parked in a paced 429 Retry-After
-       sleep or retry backoff, or only brief retry probes started during this tick): hold the
-       window and search state without judging an open trial on stale evidence or opening a new one.
-    6. hold:kept / revert / hold:ack — a trial is open: judge it once its evidence is in.
-    7. hold — window under 80% used (the source sets the pace).
-    8. hold:ack / hold:plateau / hold:jitter / trial:up / trial:down / hold:ceiling / hold:floor
-       — steady: wait for an evidence window (`limit` completions and two throughput samples),
-       wait out the backoff and, after a failed trial, a random 0 to JITTER_TICKS more ticks on
-       which the trial is due (clients sharing one endpoint must not open trials in lockstep;
-       `seed` fixes the schedule), then open the next trial. A move that the bounds or the ceiling
-       make empty is skipped; there is no move down at a backpressure ceiling (nothing waits there).
-
-    A cut during a trial counts as a failed trial: the window goes no higher than where the
-    trial began. Every rule in RULES is a sans-IO function of (Auto, State, Obs, limit) (the only
-    thing it changes is the jitter's random generator, auto.rng); the state is frozen dataclasses
-    (State, and its phase: Steady, Trial or Settling). Durations are integrated in seconds from
-    the observed `tick_s` (TICK_S when absent).
+    Measures dt-weighted throughput (completion tok/s -> prompt tok/s -> rows/s), tries
+    multiplicative moves from `MOVES` (`2.0, 4.0, 0.5, 1.5, 0.75, 1.25, 0.875`), gates widening
+    on wire occupancy, clean completions, and latency efficiency (requiring a stronger gain when
+    widening inflates latency nearly linearly), and cuts on backpressure or p90-scaled stalls.
     """
 
-    MOVES: tuple[float, ...] = (2.0, 4.0, 1.5, 1.25, 0.875)
-    MAX_BACKOFF = 32  # evidence windows between trials on a long plateau
-    JITTER_TICKS = 4  # after a failed trial, a due trial waits a random 0 to this many due ticks
-
-    DEFAULT_INITIAL = 64  # default start when `initial` is not specified
+    MOVES: tuple[float, ...] = (2.0, 4.0, 0.5, 1.5, 0.75, 1.25, 0.875)
+    MAX_BACKOFF = 32
+    JITTER_TICKS = 4
+    EFFICIENCY_SLOPE = 0.85  # excess-latency slope threshold (1.0 + 0.85 * (widen - 1.0))
+    EFFICIENCY_IMPROVE = 1.10  # gain bar when widening inflates latency nearly 1:1 (pure queueing)
+    DOWN_LOSS_SLOPE = 0.25  # max throughput loss per unit of window trimmed (guards small trims)
+    DEFAULT_INITIAL = 64
 
     def __init__(
         self,
         *,
         initial: int | None = None,
-        min_limit: int = 2,
+        min_limit: int = 1,
         max_limit: int = 512,
         improve: float = 1.05,
         stall_ticks: int = 3,
@@ -334,38 +313,35 @@ class Auto:
         self.min, self.max = min_limit, max_limit
         start = self.DEFAULT_INITIAL if initial is None else initial
         self.initial = min(self.max, max(self.min, start))
-        # trial jitter: clients sharing one endpoint must not open trials in lockstep, so each
-        # draws its own delays (None: from the OS, so no two Autos share a schedule)
         self.rng = random.Random(seed)
         self.reset()
 
     def decide(self, obs: Obs | dict, limit: int) -> int:
-        obs = as_obs(obs)
-        state = _observe(self, self.state, obs, limit)
-        for rule in RULES:
-            decision = rule(self, state, obs, limit)
-            if decision is not None:
-                new, self.last_reason, self.state = decision
-                return new
-        raise AssertionError("RULES must end in a rule that always applies")
+        new, self.last_reason, self.state = step(self, self.state, as_obs(obs), limit)
+        return new
 
     def reset(self) -> None:
         """Reset search state for a fresh run while keeping bounds and configuration intact."""
         self.state = State()
         self.last_reason: Reason = "hold"
 
-    def note_pause(self) -> None:
+    def note_pause(self, limit: int | None = None) -> int | None:
         """Hold search state across an external pause (e.g. open circuit breaker) so paused
-        ticks do not trigger false stall cuts, dilute throughput samples, or judge a
-        pre-outage Trial against cold post-recovery traffic."""
-        phase = Steady() if isinstance(self.state.phase, (Trial, Settling)) else self.state.phase
-        self.state = replace(
-            self.state,
-            phase=phase,
-            samples=(),
-            silent_s=0.0,
-        )
-        self.last_reason = "hold"
+        ticks do not trigger false stall cuts, dilute samples, or bless an unconfirmed upward
+        trial. When `limit` is supplied during an upward Trial, returns the reverted origin."""
+        phase = self.state.phase
+        reverted = limit
+        if isinstance(phase, Trial):
+            if limit is not None and limit > phase.origin:
+                reverted = self.clamp(self.state, phase.origin)
+            next_phase: Steady | Trial | Settling = Steady()
+        elif isinstance(phase, Settling):
+            next_phase = Steady()
+        else:
+            next_phase = phase
+        self.state = replace(self.state, phase=next_phase, samples=(), silent_s=0.0)
+        self.last_reason = "hold:breaker"
+        return reverted
 
     # --- helpers ----------------------------------------------------------------------------------
 
@@ -375,15 +351,15 @@ class Auto:
         return max(self.min, min(top, n))
 
     def patience_s(self, obs: Obs, latency_s: float | None = None) -> float:
-        """Seconds of a full, silent window that count as a stall."""
+        """Seconds of a full, silent window that count as a stall (p90-scaled to avoid false
+        cuts on bimodal short->long transitions)."""
         floor = self.stall_ticks * _tick(obs)
-        latency = obs.latency_s if obs.latency_s is not None else latency_s
+        p90 = obs.latency_p90_s if obs.latency_p90_s is not None else obs.latency_s
+        latency = p90 if p90 is not None else latency_s
         return floor if latency is None else max(floor, 3 * latency)
 
     def settle(self, state: State, obs: Obs, then: Steady, *, disarm_stall: bool = True) -> State:
-        """Enter Settling: hold for max(2 ticks, the latency), 3 ticks if it is unknown. Cuts
-        disarm `stall_armed` (one cut per episode); a trial revert keeps it armed so a hang right
-        after reverting still fires `cut:stall` once settling drains."""
+        """Enter Settling: hold for max(2 ticks, p50 latency), 3 ticks if latency is unknown."""
         tick = _tick(obs)
         latency = obs.latency_s if obs.latency_s is not None else state.latency_s
         hold = 3 * tick if latency is None else max(2 * tick, latency)
@@ -396,43 +372,51 @@ class Auto:
         )
 
     def cut(self, state: State, obs: Obs, limit: int, new: int, reason: Reason) -> Decision:
-        """The one way down that is not a trial. A trial that meets a cut failed: the next trial
-        tries the next move, and the window goes no higher than where the trial began."""
-        then = Steady()
-        if isinstance(state.phase, Trial):
+        """Non-trial reduction. A cut during a trial fails the trial (window <= origin, doubled
+        backoff, next move). At the floor (`new >= limit`), preserves Steady search state."""
+        in_trial = isinstance(state.phase, Trial)
+        if in_trial:
+            assert isinstance(state.phase, Trial)
             new = min(new, state.phase.origin)
             then = Steady(backoff=min(self.MAX_BACKOFF, state.phase.backoff * 2), move=state.phase.move + 1)
+        else:
+            then = state.phase if isinstance(state.phase, Steady) else Steady()
         new = self.clamp(state, new)
-        if new >= limit:  # at the floor already
-            return limit, "hold:floor", replace(state, phase=then)
-        return new, reason, self.settle(state, obs, then)
+        if new >= limit:
+            # At the floor: keep Steady search state (move/backoff/anchor/jitter) unless collapsing a Trial.
+            next_phase = then if in_trial else state.phase
+            return limit, "hold:floor", replace(state, phase=next_phase, silent_s=0.0)
+        return new, reason, self.settle(state, obs, Steady() if not in_trial else then)
 
     def evidence(self, state: State, limit: int) -> Reading | None:
-        """Mean throughput once `limit` completions and two samples are in, over the kept
-        samples (at least the most recent MAX_SAMPLES ticks, more when requests take longer so a
-        slow window does not starve, capped at MAX_EVIDENCE_TICKS) except the first: the first
-        after a change still describes the old window. Returns None when the most recent
-        MAX_SAMPLES ticks delivered nothing (an earlier burst cannot qualify a silent window). A
-        settled trial's samples still include some from before it settled, which dilutes a small
-        gain at short latencies; judging on post-settle samples alone measured worse (more
-        latency, a slower ramp), so this is a trade-off."""
-        if sum(x.completions for x in state.samples) < limit or len(state.samples) < 2:
+        """dt-weighted mean throughput over post-sample-0 ticks once `limit` completions and at
+        least two samples are in (sample 0 describes the old window / cold start). Requires
+        completions within the most recent MAX_SAMPLES ticks so a stale burst cannot qualify a
+        silent window."""
+        if len(state.samples) < 2 or sum(x.completions for x in state.samples) < limit:
             return None
         if not any(x.completions for x in state.samples[-MAX_SAMPLES:]):
             return None
-        samples = state.samples[1:]
-        rows = sum(x.rows_s for x in samples) / len(samples)
-        has_tokens = all(x.tok_s is not None for x in samples)
-        tok = sum(x.tok_s or 0.0 for x in samples) / len(samples) if has_tokens else None
-        return Reading(tok, rows)
+        used = state.samples[1:]
+        total_dt = sum(x.dt_s for x in used)
+        if total_dt <= 0:
+            return None
+        rows = sum(x.completions for x in used) / total_dt
+        first_metric = used[0].metric
+        same_tok_metric = first_metric != "rows" and all(
+            x.tok_s is not None and x.metric == first_metric for x in used
+        )
+        tok = sum((x.tok_s or 0.0) * x.dt_s for x in used) / total_dt if same_tok_metric else None
+        metric: TokenMetric = first_metric if same_tok_metric else "rows"
+        return Reading(tok, rows, metric)
 
 
-# --- per-tick bookkeeping ----------------------------------------------------------------------------
+# --- pure per-tick transition --------------------------------------------------------------------
 
 
 def _keep_samples(samples: tuple[Sample, ...], limit: int) -> tuple[Sample, ...]:
     """Keep at least MAX_SAMPLES recent ticks, and enough ticks to hold `limit` completions
-    (capped at MAX_EVIDENCE_TICKS) so slow requests (> ~32 s) do not starve evidence()."""
+    (capped at MAX_EVIDENCE_TICKS) so slow requests do not starve evidence()."""
     if len(samples) <= MAX_SAMPLES:
         return samples
     start = max(0, len(samples) - MAX_EVIDENCE_TICKS)
@@ -443,144 +427,110 @@ def _keep_samples(samples: tuple[Sample, ...], limit: int) -> tuple[Sample, ...]
     return samples[start:]
 
 
-def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> State:
+def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> tuple[State, bool, bool, bool]:
+    """Advance clock, ceiling release, phase timers, stall timer, and sample buffer.
+    Returns `(state, parked_tick, row_full, wire_full)`."""
     tick = _tick(obs)
     parked_tick = _is_parked(obs, tick)
-    state = replace(
-        state,
-        clock=state.clock + tick,
-        latency_s=obs.latency_s if obs.latency_s is not None else state.latency_s,
-    )
+    p50 = obs.latency_s if obs.latency_s is not None else state.latency_s
+    obs_p90 = obs.latency_p90_s if obs.latency_p90_s is not None else obs.latency_s
+    p90 = obs_p90 if obs_p90 is not None else state.latency_p90_s
+    state = replace(state, clock=state.clock + tick, latency_s=p50, latency_p90_s=p90)
     if state.ceiling is not None and state.clock - state.ceiling.met >= BP_CEILING_RELEASE_S:
-        state = replace(state, ceiling=None, seen_ceiling=replace(state.ceiling, stepped=False))
+        # Only reset move=0 / cap backoff when the window was actually pinned against the ceiling
+        # (e.g. hosted 429 wall that may have risen). Releasing a distant historical ceiling
+        # (e.g. ceiling=512 while running steadily at 128) must not re-fire a 2x/4x timeout probe.
+        next_phase = state.phase
+        if limit >= _below(_below(state.ceiling.limit)):
+            if isinstance(next_phase, Steady):
+                new_bo = min(next_phase.backoff, 2)
+                if next_phase.jitter is not None:
+                    next_phase = replace(
+                        next_phase, move=0, backoff=new_bo, waits=max(0, new_bo - 1), anchor=None
+                    )
+                else:
+                    next_phase = replace(next_phase, move=0, backoff=new_bo, waits=0, anchor=None)
+            elif isinstance(next_phase, Settling):
+                new_bo = min(next_phase.then.backoff, 2)
+                next_phase = replace(
+                    next_phase,
+                    then=replace(next_phase.then, move=0, backoff=new_bo, waits=0, anchor=None),
+                )
+        state = replace(
+            state,
+            phase=next_phase,
+            ceiling=None,
+            seen_ceiling=replace(state.ceiling, stepped=False),
+        )
+
+    wire_occ = _wire_occupancy(obs)
+    # Exact 80% check (5 * occ >= 4 * limit) avoids rounding down at small limits (1 or 2).
+    # Count peak wire occupancy on ticks that delivered work so bursty short-latency trials
+    # that finish before the tick snapshot are not misclassified as underused.
+    effective_occ = max(obs.inflight, wire_occ) if obs.successes > 0 else obs.inflight
+    row_full = 5 * effective_occ >= 4 * limit
+    wire_full = 5 * wire_occ >= 4 * limit
+
     if isinstance(state.phase, Trial):
-        # the latency at the trial's start, or the first one seen if none was known then; not a
-        # later one, which an overshooting trial inflates with its own queueing
-        latency = state.phase.latency_s or obs.latency_s or 0.0
+        lat50 = state.phase.latency_s or (obs.latency_s or 0.0)
+        lat90 = state.phase.inconclusive_latency_s or (obs_p90 or 0.0)
         if parked_tick:
-            # parked quota-sleep time is not a tick of the trial window: shift `opened` so it
-            # does not count toward settled_by()
-            phase = replace(state.phase, opened=state.phase.opened + tick, latency_s=latency)
+            phase = replace(
+                state.phase,
+                opened=state.phase.opened + tick,
+                latency_s=lat50,
+                inconclusive_latency_s=lat90,
+            )
         else:
-            phase = replace(state.phase, ticks=state.phase.ticks + 1, latency_s=latency)
+            # Track continuous underuse/input-bound starvation separately from completions so
+            # slow zero-completion or bursty input-bound ticks never wedge a Trial forever.
+            usable_trial_tick = row_full and not obs.input_bound
+            underused_s = 0.0 if usable_trial_tick else state.phase.underused_s + tick
+            phase = replace(
+                state.phase,
+                ticks=state.phase.ticks + 1,
+                latency_s=lat50,
+                inconclusive_latency_s=lat90,
+                underused_s=underused_s,
+            )
         state = replace(state, phase=phase)
+
     if isinstance(state.phase, Settling):
         age = state.clock - state.phase.since
         oldest_work_s = obs.oldest_active_s if obs.active is not None else obs.oldest_s
         draining = (
-            oldest_work_s is not None and oldest_work_s > age and age <= auto.patience_s(obs, state.latency_s)
+            oldest_work_s is not None
+            and oldest_work_s > age
+            and age <= auto.patience_s(obs, state.latency_p90_s)
         )
         if state.clock <= state.phase.until or draining:
-            return replace(state, silent_s=0.0, samples=())  # the old window is not evidence
-        state = replace(state, phase=state.phase.then)  # drained
-    if obs.active is not None:
-        silent = not parked_tick and obs.inflight >= limit and obs.successes == 0
-    else:
-        silent = obs.inflight >= limit and obs.successes == 0
+            return replace(state, silent_s=0.0, samples=()), parked_tick, row_full, wire_full
+        state = replace(state, phase=state.phase.then)
+
+    silent = (
+        (not parked_tick if obs.active is not None else True) and obs.inflight >= limit and obs.successes == 0
+    )
     state = replace(
         state,
         stall_armed=state.stall_armed or obs.successes > 0,
         silent_s=state.silent_s + tick if silent else 0.0,
     )
-    if (
-        not obs.input_bound and not parked_tick and obs.inflight >= int(limit * 0.8)
-    ):  # only a used window is evidence
-        sample = Sample(state.clock, obs.tok_s, obs.successes / tick, obs.successes)
+    if not obs.input_bound and not parked_tick and row_full:
+        clean = obs.successes if obs.clean_successes is None else obs.clean_successes
+        sample = Sample(
+            clock=state.clock,
+            tok_s=obs.tok_s,
+            rows_s=obs.successes / tick,
+            completions=obs.successes,
+            dt_s=tick,
+            metric=_obs_metric(obs),
+            clean_completions=clean,
+        )
         state = replace(state, samples=_keep_samples(state.samples + (sample,), limit))
-    return state
+    return state, parked_tick, row_full, wire_full
 
 
-Rule = Callable[[Auto, State, Obs, int], "Decision | None"]
-Condition = Callable[[Auto, State, Obs, int], bool]
-Action = Callable[[Auto, State, Obs, int], Decision]
-
-
-# --- primitives: a rule is a condition and the action taken when it holds ---------------------
-
-
-def when(condition: Condition, action: Action) -> Rule:
-    """The rule that takes `action` when `condition` holds, and otherwise makes no decision."""
-
-    def rule(auto: Auto, state: State, obs: Obs, limit: int) -> Decision | None:
-        if condition(auto, state, obs, limit):
-            return action(auto, state, obs, limit)
-        return None
-
-    condition_name = getattr(condition, "__name__", repr(condition))
-    action_name = getattr(action, "__name__", repr(action))
-    rule.__name__ = f"when({condition_name}, {action_name})"  # readable when RULES is printed
-    return rule
-
-
-def hold(reason: Reason) -> Action:
-    """Keep the window and the state."""
-
-    def action(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
-        return limit, reason, state
-
-    action.__name__ = f"hold({reason!r})"
-    return action
-
-
-def halve(reason: Reason) -> Action:
-    """Cut to half the window, through Auto.cut (bounds, and a failed trial's handling)."""
-
-    def action(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
-        return auto.cut(state, obs, limit, limit // 2, reason)
-
-    action.__name__ = f"halve({reason!r})"
-    return action
-
-
-# --- conditions -------------------------------------------------------------------------------
-
-
-def settling(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    return isinstance(state.phase, Settling)
-
-
-def overloaded(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    """Backpressure on at least `bp_frac` of this tick's outcomes."""
-    return bool(obs.backpressure) and obs.backpressure >= auto.bp_frac * (obs.backpressure + obs.successes)
-
-
-def stalled(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    patience = auto.patience_s(obs, state.latency_s)
-    if not (state.stall_armed and state.silent_s >= patience):
-        return False
-    if obs.active is not None and obs.oldest_active_s is not None:
-        return obs.oldest_active_s >= patience
-    return True
-
-
-def input_bound(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    return obs.input_bound
-
-
-def parked(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    return _is_parked(obs, _tick(obs))
-
-
-def trial_open(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    return isinstance(state.phase, Trial)
-
-
-def underused(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    """Under 80% of the window in flight (the source sets the pace)."""
-    return obs.inflight < int(limit * 0.8)
-
-
-def always(auto: Auto, state: State, obs: Obs, limit: int) -> bool:
-    return True
-
-
-# --- actions that need more than a primitive --------------------------------------------------
-
-
-def cut_for_backpressure(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
-    """Remember the window as a ceiling. At a ceiling met before, step just under it — unless
-    the previous cut already stepped below a ceiling while holding and backpressure continues
-    (capacity dropped); on fresh overload, halve."""
+def _cut_for_backpressure(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
     known = state.ceiling or state.seen_ceiling
     probing_up = isinstance(state.phase, Trial) and limit > state.phase.origin
     at_known = (
@@ -595,86 +545,174 @@ def cut_for_backpressure(auto: Auto, state: State, obs: Obs, limit: int) -> Deci
     return auto.cut(state, obs, limit, new, "cut:bp")
 
 
-def judge_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
-    """A trial holds its window until its evidence is in, then is kept or reverted."""
+def _trial_inconclusive(auto: Auto, state: State, obs: Obs, limit: int, row_full: bool) -> Decision | None:
+    """Exit continuously underused or input-bound trials cleanly instead of hanging forever
+    in hold:ack or hold:input_bound."""
+    trial = state.phase
+    if not isinstance(trial, Trial):
+        return None
+    tick = _tick(obs)
+    inconc_horizon = max(3 * tick, 2 * (trial.inconclusive_latency_s or trial.latency_s))
+    if (not row_full or obs.input_bound) and trial.underused_s >= inconc_horizon:
+        then = Steady(backoff=min(auto.MAX_BACKOFF, trial.backoff * 2), move=trial.move + 1)
+        return (
+            auto.clamp(state, trial.origin),
+            "trial:inconclusive",
+            auto.settle(state, obs, then, disarm_stall=False),
+        )
+    return None
+
+
+def _judge_trial(auto: Auto, state: State, obs: Obs, limit: int, row_full: bool) -> Decision:
     trial = state.phase
     assert isinstance(trial, Trial)
     up = limit > trial.origin
+
+    inconc = _trial_inconclusive(auto, state, obs, limit, row_full)
+    if inconc is not None:
+        return inconc
+
     reading = auto.evidence(state, limit)
     ratio = reading.ratio(trial.ref) if reading is not None else None
     settled = trial.ticks >= 3 and state.clock >= trial.settled_by()
-    gain = up and ratio is not None and ratio >= auto.improve  # a gain shows even through old readings
-    if ratio is None or not (settled or gain):  # wait for the trial window's own readings
+
+    need = auto.improve
+    if up and trial.latency_s > 0 and obs.latency_s is not None:
+        lat_ratio = obs.latency_s / trial.latency_s
+        if lat_ratio >= 1.0 + auto.EFFICIENCY_SLOPE * (trial.widen - 1.0):
+            need = max(need, auto.EFFICIENCY_IMPROVE)
+
+    clean_total = sum(x.clean_completions for x in state.samples[1:]) if len(state.samples) >= 2 else 0
+    has_clean = clean_total > 0
+    # Before settled_by(), queue latency hasn't finished climbing yet, so require the stronger
+    # EFFICIENCY_IMPROVE bar to early-keep (real ramps easily clear 1.10; noise on a flat server
+    # waits for settled_by() where lat_ratio is truthful).
+    gain = up and has_clean and ratio is not None and ratio >= max(need, auto.EFFICIENCY_IMPROVE)
+    if ratio is None or not (settled or gain):
         return limit, "hold:ack", state
-    kept = ratio >= auto.improve if up else ratio * auto.improve >= 1
-    if kept:  # a gain starts MOVES over; a kept move down tries down again, against the same anchor
+
+    if up:
+        kept = has_clean and ratio >= need
+    else:
+        min_keep = max(1.0 / auto.improve, 1.0 - (1.0 - trial.widen) * auto.DOWN_LOSS_SLOPE)
+        kept = ratio >= min_keep
+    if kept:
         steady = Steady() if up else Steady(move=trial.move, anchor=trial.ref)
         return limit, "hold:kept", replace(state, phase=steady, samples=())
     then = Steady(backoff=min(auto.MAX_BACKOFF, trial.backoff * 2), move=trial.move + 1)
     return auto.clamp(state, trial.origin), "revert", auto.settle(state, obs, then, disarm_stall=False)
 
 
-def open_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
-    """With an evidence window in, the backoff and the jitter waited out, open the next trial."""
+def _open_trial(auto: Auto, state: State, obs: Obs, limit: int, wire_full: bool) -> Decision:
     reading = auto.evidence(state, limit)
-    if reading is None or reading.nothing or state.silent_s > 0:  # nothing delivered: no basis for a trial
+    if reading is None or reading.nothing or state.silent_s > 0:
         return limit, "hold:ack", state
-    waiting = _wait_for_trial(auto, state, limit)
-    if waiting is not None:
-        return waiting
     phase = state.phase
     assert isinstance(phase, Steady)
-    factor = auto.MOVES[phase.move % len(auto.MOVES)]
+
+    if phase.waits + 1 < phase.backoff:
+        waiting = replace(phase, waits=phase.waits + 1)
+        return limit, "hold:plateau", replace(state, phase=waiting, samples=())
+
+    clean_total = sum(x.clean_completions for x in state.samples[1:])
+    can_widen = wire_full and clean_total > 0
+
+    # Check eligibility BEFORE drawing jitter so a fresh 0 draw is never discarded on hold:underused.
+    if not can_widen and (state.ceiling is not None or limit <= auto.min):
+        return limit, "hold:underused", state
+
+    jitter = phase.jitter
+    if jitter is None:
+        jitter = auto.rng.randint(0, auto.JITTER_TICKS) if phase.backoff > 1 else 0
+    if jitter > 0:
+        return limit, "hold:jitter", replace(state, phase=replace(phase, jitter=jitter - 1))
+
+    move = phase.move
+    # At an ACTIVE backpressure ceiling below _below(ceiling), skip down-moves so recovery climbs
+    # back toward the ceiling; once released (state.ceiling is None), downward exploration resumes
+    # normally so a transient historical burst never permanently traps the window high.
+    if state.ceiling is not None and limit < _below(state.ceiling.limit):
+        for _ in range(len(auto.MOVES)):
+            if auto.MOVES[move % len(auto.MOVES)] > 1:
+                break
+            move += 1
+
+    # When widening is disallowed (low wire occupancy or retry-only completions), advance past
+    # widening moves to the next downward move cleanly in the same tick.
+    if not can_widen:
+        for _ in range(len(auto.MOVES)):
+            if auto.MOVES[move % len(auto.MOVES)] < 1:
+                break
+            move += 1
+
+    factor = auto.MOVES[move % len(auto.MOVES)]
     raw = max(limit + 1, round(limit * factor)) if factor > 1 else min(limit - 1, round(limit * factor))
     new = auto.clamp(state, raw)
     seen = state.seen_ceiling
     if state.ceiling is None and seen is not None and limit <= seen.limit < new:
-        new = min(new, _above(seen.limit))  # a released ceiling: probe past it by an eighth
-    at_ceiling = state.ceiling is not None and limit >= _below(state.ceiling.limit)
-    if new == limit or (factor < 1 and at_ceiling):  # nothing to try this way: the next move
+        new = min(new, _above(seen.limit))
+    if new == limit or (factor < 1 and state.ceiling is not None):
         skipped = replace(
-            state, phase=replace(phase, waits=0, move=phase.move + 1, anchor=None, jitter=None), samples=()
+            state,
+            phase=replace(phase, waits=0, move=move + 1, anchor=None, jitter=None),
+            samples=(),
         )
-        at_floor = factor < 1 and not at_ceiling
+        at_floor = factor < 1 and state.ceiling is None
         return limit, "hold:floor" if at_floor else "hold:ceiling", skipped
+
     ref = phase.anchor if new < limit and phase.anchor is not None else reading
     trial = Trial(
         origin=limit,
         ref=ref,
         opened=state.clock,
         widen=new / limit,
-        move=phase.move,
+        move=move,
         backoff=phase.backoff,
         latency_s=state.latency_s or 0.0,
+        inconclusive_latency_s=state.latency_p90_s or state.latency_s or 0.0,
     )
     return new, "trial:up" if new > limit else "trial:down", replace(state, phase=trial, samples=())
 
 
-def _wait_for_trial(auto: Auto, state: State, limit: int) -> Decision | None:
-    """Hold while the backoff runs (hold:plateau), then, after a failed trial, for the jitter
-    drawn when the trial fell due (hold:jitter; none in slow-start: backoff 1)."""
-    phase = state.phase
-    assert isinstance(phase, Steady)
-    if phase.waits + 1 < phase.backoff:
-        waiting = replace(phase, waits=phase.waits + 1)
-        return limit, "hold:plateau", replace(state, phase=waiting, samples=())
-    jitter = phase.jitter
-    if jitter is None:  # due: draw this trial's jitter
-        jitter = auto.rng.randint(0, auto.JITTER_TICKS) if phase.backoff > 1 else 0
-    if jitter > 0:
-        return limit, "hold:jitter", replace(state, phase=replace(phase, jitter=jitter - 1))
-    return None
+def step(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
+    """Pure single-tick transition for `Auto`: flat priority order, top to bottom."""
+    state, parked_tick, row_full, wire_full = _observe(auto, state, obs, limit)
 
+    # 1. Cooldown while previous cut/revert drains.
+    if isinstance(state.phase, Settling):
+        return limit, "hold:cooldown", state
 
-# --- the rules, in priority order: the first that decides wins ---------------------------------
+    # 2. Backpressure share at or above bp_frac.
+    if obs.backpressure and obs.backpressure >= auto.bp_frac * (obs.backpressure + obs.successes):
+        return _cut_for_backpressure(auto, state, obs, limit)
 
-RULES: tuple[Rule, ...] = (
-    when(settling, hold("hold:cooldown")),
-    when(overloaded, cut_for_backpressure),
-    when(stalled, halve("cut:stall")),
-    when(input_bound, hold("hold:input_bound")),
-    when(parked, hold("hold")),
-    when(trial_open, judge_trial),
-    when(underused, hold("hold")),
-    when(always, open_trial),
-)
+    # 3. Stall: full window silent for >= p90-scaled patience (once per episode).
+    patience = auto.patience_s(obs, state.latency_p90_s)
+    if state.stall_armed and state.silent_s >= patience:
+        if obs.active is None or obs.oldest_active_s is None or obs.oldest_active_s >= patience:
+            return auto.cut(state, obs, limit, limit // 2, "cut:stall")
+
+    # 4. Expired underused trial exits before input_bound hold so backlog-induced sink waits
+    #    cannot trap an open trial indefinitely.
+    inconc = _trial_inconclusive(auto, state, obs, limit, row_full)
+    if inconc is not None:
+        return inconc
+
+    # 5. Client-side bottleneck (source/prep/sink starving admission).
+    if obs.input_bound:
+        return limit, "hold:input_bound", state
+
+    # 6. Parked tick (all admitted rows sleeping in quota/backoff waits).
+    if parked_tick:
+        return limit, "hold:parked", state
+
+    # 7. Open trial: judge once settled or on clear clean gain.
+    if isinstance(state.phase, Trial):
+        return _judge_trial(auto, state, obs, limit, row_full)
+
+    # 8. Underused row window: source/backlog sets the pace.
+    if not row_full:
+        return limit, "hold:underused", state
+
+    # 9. Steady: collect evidence, wait backoff/jitter, open next trial.
+    return _open_trial(auto, state, obs, limit, wire_full)

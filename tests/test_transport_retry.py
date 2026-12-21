@@ -415,7 +415,7 @@ def test_no_timeout_floor_below_budget(monkeypatch):
     configured limits stay in effect): a 1 s minimum would grant a full second when only
     milliseconds remain."""
     monkeypatch.setattr(transport, "RETRY_BUDGET_S", 0.05)
-    client = _Client(_Resp(429, {"retry-after": "0"}))  # zero backoff: attempts spin freely
+    client = _Client(_Resp(429, {"retry-after": "0.001"}))  # tiny positive Retry-After forces retries
     body, err = asyncio.run(
         call_endpoint(
             cast(HttpClient, client),
@@ -426,6 +426,7 @@ def test_no_timeout_floor_below_budget(monkeypatch):
         )
     )
     assert body is None
+    assert len(client.sent) >= 2  # non-vacuous: retries actually dispatched
     assert all(max(t.connect, t.read, t.write, t.pool) <= 0.05 for t in client.sent[1:])
 
 
@@ -456,9 +457,10 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
 
     def ticking_monotonic() -> float:
         nonlocal now
-        # Leaves 3 ms after attempt 0 so pre-gate and t0 checks pass, then post-gate rem crosses 1.0 s.
-        if client.posts == 1:
-            now += 0.001
+        # Once gate #2 admits the retry, each monotonic read ticks 4 ms so remaining (3 ms)
+        # crosses 0 between admission and _send()'s post-gate dispatch check.
+        if breaker.gates >= 2:
+            now += 0.004
         return now
 
     class _PacedClient:
@@ -468,8 +470,8 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
         async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
             nonlocal now
             self.posts += 1
-            now += 0.997  # leaves 3 ms of the 1.0 s budget so attempt 1 passes pre-gate check
-            return _Resp(429, {"retry-after": "0"})
+            now += 0.996  # leaves 4 ms of the 1.0 s budget; 1 ms Retry-After leaves 3 ms so gate #2 runs!
+            return _Resp(429, {"retry-after": "0.001"})
 
     client = _PacedClient()
     monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=ticking_monotonic, time=time.time))
@@ -484,7 +486,7 @@ def test_budget_expiry_between_deadline_check_and_send_does_not_fake_timeout(mon
         )
     )
     assert resp is None and fail is not None
-    assert breaker.gates == 2  # proves attempt 1 crossed pre-gate line 261 and reached post-gate guard
+    assert breaker.gates == 2  # proves attempt 1 crossed pre-gate check and reached post-gate guard
     assert fail.kind == "http 429" and error_class(fail.message) == "http 429"
     assert client.posts == 1
     assert breaker.consecutive == 0  # no phantom breaker failure
@@ -556,7 +558,7 @@ def test_retry_send_always_receives_positive_timeout_under_clock_jitter():
                 if isinstance(timeouts, Timeouts):
                     self.retry_timeouts.append(timeouts)
                 now += ticks[min(idx, 4)][2]
-                return _Resp(429, {"retry-after": "0"})
+                return _Resp(429, {"retry-after": "0.0001"})
 
         client = _Paced429Client()
         breaker = _SlowGate()
@@ -611,7 +613,7 @@ def test_breaker_open_time_credited_back_to_budget(monkeypatch):
         timeouts = Timeouts()
 
         def __init__(self):
-            self.resps = [_OkJson(429, {"retry-after": "0"}), _OkJson(200)]
+            self.resps = [_OkJson(429, {"retry-after": "0.001"}), _OkJson(200)]
 
         async def post(self, url, form=None, json=None, timeouts="absent", headers=None):
             return self.resps.pop(0)
@@ -876,8 +878,88 @@ def test_classify_keeps_the_server_message_and_parses_retry_after():
     assert classify(400, None, "x" * 1000).error == "http 400: " + "x" * 300
     assert classify(429, "7").retry_after == 7.0
     garbled = classify(429, "not a date")
-    assert garbled.retry_after is None  # the wait falls back to jittered backoff...
-    assert not garbled.pressure  # ...but a quota header, even unparseable, is not saturation
+    assert garbled.retry_after is None
+    assert garbled.pressure  # unparseable Retry-After falls back to saturation pressure + backoff
+    zero_ra = classify(429, "0")
+    assert zero_ra.retry_after is None and zero_ra.pressure  # Retry-After: 0 does not spin unpressured
+    for code in (501, 505):
+        out = classify(code, None, "unsupported")
+        assert (out.retry, out.pressure, out.breaker_fail) == (False, False, False)
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["0", "not a date", "", "Wed, 21 Oct 2015 07:28:00 GMT"],
+    ids=["zero", "malformed", "empty", "past-date"],
+)
+def test_429_non_positive_or_invalid_retry_after_triggers_pressure_and_backoff(monkeypatch, header):
+    """End-to-end: 429 with zero, malformed, empty, or past-date Retry-After uses jittered
+    exponential backoff (not zero-delay spinning) and emits one pressure signal per row."""
+    waits: list[float] = []
+
+    async def record_sleep(self, seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(Breaker, "sleep", record_sleep)
+    monkeypatch.setattr(
+        transport, "next_wait", lambda delay, ra=None: (0.25 if ra is None else ra, delay * 2)
+    )
+    client = _Client(_Resp(429, {"retry-after": header}))
+    observed = _Observed()
+    resp, fail = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            observed,
+            budget_s=10.0,
+        )
+    )
+    assert resp is None and fail is not None and fail.kind == "http 429"
+    assert client.posts == 5
+    assert waits == [0.25, 0.25, 0.25, 0.25]  # exponential backoff path, never 0s spin
+    assert observed.pressure == 1  # deduplicated once per row
+    assert sum(a.retry for a in observed) == 4
+
+
+def test_backoff_oversleep_exhausting_budget_exits_cleanly_without_phantom_retry(monkeypatch):
+    """If actual backoff sleep overshoots `remaining`, the row exits on the prior error with
+    zero extra POSTs, zero phantom retry telemetry, and zero extra breaker failures."""
+    import types
+
+    now = 0.0
+
+    class _OversleepBreaker(Breaker):
+        async def sleep(self, seconds: float) -> None:
+            nonlocal now
+            now += 2.0  # oversleeps past 1.0 s budget!
+
+    class _Client503:
+        timeouts = Timeouts()
+        posts = 0
+
+        async def post(self, *a, **kw):
+            self.posts += 1
+            return _Resp(503)
+
+    monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
+    monkeypatch.setattr(transport, "next_wait", lambda delay, ra=None: (0.1, delay * 2))
+    breaker = _OversleepBreaker(threshold=8)
+    client = _Client503()
+    observed = _Observed()
+    resp, fail = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            breaker,
+            observed,
+            budget_s=1.0,
+        )
+    )
+    assert resp is None and fail is not None and fail.kind == "http 503"
+    assert client.posts == 1 and sum(a.retry for a in observed) == 0 and breaker.consecutive == 1
 
 
 def test_transport_failure_is_pressure_and_a_breaker_event():
@@ -1030,10 +1112,10 @@ def test_call_endpoint_never_sleeps_without_buying_a_retry(budget, steps):
 )
 def test_classify_rules_hold_for_every_status(status, retry_after, text):
     out = classify(status, retry_after, text)
-    poison = status < 500 and status not in (408, 429)
-    assert out.retry is not poison  # 3xx/4xx (except 408/429) never retry; 408/429/5xx always do
-    assert out.breaker_fail is (status >= 500 or status == 408)
-    if status >= 500 or status == 408:
+    poison = (status < 500 and status not in (408, 429)) or status in (501, 505)
+    assert out.retry is not poison  # 3xx/4xx (except 408/429) and 501/505 never retry
+    assert out.breaker_fail is ((status >= 500 and status not in (501, 505)) or status == 408)
+    if (status >= 500 and status not in (501, 505)) or status == 408:
         assert out.pressure
     assert str(status) in out.error and len(out.error) <= 400  # the server's text is capped
 

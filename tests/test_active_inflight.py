@@ -110,7 +110,7 @@ def test_parked_rows_hold_without_stall_cut_samples_or_pause(monkeypatch):
     )
     for _ in range(12):
         limit = ctrl.decide(parked, limit)
-        assert (limit, ctrl.last_reason) == (8, "hold")
+        assert (limit, ctrl.last_reason) == (8, "hold:parked")
     after = ctrl.state
     assert paused == []
     after_phase = after.phase
@@ -148,7 +148,7 @@ def test_parked_rows_do_not_advance_or_judge_an_open_trial(monkeypatch):
     for _ in range(10):
         limit = ctrl.decide(parked, limit)
         phase = ctrl.state.phase
-        assert (limit, ctrl.last_reason) == (16, "hold")
+        assert (limit, ctrl.last_reason) == (16, "hold:parked")
         assert isinstance(phase, Trial)
         assert phase.ticks == 0
         assert ctrl.state.clock - phase.opened == elapsed
@@ -167,18 +167,18 @@ def test_parked_rows_do_not_advance_or_judge_an_open_trial(monkeypatch):
 
 
 def test_fast_endpoint_completions_before_tick_are_not_parked():
-    """active == 0 with successes > 0 delivered real completions: samples record and trials
-    advance normally."""
+    """active == 0 with peak_active == limit and successes > 0 delivered real completions:
+    samples record and trials advance normally."""
     ctrl = Auto(initial=8, min_limit=2, max_limit=32, seed=0)
     limit = 8
-    fast = healthy(8, active=0, successes=3, tok_s=400.0)
+    fast = healthy(8, active=0, peak_active=8, successes=4, tok_s=400.0)
     for _ in range(2):
         limit = ctrl.decide(fast, limit)
         assert (limit, ctrl.last_reason) == (8, "hold:ack")
     assert len(ctrl.state.samples) == 2 and ctrl.state.stall_armed
-    limit = ctrl.decide(healthy(8, active=0, successes=4, tok_s=400.0), limit)
+    limit = ctrl.decide(healthy(8, active=0, peak_active=8, successes=4, tok_s=400.0), limit)
     assert (limit, ctrl.last_reason) == (16, "trial:up")
-    limit = ctrl.decide(healthy(limit, active=0, successes=4, tok_s=400.0), limit)
+    limit = ctrl.decide(healthy(limit, active=0, peak_active=16, successes=4, tok_s=400.0), limit)
     assert ctrl.last_reason == "hold:ack"
     phase = ctrl.state.phase
     assert isinstance(phase, Trial) and phase.ticks == 1
@@ -236,7 +236,7 @@ def test_brief_active_retries_do_not_contaminate_trial_evidence():
     )
     for _ in range(10):
         limit = ctrl.decide(retry, limit)
-        assert (limit, ctrl.last_reason) == (8, "hold")
+        assert (limit, ctrl.last_reason) == (8, "hold:parked")
     assert ctrl.state.samples == before_samples
     limit = ctrl.decide(healthy(8, active=8, tok_s=800.0), limit)
     assert (limit, ctrl.last_reason) == (16, "trial:up")
@@ -277,7 +277,7 @@ def test_brief_active_retries_do_not_advance_or_settle_an_open_trial():
     for _ in range(10):
         limit = ctrl.decide(retry, limit)
         phase = ctrl.state.phase
-        assert (limit, ctrl.last_reason) == (16, "hold")
+        assert (limit, ctrl.last_reason) == (16, "hold:parked")
         assert isinstance(phase, Trial)
         assert phase.ticks == 0
         assert ctrl.state.clock - phase.opened == elapsed
@@ -346,7 +346,7 @@ def test_partial_active_trial_retains_genuine_zero_ticks(second_oldest_s, active
     # 0 completions (even with oldest_active_s=1.999 and active_retries=1) and is NOT parked.
     # After dropping sample 0, mean is (0 + 220)/2 = 110 -> reverts to 2.
     first_obs = (
-        Obs(inflight=3, active=0, oldest_active_s=None, successes=2, tok_s=200.0, latency_s=0.2)
+        Obs(inflight=4, active=0, oldest_active_s=None, successes=2, tok_s=200.0, latency_s=0.2)
         if second_oldest_s < 2.0
         else Obs(inflight=4, active=2, oldest_active_s=0.1, successes=2, tok_s=200.0, latency_s=0.2)
     )
@@ -361,7 +361,7 @@ def test_partial_active_trial_retains_genuine_zero_ticks(second_oldest_s, active
             tok_s=0.0,
             latency_s=0.2,
         ),
-        Obs(inflight=4, active=2, oldest_active_s=0.1, successes=2, tok_s=220.0, latency_s=0.2),
+        Obs(inflight=4, active=2, oldest_active_s=0.1, successes=4, tok_s=220.0, latency_s=0.2),
     ]
     reasons = []
     for obs in ticks:
@@ -390,7 +390,7 @@ def test_settling_drain_uses_oldest_active_when_tracked():
         assert (new, ctrl.last_reason) == (32, "hold:cooldown")
     # clock=10, age=6: until has passed; oldest_active_s is None, so stale oldest_s is ignored
     new = ctrl.decide(cooldown, 32)
-    assert (new, ctrl.last_reason) == (32, "hold")
+    assert (new, ctrl.last_reason) == (32, "hold:parked")
     assert isinstance(ctrl.state.phase, Steady)
 
     ctrl = _cut_auto()
@@ -532,9 +532,10 @@ def test_paced_429_retry_after_sleeps_are_not_stall_cut(monkeypatch):
                 await asyncio.sleep(0.05)
                 await client.limiter._tick()
                 assert client.limiter.active == 0 and client.limiter.oldest_active_s is None
+            # Tick 0 was the warmup completion; the 4 gated sleep ticks must ALL report hold:parked!
             reasons = [t["reason"] for t in client.limiter.ticks]
             assert "cut:stall" not in reasons
-            assert set(reasons) <= {"hold", "hold:ack"}
+            assert reasons[1:] == ["hold:parked"] * 4, reasons
             assert all(t["limit"] == 4 for t in client.limiter.ticks)
             release_sleep.set()
             results = await asyncio.gather(*rows)

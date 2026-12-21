@@ -141,8 +141,13 @@ AGENT_ENV_VARS = (
 )
 
 
+_AGENT_FALSY = frozenset({"0", "false", "no", "off"})
+
+
 def agent_mode() -> bool:
-    return any((os.environ.get(v) or "").strip() for v in AGENT_ENV_VARS)
+    return any(
+        (val := (os.environ.get(v) or "").strip()) and val.lower() not in _AGENT_FALSY for v in AGENT_ENV_VARS
+    )
 
 
 def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:

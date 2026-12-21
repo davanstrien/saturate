@@ -500,33 +500,36 @@ def test_sticky_token_fix_clears_when_tokenless_completions_arrive():
     assert ctrl.seen[3].tok_s is None
     assert ctrl.seen[4].tok_s == 0.0
 
-    # Re-entering AdaptiveLimiter resets _reports_tokens (ticked case) as well as pending
+    # Re-entering AdaptiveLimiter resets token reporting (ticked case) as well as pending
     # _counts and _last_tokens (unticked exit case) so a second run starts completely clean.
     async def check_reenter():
         lim1 = AdaptiveLimiter(window=cast(Fixed, _Recorder()))
         async with lim1:
             lim1.observe(Attempt(ok=True, tokens=50, tokens_reported=True))
             await lim1._tick()
-            assert lim1._reports_tokens is True
+            assert cast(Any, lim1.controller).seen[-1].tok_metric == "completion"
         async with lim1:
-            assert lim1._reports_tokens is False
             async with lim1.slot():
                 await lim1._tick()
             obs1 = cast(Any, lim1.controller).seen[-1]
-            assert obs1.tok_s is None and obs1.successes == 0
+            assert obs1.tok_s is None and obs1.tok_metric == "rows" and obs1.successes == 0
 
         lim2 = AdaptiveLimiter(window=cast(Fixed, _Recorder()))
         async with lim2:
-            lim2.observe(Attempt(ok=True, tokens=50, tokens_reported=True))
-            # Exit WITHOUT ticking: pending counts and token delta must not leak into run 2.
+            lim2.observe(Attempt(ok=True, tokens=50, latency_s=50.0, tokens_reported=True))
+            lim2.note_source_wait(5.0)
+            lim2.note_prep(5.0)
+            # Exit WITHOUT ticking: pending counts, waits, latencies and token delta must not leak into run 2.
         async with lim2:
-            assert lim2._reports_tokens is False
             assert lim2._last_tokens == lim2.tokens_total == 50
+            assert lim2._prep_n == 0 and lim2._source_n == 0 and not lim2._latencies
+            assert all(v == 0.0 for v in lim2._wait.values())
             async with lim2.slot():
                 await lim2._tick()
             obs2 = cast(Any, lim2.controller).seen[-1]
-            assert obs2.tok_s is None and obs2.successes == 0
-            assert lim2.ticks[-1]["tok_s"] == 0.0
+            assert obs2.tok_s is None and obs2.tok_metric == "rows" and obs2.successes == 0
+            assert obs2.latency_s is None and obs2.latency_p90_s is None and not obs2.input_bound
+            assert lim2.ticks[-1]["tok_s"] is None and lim2.ticks[-1]["bound_by"] == "engine"
 
     asyncio.run(check_reenter())
 

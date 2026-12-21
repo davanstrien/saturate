@@ -532,6 +532,7 @@ class Attempt:
     tokens_reported: bool | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    retried: bool = False  # True when this completion followed at least one retry/probe attempt
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -763,6 +764,7 @@ async def call_endpoint(
                         tokens_reported=reported,
                         prompt_tokens=prompt_tok,
                         completion_tokens=comp_tok,
+                        retried=attempt_is_retry,
                     )
                 )
                 return result, None

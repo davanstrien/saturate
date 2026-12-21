@@ -139,27 +139,31 @@ controller tick (~2 s), rewritten periodically and once more on normal exit.
 | key | meaning |
 |---|---|
 | `t` | seconds since run start |
-| `limit` | window limit this tick |
-| `inflight` | admitted requests in flight |
+| `dt_s` | actual elapsed seconds since the previous tick |
+| `limit` / `next_limit` | window limit before / after this tick's controller decision |
+| `inflight` / `active` | admitted rows in flight / on-wire POSTs (`null` when untracked) |
+| `breaker_open` | `true` while the circuit breaker paused controller updates this tick |
 | `bp` | backpressure events this tick (saturation-shaped 429 without `Retry-After`, 408, timeout, 5xx) |
 | `ok` | requests that succeeded this tick (saturation failures surface in `bp`; poison 3xx/4xx and paced `Retry-After` 429s appear in `error_counts` / `read_errors()`) |
 | `retries` | retry attempts started this tick (`bp` counts each row once; this counts every resend) |
 | `input_bound` | `true` when `bound_by` is `source`, `prep`, or `sink` with `inflight < 0.5 * limit` |
-| `tok_s` | delivered tokens/sec this tick |
-| `reason` | controller decision (`hold`, `trial:up`, `trial:down`, `revert`, `cut:*`, `hold:*`; unknown values are not errors — treat as hold) |
+| `tok_s` | delivered tokens/sec this tick (`null` when responses report no token usage) |
+| `reason` | controller decision (`hold`, `trial:up`, `trial:down`, `trial:inconclusive`, `revert`, `cut:*`, `hold:*`; unknown values are not errors — treat as hold) |
 | `latency_s` | p50 duration of recent successful attempts alone (`null` before first success) |
 | `bound_by` | bottleneck verdict (`engine`, `source`, `prep`, `sink`, `loop`, or `null`) |
 | `source_s` / `prep_s` | seconds in source iterator / `to_request` (`prep_s` summed across prepare workers) |
+| `source_n` | rows read from the source iterator this tick |
 | `sink_s` | seconds new rows waited for backlog room because the writer was behind |
 | `prep_n` / `prep_workers` | `to_request` calls measured this tick / worker threads (`0` = event loop) |
 | `loop_lag_s` | seconds the event loop was blocked this tick (tick-period overrun or on-loop `parse`) |
 
 ## 7. Agent stdout / stderr
 
-When any variable in `saturate.AGENT_ENV_VARS` is non-empty after stripping (e.g. `AI_AGENT`,
-`AGENT`, `CLAUDECODE`, `CODEX_SANDBOX`, `CODEX_CI`, `CURSOR_AGENT`), **stdout emits exactly one
-line**: the run's `Stats` JSON (unless the caller attaches a logging handler to stdout). Human
-logs and hints go to stderr via the `saturate` logger.
+When any variable in `saturate.AGENT_ENV_VARS` is set to a non-empty, non-falsy value after
+stripping (values `"0"`, `"false"`, `"no"`, `"off"`, case-insensitive, count as disabled; e.g.
+`AI_AGENT`, `AGENT`, `CLAUDECODE`, `CODEX_SANDBOX`, `CODEX_CI`, `CURSOR_AGENT`), **stdout emits
+exactly one line**: the run's `Stats` JSON (unless the caller attaches a logging handler to
+stdout). Human logs and hints go to stderr via the `saturate` logger.
 
 `Stats` keys: `rows_total`, `rows_done_prior`, `rows_errored_prior`, `rows_processed`,
 `rows_failed`, `rows_deduped`, `prompt_tokens`, `completion_tokens`, `elapsed_s`, `final_limit`,

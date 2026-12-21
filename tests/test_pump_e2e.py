@@ -33,8 +33,12 @@ from saturate.transport import Breaker
 
 TELEMETRY_KEYS = {
     "t",
+    "dt_s",
     "limit",
+    "next_limit",
     "inflight",
+    "active",
+    "breaker_open",
     "bp",
     "ok",
     "retries",
@@ -44,6 +48,7 @@ TELEMETRY_KEYS = {
     "latency_s",
     "bound_by",
     "source_s",
+    "source_n",
     "prep_s",
     "sink_s",
     "prep_n",
@@ -167,6 +172,9 @@ def test_pump_happy_path(stub, tmp_path):
     assert all(TELEMETRY_KEYS <= t.keys() for t in ticks)  # frozen keys; additive keys allowed
     assert stub.get_paths == [] and stub.probes == 0  # zero startup/metrics GETs or probes sent
     assert stats.final_limit > 4  # blind Auto widened cleanly from initial=4
+    assert all(t["dt_s"] > 0 and t["active"] is not None and t["breaker_open"] is False for t in ticks)
+    assert all(ticks[i]["next_limit"] == ticks[i + 1]["limit"] for i in range(len(ticks) - 1))
+    assert sum(t["source_n"] for t in ticks) > 0
 
 
 def test_pump_resume_is_exact(stub, tmp_path):
@@ -521,7 +529,11 @@ def test_agent_mode_detects_standard_and_harness_env_vars(monkeypatch):
 
     monkeypatch.setenv("AI_AGENT", "   ")
     assert not saturate.agent_mode()
+    for falsy in ("0", "false", "FALSE", "no", "off", " Off "):
+        monkeypatch.setenv("AGENT", falsy)
+        assert not saturate.agent_mode(), falsy
     monkeypatch.delenv("AI_AGENT", raising=False)
+    monkeypatch.delenv("AGENT", raising=False)
 
     for var in saturate.AGENT_ENV_VARS:
         monkeypatch.setenv(var, "1")

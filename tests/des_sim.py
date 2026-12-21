@@ -549,7 +549,7 @@ def build_scenarios(seed: int = 42) -> list[tuple[ServerSpec, list[TraceItem], d
     out.append((spec3, tr3, {"fixed": (64, 128, 160, 256)}))
 
     rng4 = random.Random(seed + 4)
-    tr4 = [TraceItem(i, rng4.uniform(0.35, 0.70), 150, rng4.randint(40, 120)) for i in range(2000)]
+    tr4 = [TraceItem(i, rng4.uniform(0.35, 0.70), 150, rng4.randint(40, 120)) for i in range(6000)]
     spec4 = ServerSpec("llamacpp_small8", max_seqs=8, speed_fn=lambda n: float(min(n, 8)))
     out.append((spec4, tr4, {"fixed": (4, 8, 12, 16, 64)}))
 

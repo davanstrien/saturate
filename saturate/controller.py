@@ -261,16 +261,16 @@ class Auto:
     """Knee-seeking hill-climbing concurrency controller.
 
     Measures dt-weighted throughput (completion tok/s -> prompt tok/s -> rows/s), tries
-    multiplicative moves from `MOVES` (`2.0, 0.5, 4.0, 0.75, 1.5, 1.25, 0.875`), gates widening
+    multiplicative moves from `MOVES` (`2.0, 4.0, 0.5, 0.75, 1.5, 1.25, 0.875`), gates widening
     on wire occupancy, clean completions, and latency efficiency (requiring a stronger gain when
     widening inflates latency nearly linearly), and cuts on backpressure or p90-scaled stalls.
     """
 
-    MOVES: tuple[float, ...] = (2.0, 0.5, 4.0, 0.75, 1.5, 1.25, 0.875)
+    MOVES: tuple[float, ...] = (2.0, 4.0, 0.5, 0.75, 1.5, 1.25, 0.875)
     MAX_BACKOFF = 32
     JITTER_TICKS = 4
-    EFFICIENCY_SLOPE = 0.90  # excess-latency slope threshold (1.0 + 0.90 * (widen - 1.0))
-    EFFICIENCY_IMPROVE = 1.12  # gain bar when widening inflates latency nearly 1:1 (pure queueing)
+    EFFICIENCY_SLOPE = 0.85  # excess-latency slope threshold (1.0 + 0.85 * (widen - 1.0))
+    EFFICIENCY_IMPROVE = 1.10  # gain bar when widening inflates latency nearly 1:1 (pure queueing)
     DOWN_LOSS_SLOPE = 0.25  # max throughput loss per unit of window trimmed (guards small trims)
     DEFAULT_INITIAL = 64
 

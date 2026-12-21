@@ -543,7 +543,7 @@ def test_a_trial_without_gain_is_reverted_only_once_settled():
 
 
 def test_reverts_back_off_and_walk_through_moves():
-    """Each revert moves on to the next factor of MOVES (2.0, 0.5, 4.0, 0.75, 1.5, 1.25, 0.875)
+    """Each revert moves on to the next factor of MOVES (2.0, 4.0, 0.5, 0.75, 1.5, 1.25, 0.875)
     and doubles the evidence windows waited before the next trial (1, 2, 4 ... capped at 32)."""
     ctrl = Auto(initial=16)
     limit, trials, plateaus, waited = 16, [], [], 0
@@ -558,7 +558,7 @@ def test_reverts_back_off_and_walk_through_moves():
         limit = new
         if len(trials) == 8:
             break
-    assert trials == [32, 8, 64, 12, 24, 20, 14, 32], trials
+    assert trials == [32, 64, 8, 12, 24, 20, 14, 32], trials
     assert plateaus == [0, 1, 3, 7, 15, 31, 31, 31], plateaus  # backoff - 1 windows each
     assert limit == 32  # the last trial is still open
 
@@ -583,13 +583,12 @@ def test_a_cut_during_a_trial_goes_no_higher_than_its_origin():
     assert (origin, trial) == (32, 64)
     traj, reasons = drive(ctrl, trial, [healthy(trial, successes=0, tok_s=0.0, latency_s=1.0)] * 3)
     assert traj[-1] == 32 and reasons[-1] == "cut:stall", (traj, reasons)
-    _, after, _, seen = climb_until(ctrl, 32, "trial:down", flat, latency_s=1.0)
+    _, after, _, seen = climb_until(ctrl, 32, "trial:up", flat, latency_s=1.0)
     assert "revert" not in seen and seen.count("hold:plateau") == 1, seen
-    assert after == 16, after  # x0.5, the move after the failed x2
+    assert after == 128, after  # x4, the move after the failed x2
 
     ctrl = Auto(initial=16, max_limit=1024)
-    climb_until(ctrl, 16, "revert", knee(16), latency_s=1.0)  # x2 reverted -> move 1 (x0.5)
-    climb_until(ctrl, 16, "revert", knee(16), latency_s=1.0)  # x0.5 reverted -> move 2 (x4)
+    climb_until(ctrl, 16, "revert", knee(16), latency_s=1.0)  # x2 reverted -> move 1 (x4)
     origin, trial, _, _ = climb_until(ctrl, 16, "trial:up", knee(16), latency_s=1.0)
     assert (origin, trial) == (16, 64)
     new = ctrl.decide(healthy(trial, backpressure=50, successes=50, latency_s=1.0), trial)
@@ -1263,14 +1262,14 @@ def test_wire_occupancy_and_clean_completions_gate_widening_and_judgment():
     _, r_flat = drive(c_flat, 32, [healthy(32, tok_s=1080.0, latency_s=1.0)] * 4)
     assert "hold:kept" in r_flat, r_flat
 
-    #     +8% gain at ~2x latency (1.0 s -> 1.95 s >= 1.90 s) -> REVERTED (needs >= 1.12)
+    #     +8% gain at ~2x latency (1.0 s -> 1.95 s >= 1.85 s) -> REVERTED (needs >= 1.10)
     c_queue = Auto(initial=16, max_limit=64, seed=0)
     lim = open_trial(c_queue, 16, healthy(16, tok_s=1000.0, latency_s=1.0))
     assert lim == 32
     t_q, r_q = drive(c_queue, 32, [healthy(32, tok_s=1080.0, latency_s=1.95)] * 6)
     assert "revert" in r_q and t_q[-1] == 16, (t_q, r_q)
 
-    #     +15% gain at ~2x latency -> KEPT (>= 1.12)
+    #     +15% gain at ~2x latency -> KEPT (>= 1.10)
     c_big = Auto(initial=16, max_limit=64, seed=0)
     lim = open_trial(c_big, 16, healthy(16, tok_s=1000.0, latency_s=1.0))
     _, r_big = drive(c_big, 32, [healthy(32, tok_s=1150.0, latency_s=1.95)] * 4)

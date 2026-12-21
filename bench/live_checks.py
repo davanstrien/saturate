@@ -78,7 +78,7 @@ def written(output: str) -> dict:
 
     from saturate import read_errors
 
-    ids, errors, empty = [], 0, 0
+    ids, empty = [], 0
     for path in sorted(glob.glob(f"{output}/part-*.parquet")):
         table = pq.read_table(path).to_pylist()
         ids += [r["id"] for r in table]

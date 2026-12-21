@@ -46,6 +46,7 @@ from .file_sink import (
 )
 from .schema import (
     cast_columns,
+    check_dynamic_python_values,
     check_non_nullable,
     check_python_materializable,
     check_storable,
@@ -1197,6 +1198,7 @@ class ParquetSink:
             if self._declared is None:
                 if not self._seeded:
                     self._seed_schema()
+                check_dynamic_python_values(payload)
                 row = pa.array([payload])  # one serialisation: types + exact Arrow .nbytes
                 stored = self._stored_types(row)
                 self._widen_buffer(stored)
@@ -1258,6 +1260,7 @@ class ParquetSink:
             if rec.get("error") is not None:
                 continue
             try:
+                check_dynamic_python_values(rec)
                 stored = self._stored_types(pa.array([rec]))
                 buf_schema = (
                     stored if buf_schema is None else self._unify_dynamic_schemas([buf_schema, stored])
@@ -1299,6 +1302,7 @@ class ParquetSink:
                         self._seed_schema()
                     row: pa.StructArray | None = None
                     try:
+                        check_dynamic_python_values(stored_rec)
                         row = pa.array([stored_rec])
                         self._buf_schema = self._widen_buffer(self._stored_types(row))
                     except UNSTORABLE:
@@ -1769,6 +1773,7 @@ class ParquetSink:
         demoted: list[tuple[int, str, str]] = []
         for rec, buf_idx in zip(successes, buf_indices, strict=True):
             try:
+                check_dynamic_python_values(rec)
                 t = self._drop_untyped(self._conform(pa.Table.from_pylist([rec])))
                 check_python_materializable(t)
                 running = t.schema if running is None else self._unify_dynamic_schemas([running, t.schema])
@@ -1782,12 +1787,27 @@ class ParquetSink:
         if not surviving:
             return None, demoted
         surviving_recs = [successes[i] for i, t in enumerate(tables) if t is not None]
-        try:
-            rebuilt = self._conform(self._batch(surviving_recs))
-            check_python_materializable(rebuilt)
-            return rebuilt, demoted
-        except UNSTORABLE:
-            return pa.concat_tables(surviving, promote_options="permissive"), demoted
+        fallback_table = pa.concat_tables(surviving, promote_options="permissive")
+        # Rebuild surviving columns individually when compatible so untyped values ([None, None],
+        # []) are preserved whenever a sibling establishes THAT column's type, even if an unrelated
+        # column requires the concat_tables fallback (e.g. [] + "x" or mixed pa.Scalar/Python).
+        cols: list[pa.Array | pa.ChunkedArray] = []
+        fields: list[pa.Field] = []
+        for i, f in enumerate(fallback_table.schema):
+            try:
+                col_tbl = self._conform(
+                    pa.Table.from_pylist([{f.name: r.get(f.name)} for r in surviving_recs])
+                )
+                if col_tbl.schema.field(0).type == f.type:
+                    check_python_materializable(col_tbl)
+                    cols.append(col_tbl.column(0))
+                    fields.append(f)
+                    continue
+            except UNSTORABLE:
+                pass
+            cols.append(fallback_table.column(i))
+            fields.append(f)
+        return pa.Table.from_arrays(cols, schema=pa.schema(fields)), demoted
 
     def _cast_to_shared_types(
         self,

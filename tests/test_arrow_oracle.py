@@ -659,7 +659,7 @@ _DYNAMIC_PLAN = st.builds(
     seed=st.integers(min_value=0, max_value=2**31 - 1),
     n_initial=st.integers(min_value=1, max_value=3),
     n_later=st.integers(min_value=1, max_value=3),
-    flush_every=st.sampled_from([64, 128]),
+    flush_every=st.sampled_from([2, 4, 64]),
     flush_bytes=st.sampled_from([None, 1_000_000]),
 )
 
@@ -1244,6 +1244,50 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
     assert set(dict(read_errors(out4))) == {"bad1", "bad2"}
     assert s4.rows_demoted == 2
 
+    # (5) Intra-row mixed str/bytes (including invalid UTF-8 bytes!) and non-str dict keys are
+    #     rejected by BOTH probe() and direct append() so Arrow cannot silently coerce or write
+    #     an unreadable Parquet part.
+    out5 = tmp_path / "intra_row_mixed"
+    s5 = ParquetSink(out5, flush_every=10)
+    bad_rows = [
+        {"id": "mix-list-1", "a": [b"x", "y"]},
+        {"id": "mix-list-2", "a": ["x", b"y"]},
+        {"id": "mix-utf8", "d": {"a": ["✓", b"blob\x00\xff", "hello"]}},
+        {"id": "mix-structs", "items": [{"x": "s"}, {"x": b"b"}]},
+        {"id": "bad-key", "d": {"a": 1, b"b": 2}},
+    ]
+    for br in bad_rows:
+        with pytest.raises((TypeError, ValueError)):
+            s5.probe(br)
+        s5.append(br)
+    s5.append({"id": "ok-clean", "a": ["clean"]})
+    s5.flush()
+    assert dict(read_output(out5)) == {"ok-clean": {"a": ["clean"]}}
+    assert set(dict(read_errors(out5))) == {r["id"] for r in bad_rows}
+
+    # (6) Per-column salvage rebuild: an unrelated [] + "x" clash in column `b` does NOT wipe
+    #     preserved [None, None] values in column `a`!
+    out6 = tmp_path / "per_col_salvage"
+    s6 = ParquetSink(out6, flush_every=10)
+    s6.append({"id": "seed", "blob": b"init"})
+    s6.flush()
+    s6.append({"id": "r1", "blob": b"a", "a": [None, None], "b": []})
+    s6.append({"id": "bad", "blob": "not-bytes", "a": [9], "b": "z"})
+    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x"})
+    s6.flush()
+    got6 = dict(read_output(out6))
+    assert got6["r1"]["a"] == [None, None] and got6["r2"]["a"] == [1]
+    assert got6["r1"]["b"] is None and got6["r2"]["b"] == "x"
+    assert "bad" in dict(read_errors(out6))
+
+    # (7) types_compatible rejects mismatched map keys_sorted consistently with fit().
+    from saturate.schema import types_compatible
+
+    m_sorted = pa.map_(pa.string(), pa.int64(), keys_sorted=True)
+    m_unsorted = pa.map_(pa.string(), pa.int64(), keys_sorted=False)
+    assert not types_compatible(m_sorted, m_unsorted)
+    assert types_compatible(m_sorted, m_sorted)
+
 
 # ---------------------------------------------------------------------------
 # bench/live_checks.py::written() contract test
@@ -1270,8 +1314,10 @@ def test_live_checks_written_matches_real_parquet_sink_output(tmp_path: Path) ->
     sink.append({"id": "ok-3", "reply": None, "error": None})
     sink.append({"id": "err-1", "error": "http 500: boom"})
     sink.append({"id": "err-2", "error": ""})
+    # Also write a healed row (failed earlier, later succeeded) so unresolved_only=False is tested.
+    sink.append({"id": "ok-1", "error": "transient failure before retry"})
     sink.flush()
-    # The success part holds only successes; the error sidecar retains the failure records.
+    # The success part holds only successes; the error sidecar retains all 3 failure records.
     assert len(list(out.glob("part-*.parquet"))) >= 1
     assert list((out / ERRORS_DIR).glob("err-*.jsonl"))
     assert dict(read_output(out)) == {
@@ -1284,6 +1330,6 @@ def test_live_checks_written_matches_real_parquet_sink_output(tmp_path: Path) ->
     assert result == {
         "rows": 3,
         "distinct_ids": 3,
-        "error_rows": 2,
+        "error_rows": 3,
         "empty_replies": 2,
     }

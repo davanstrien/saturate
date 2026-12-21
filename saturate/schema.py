@@ -450,49 +450,39 @@ def types_compatible(left: pa.DataType, right: pa.DataType) -> bool:
     return same_kind(left, right) or same_kind(right, left)
 
 
-def _check_text_bytes_value(value: object, path: str) -> None:
+def _check_text_bytes_value(value: object, path: str, seen: dict[str, str]) -> None:
     """Reject Python containers that PyArrow C++ inference would silently corrupt across kinds:
-    non-str dict keys (dropped), mixed str/bytes inside one sequence (silently encoded/decoded,
-    potentially writing invalid UTF-8 into a string column), or mixed str/bytes in the same
-    field across a list of dicts."""
-    if isinstance(value, dict):
+    non-str dict keys (dropped), or str mixed with bytes-like values (`bytes`/`bytearray`/
+    `memoryview`) at the same structural path at any nesting depth."""
+    if isinstance(value, str):
+        kind = "str"
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        kind = "bytes"
+    elif isinstance(value, dict):
         for k, v in value.items():
             if not isinstance(k, str):
                 raise TypeError(f"{path}: non-string dict key {k!r} cannot be stored in a struct")
-            _check_text_bytes_value(v, f"{path}.{k}" if path else k)
+            _check_text_bytes_value(v, f"{path}.{k}" if path else k, seen)
         return
-    if isinstance(value, (list, tuple)):
-        saw_str = False
-        saw_bytes = False
-        field_kinds: dict[str, tuple[bool, bool]] = {}
+    elif isinstance(value, (list, tuple)):
+        elem_path = f"{path}[]"
         for item in value:
-            if isinstance(item, str):
-                saw_str = True
-            elif isinstance(item, (bytes, bytearray)):
-                saw_bytes = True
-            elif isinstance(item, dict):
-                _check_text_bytes_value(item, f"{path}[]")
-                for k, v in item.items():
-                    if isinstance(v, str):
-                        s, b = field_kinds.get(k, (False, False))
-                        field_kinds[k] = (True, b)
-                    elif isinstance(v, (bytes, bytearray)):
-                        s, b = field_kinds.get(k, (False, False))
-                        field_kinds[k] = (s, True)
-            elif isinstance(item, (list, tuple)):
-                _check_text_bytes_value(item, f"{path}[]")
-            if saw_str and saw_bytes:
-                raise TypeError(f"{path}: cannot mix str and bytes values in one sequence")
-        for k, (s, b) in field_kinds.items():
-            if s and b:
-                raise TypeError(f"{path}[].{k}: cannot mix str and bytes values in one field")
+            _check_text_bytes_value(item, elem_path, seen)
+        return
+    else:
+        return
+    prev = seen.get(path)
+    if prev is not None and prev != kind:
+        raise TypeError(f"{path}: cannot mix str and bytes values at the same path")
+    seen[path] = kind
 
 
 def check_dynamic_python_values(record: dict[str, object]) -> None:
     """Validate raw Python container values before dynamic Arrow inference so PyArrow cannot
     silently coerce str <-> bytes or drop non-string struct keys."""
+    seen: dict[str, str] = {}
     for key, val in record.items():
-        _check_text_bytes_value(val, key)
+        _check_text_bytes_value(val, key, seen)
 
 
 def fit(value_type: pa.DataType, pinned_type: pa.DataType) -> pa.DataType | None:

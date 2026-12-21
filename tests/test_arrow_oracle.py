@@ -1254,6 +1254,10 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
         {"id": "mix-list-2", "a": ["x", b"y"]},
         {"id": "mix-utf8", "d": {"a": ["✓", b"blob\x00\xff", "hello"]}},
         {"id": "mix-structs", "items": [{"x": "s"}, {"x": b"b"}]},
+        {"id": "mix-nested-list", "a": [["s"], [b"b"]]},
+        {"id": "mix-struct-list", "items": [{"x": ["s"]}, {"x": [b"b"]}]},
+        {"id": "mix-deep-struct", "items": [{"x": {"y": "s"}}, {"x": {"y": b"b"}}]},
+        {"id": "mix-memview", "a": [memoryview(b"x"), "y"]},
         {"id": "bad-key", "d": {"a": 1, b"b": 2}},
     ]
     for br in bad_rows:
@@ -1265,19 +1269,28 @@ def test_salvage_preserves_untyped_siblings_unprobed_resume_nested_binary_and_re
     assert dict(read_output(out5)) == {"ok-clean": {"a": ["clean"]}}
     assert set(dict(read_errors(out5))) == {r["id"] for r in bad_rows}
 
-    # (6) Per-column salvage rebuild: an unrelated [] + "x" clash in column `b` does NOT wipe
-    #     preserved [None, None] values in column `a`!
+    # (6) Per-column salvage rebuild: an unrelated [] + "x" clash in column `b` OR mixed
+    #     pa.Scalar/Python in column `c` does NOT wipe preserved [None, None] values in column `a`!
     out6 = tmp_path / "per_col_salvage"
     s6 = ParquetSink(out6, flush_every=10)
     s6.append({"id": "seed", "blob": b"init"})
     s6.flush()
-    s6.append({"id": "r1", "blob": b"a", "a": [None, None], "b": []})
-    s6.append({"id": "bad", "blob": "not-bytes", "a": [9], "b": "z"})
-    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x"})
+    s6.append(
+        {
+            "id": "r1",
+            "blob": b"a",
+            "a": [None, None],
+            "b": [],
+            "c": pa.scalar([1, 2], type=pa.list_(pa.int64())),
+        }
+    )
+    s6.append({"id": "bad", "blob": "not-bytes", "a": [9], "b": "z", "c": [0]})
+    s6.append({"id": "r2", "blob": b"b", "a": [1], "b": "x", "c": [3, 4]})
     s6.flush()
     got6 = dict(read_output(out6))
     assert got6["r1"]["a"] == [None, None] and got6["r2"]["a"] == [1]
     assert got6["r1"]["b"] is None and got6["r2"]["b"] == "x"
+    assert got6["r1"]["c"] == [1, 2] and got6["r2"]["c"] == [3, 4]
     assert "bad" in dict(read_errors(out6))
 
     # (7) types_compatible rejects mismatched map keys_sorted consistently with fit().

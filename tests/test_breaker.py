@@ -442,6 +442,21 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
             nonlocal now
             now = v
 
+        class _GapAdvancingBreaker(Breaker):
+            def __init__(self, target_now: float, **kw: Any) -> None:
+                super().__init__(**kw)
+                self._target_now = target_now
+                self.gates = 0
+
+            async def _acquire(self):
+                self.gates += 1
+                res = await super()._acquire()
+                if self.gates == 2:
+                    # Fires strictly inside _send()'s create_task scheduling gap (after gate #2
+                    # admits and a0 is captured, BEFORE _run_post invokes _before_post)!
+                    loop.call_soon(lambda: _set_now(self._target_now))
+                return res
+
         now = 0.0
         rb_posts: list[tuple[float, Any]] = []
         rb_attempts: list[Attempt] = []
@@ -452,11 +467,10 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
             async def post(self, url, json=None, **kw):
                 rb_posts.append((now, kw.get("timeouts")))
                 if len(rb_posts) == 1:
-                    loop.call_soon(lambda: _set_now(5.0))
                     return Reply(503, {}, b"busy")
                 return Reply(200, {}, b'{"ok": true}')
 
-        b_rb = Breaker(threshold=2, probe_interval=0.0, max_open_s=10.0)
+        b_rb = _GapAdvancingBreaker(5.0, threshold=2, probe_interval=0.0, max_open_s=10.0)
         resp_rb, fail_rb = await call_endpoint(
             cast(HttpClient, _RowBudgetExpiredGap()),
             "http://x",
@@ -465,6 +479,7 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
             rb_attempts.append,
             budget_s=1.0,
         )
+        assert b_rb.gates == 2
         assert resp_rb is None and fail_rb is not None and fail_rb.kind == "http 503"
         assert len(rb_posts) == 1 and sum(a.retry for a in rb_attempts) == 0
         assert not b_rb.is_open and b_rb.opens == 0  # threshold=2: phantom 2nd fail would trip breaker
@@ -479,11 +494,10 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
             async def post(self, url, json=None, **kw):
                 shrink_posts.append((now, kw.get("timeouts")))
                 if len(shrink_posts) == 1:
-                    loop.call_soon(lambda: _set_now(0.7))
                     return Reply(503, {}, b"busy")
                 return Reply(200, {}, b'{"ok": true}')
 
-        b_sh = Breaker(threshold=10, probe_interval=0.0, max_open_s=10.0)
+        b_sh = _GapAdvancingBreaker(0.7, threshold=10, probe_interval=0.0, max_open_s=10.0)
         resp_sh, fail_sh = await call_endpoint(
             cast(HttpClient, _RowBudgetShrinkGap()),
             "http://x",
@@ -492,6 +506,7 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
             lambda _: None,
             budget_s=1.0,
         )
+        assert b_sh.gates == 2
         assert fail_sh is None and resp_sh is not None and len(shrink_posts) == 2
         assert shrink_posts[1][1] is not None and shrink_posts[1][1].read == pytest.approx(0.3)
 
@@ -1818,10 +1833,12 @@ def test_real_acquire_lock_fifo_handoff_timeout_and_head_cancel():
         ta = asyncio.create_task(waiter_a())
         await asyncio.sleep(0)
         # Release lock: `lock.locked()` is transiently False, but waiter_a has FIFO priority!
-        # Directly await `_acquire_lock` BEFORE yielding so its entry actually sees `not lock.locked()`.
+        # Directly await `_acquire_lock` inside asyncio.timeout BEFORE yielding (unlike wait_for on
+        # Python 3.11, which wraps the coroutine in a new task) so entry sees `not lock.locked()`.
         lock.release()
         assert not lock.locked()
-        assert await asyncio.wait_for(transport._acquire_lock(lock, 0.01), timeout=1.0) is False
+        async with asyncio.timeout(1.0):
+            assert await transport._acquire_lock(lock, 0.01) is False
         assert a_got.is_set()
         hold_a.set()
         await ta
@@ -2019,7 +2036,9 @@ def test_one_shot_multipart_passive_wait_and_fallback_on_probe_cancel(tmp_path):
         await asyncio.sleep(0)
         assert b3._probe_waiters == 1 and not t_contender.done() and not t_passive.done()
 
-        # Fail active trial (releases lock + notifies passive) AND cancel contender before yielding.
+        # Wake passive waiter BEFORE unlocking/cancelling contender so passive resumes first,
+        # observes `_probe_waiters == 1`, and sleeps on the fresh _state_ev before contender cancels!
+        b3._notify_state()
         slot_active.failed()
         await slot_active.__aexit__(None, None, None)
         t_contender.cancel()

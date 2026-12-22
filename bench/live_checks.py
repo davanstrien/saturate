@@ -32,6 +32,8 @@ import urllib.request
 
 def run(args) -> None:
     """One pump() run, in this process; prints its Stats as JSON (used by the checks below)."""
+    import pyarrow as pa
+
     from saturate import Auto, Fixed, ParquetSink, pump
 
     rows = [{"id": str(i), "text": f"Write one sentence about the number {i}."} for i in range(args.rows)]
@@ -55,7 +57,7 @@ def run(args) -> None:
         to_request,
         parse,
         endpoint=args.endpoint,
-        output=ParquetSink(args.output, schema={"reply": str}),
+        output=ParquetSink(args.output, schema=pa.schema([("id", pa.string()), ("reply", pa.string())])),
         window=window,
         id_key="id",
         route=route,

@@ -171,8 +171,8 @@ def test_pump_requires_explicit_sink_before_starting(tmp_path, monkeypatch):
 
     assert saturate._check_sink(PathLikeSink()) is not None
 
-    # ParquetSink validates flush_every (whole number >= 0 or None).
-    for bad_flush in (-1, 1.5, True, "10"):
+    # ParquetSink validates flush_every (whole number >= 1 or None).
+    for bad_flush in (0, -1, 1.5, True, "10"):
         with pytest.raises(ValueError, match="flush_every"):
             ParquetSink(tmp_path / "bad_flush", {"text": str}, flush_every=cast(Any, bad_flush))
 

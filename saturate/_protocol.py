@@ -86,6 +86,7 @@ class SinkHooks:
     telemetry_every_ticks: int
     buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
     error_only_ids: Callable[[], set[str]] = lambda: set()  # error-only ids from last existing_ids()
+    retry_hint: str | None = None  # sink-specific advice appended to RETRY-ERRORS hints
 
 
 def sink_hooks(sink: Resumable) -> SinkHooks:
@@ -93,6 +94,7 @@ def sink_hooks(sink: Resumable) -> SinkHooks:
     interval = getattr(sink, "flush_interval_s", None)
     raw_ticks = getattr(sink, "telemetry_every_ticks", 30)
     ticks = raw_ticks if isinstance(raw_ticks, int) and not isinstance(raw_ticks, bool) else 30
+    raw_hint = getattr(sink, "retry_hint", None)
     return SinkHooks(
         flush_interval_s=interval if interval and interval > 0 else None,  # 0: no timer
         begin_run=getattr(sink, "begin_run", None),
@@ -102,4 +104,5 @@ def sink_hooks(sink: Resumable) -> SinkHooks:
         telemetry_every_ticks=max(1, ticks),
         buffered_since=getattr(sink, "buffered_since", None),
         error_only_ids=lambda: getattr(sink, "error_only_ids", set()),
+        retry_hint=raw_hint if isinstance(raw_hint, str) else None,
     )

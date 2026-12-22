@@ -31,6 +31,7 @@ import time
 import uuid
 
 import fsspec
+import pyarrow as pa
 from fsspec.implementations.memory import MemoryFileSystem
 
 from saturate import Auto, Fixed, ParquetSink, pump
@@ -202,7 +203,9 @@ def main() -> None:
         endpoint=args.endpoint,
         output=ParquetSink(
             out_uri,
-            schema={"dim": int} if args.kind == "embeddings" else {"reply": str},
+            schema=pa.schema([("id", pa.string()), ("dim", pa.int64())])
+            if args.kind == "embeddings"
+            else pa.schema([("id", pa.string()), ("reply", pa.string())]),
             flush_every=args.flush_every,
         ),
         window=window,

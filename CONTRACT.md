@@ -63,7 +63,8 @@ out/
   complete lines at ~16 MiB actual encoded bytes, and `-n{count}-b{bytes}` enables truncation
   detection on non-atomic stores. Error writes are authoritative (never downgraded to warnings).
 - **Publication by store:** locally, data parts and error files write to hidden temp files and
-  commit with `os.replace`. On `hf://datasets/...`, data part + error chunks land in one commit;
+  commit with `os.replace` (process-crash atomic; `saturate` does not issue `fsync` for sudden
+  host power loss). On `hf://datasets/...`, data part + error chunks land in one commit;
   on `hf://buckets/...`, they upload in one `batch_bucket_files` call (with best-effort deletion
   on failure). Explicit `@revision` HF paths fall back to independent fsspec writes.
 - **Legacy pre-0.5 layouts rejected loudly:** pre-0.5 `_manifest/` directories and Parquet parts

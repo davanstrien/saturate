@@ -165,18 +165,25 @@ def _closing(results):
 
 async def _wait_out(task: asyncio.Future, cancelled_before: bool) -> None:
     """Wait for `task`. The first cancel of the drain does not stop the waiting (it is raised
-    once the task is done); any later one does, and the task goes on by itself."""
+    once the task is done); any later one does, and the task goes on by itself.
+
+    Shields enclosing AnyIO cancel scopes so a single scope cancellation (e.g. `move_on_after`)
+    does not re-fire as a spurious second cancel, while still letting a second native
+    `asyncio.CancelledError` escape immediately."""
     cancelled_here = False
-    while True:
-        try:
-            await asyncio.shield(task)
-            break
-        except asyncio.CancelledError:
-            if cancelled_before or cancelled_here:
-                raise
-            cancelled_here = True
+    with anyio.CancelScope(shield=True):
+        while True:
+            try:
+                await asyncio.shield(task)
+                break
+            except asyncio.CancelledError:
+                if cancelled_before or cancelled_here:
+                    raise
+                cancelled_here = True
     if cancelled_here:
         raise asyncio.CancelledError
+    if not cancelled_before:
+        await anyio.lowlevel.checkpoint_if_cancelled()
 
 
 class _Writer:
@@ -239,10 +246,12 @@ class _Writer:
         """No more rows: put the `_END` sentinel (the queue is not closed), let the writer write
         what it holds, flush, and stop."""
         self._run_failed = self._run_failed or failed
-        await self._queue.put(_END)
-        if self._task is not None:
-            await self._task
-        self._thread.shutdown(wait=False)  # idle by now: the thread exits on its own
+        try:
+            await self._queue.put(_END)
+            if self._task is not None:
+                await self._task
+        finally:
+            self._thread.shutdown(wait=False)  # idle by now: the thread exits on its own
 
     async def _run(self) -> None:
         """The writer task: write each batch, flush when quiet, flush at the end. After a failed

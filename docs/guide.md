@@ -281,8 +281,8 @@ vLLM/SGLang startup caches across runs.
 ## Preparing input
 
 Any iterable of dicts or `(id, dict)` pairs works as `rows` (or wrap `(id, dict)` pairs with
-`Rows.from_iterable(..., arrow_schema=...)` to use `schema_with()` and `shard=` pushdown).
-Three typed `Rows` helpers ship out of the box:
+`Rows.from_iterable(pairs, arrow_schema=...)` — where `pairs` yields `(id, dict)` tuples — to use
+`schema_with()` and `shard=` pushdown). Three typed `Rows` helpers ship out of the box:
 
 - **`dataset_rows(dataset, ...)`** (`saturate[hf]`): streams Hub datasets by default at
   local-SSD speed for one sequential pass. Pass `decode=False` (repo-id strings only; for an

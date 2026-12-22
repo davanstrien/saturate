@@ -179,8 +179,8 @@ def _resolve_resume_sets(
         return done._skip_ids, done._error_only_ids
     if callable(getattr(done, "success_ids", None)):
         ok = cast(Resumable, done).success_ids()
-        # Snapshot live views (e.g. dict.keys()) so rows appended mid-run do not shift stats.
-        if not isinstance(ok, (set, frozenset)):
+        # Snapshot mutable sets and live views (e.g. dict.keys()) so rows appended mid-run do not shift stats.
+        if not isinstance(ok, frozenset):
             ok = set(ok)
         error_ids_fn = getattr(done, "error_ids", None)
         if not retry_errors and callable(error_ids_fn):
@@ -260,10 +260,11 @@ def rolling_map(items: Iterable, fn: Callable, executor: Executor, window: int) 
                 break
         while pending:  # rolling: one out, one in — never more than `window` in flight
             fut = pending.popleft()
+            res = fut.result()
             nxt = next(it, end)
             if nxt is not end:
                 pending.append(executor.submit(fn, nxt))
-            yield fut.result()
+            yield res
     finally:
         for fut in pending:
             fut.cancel()

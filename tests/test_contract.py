@@ -1148,11 +1148,10 @@ def test_a_second_cancel_stops_the_waiting_while_a_write_is_stuck(tmp_path):
     assert task.cancelled() and waited < 1.0
 
 
-def test_a_second_cancel_during_the_hand_over_detaches_and_the_rows_still_land(monkeypatch):
-    """Ten finished rows wait while the writer is stuck on a write and its queue holds one. A
-    first cancel starts the hand-over; a second ends drain at once. The writing goes on by
-    itself: once unstuck, every row is written, in order, before the writer stops."""
-    monkeypatch.setattr(saturate.writer, "WRITER_QUEUE", 1)
+def test_a_second_cancel_during_the_hand_over_detaches_and_the_rows_still_land():
+    """Ten finished rows wait while the writer is stuck in `append()`. A first cancel starts
+    the hand-over; a second ends drain at once. The writing goes on by itself: once unstuck,
+    every row is written, in order, before the writer stops."""
     unstuck = threading.Event()
 
     class Stuck(RecordingSink):
@@ -1938,3 +1937,259 @@ def test_duck_typed_controller_without_last_reason_runs_ticks(monkeypatch):
     asyncio.run(exercise())
     assert ctrl.calls >= 1
     assert seen_ticks and all(t["reason"] == "hold" for t in seen_ticks)
+
+
+@pytest.mark.internals
+def test_pump_cancel_during_success_ids_never_races_flush(stub):
+    """Cancelling pump() on an ordinary iterable while custom Sink.success_ids() is still
+    running must never start the writer or race flush() against success_ids()."""
+    in_scan = threading.Event()
+    release_scan = threading.Event()
+    race_seen = False
+    flushed = 0
+
+    class SlowScanSink:
+        def success_ids(self) -> set[str]:
+            in_scan.set()
+            release_scan.wait(5.0)
+            return set()
+
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            nonlocal race_seen
+            if not release_scan.is_set():
+                race_seen = True
+
+        def flush(self) -> None:
+            nonlocal race_seen, flushed
+            if not release_scan.is_set():
+                race_seen = True
+            flushed += 1
+
+    async def go():
+        task = asyncio.create_task(
+            saturate._pump(
+                rows(3),
+                default_to_request,
+                default_parse,
+                endpoint=stub.endpoint,
+                sink=SlowScanSink(),
+                window=Fixed(2),
+                shard=(0, 1),
+                read_timeout=None,
+                route="/chat/completions",
+                extra_headers=None,
+                retry_errors=False,
+                id_key=None,
+                id_fn=None,
+            )
+        )
+        await until(in_scan.is_set, "success_ids started")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release_scan.set()
+
+    run_checked(go)
+    assert not race_seen
+    assert flushed == 0
+
+
+def test_drain_under_anyio_cancel_scope_flushes_cleanly():
+    """A single enclosing AnyIO CancelScope cancellation (e.g. move_on_after) must let
+    drain() finish handing over and flushing buffered rows, not trigger a spurious second
+    cancel."""
+    import anyio
+
+    in_append = threading.Event()
+    release_append = threading.Event()
+    flushed_before_exit = False
+
+    class BlockingSink(RecordingSink):
+        def append(self, id, row, /):
+            if id == "r0":
+                in_append.set()
+                release_append.wait(5.0)
+            super().append(id, row)
+
+    sink = BlockingSink()
+
+    async def source():
+        yield Done("r0", {}, {"reply": "ok0"}, None)
+        await asyncio.sleep(30)
+
+    async def go():
+        nonlocal flushed_before_exit
+        with anyio.CancelScope() as outer:
+
+            async def trigger():
+                await until(in_append.is_set, "writer entered append")
+                outer.cancel()
+                await asyncio.sleep(0.05)
+                release_append.set()
+
+            trig = asyncio.create_task(trigger())
+            try:
+                await drain(source(), sink)
+            finally:
+                flushed_before_exit = sink.flushed == 1
+                await trig
+        assert outer.cancelled_caught
+
+    run_checked(go)
+    assert flushed_before_exit
+    assert [r["id"] for r in sink.appended] == ["r0"]
+
+
+def test_drain_outer_anyio_cancel_during_final_flush_still_propagates():
+    """If an enclosing AnyIO CancelScope cancels during drain()'s final flush, the flush
+    completes durably first and cancellation is delivered right after."""
+    import anyio
+
+    in_flush = threading.Event()
+    release_flush = threading.Event()
+
+    class SlowFlushSink(RecordingSink):
+        def flush(self):
+            in_flush.set()
+            release_flush.wait(5.0)
+            super().flush()
+
+    sink = SlowFlushSink()
+
+    async def source():
+        yield Done("r0", {}, {"reply": "ok0"}, None)
+
+    async def go():
+        with anyio.CancelScope() as outer:
+
+            async def trigger():
+                await until(in_flush.is_set, "writer entered final flush")
+                outer.cancel()
+                await asyncio.sleep(0.05)
+                release_flush.set()
+
+            trig = asyncio.create_task(trigger())
+            try:
+                await drain(source(), sink)
+            finally:
+                await trig
+        assert outer.cancelled_caught
+
+    run_checked(go)
+    assert sink.flushed == 1
+    assert [r["id"] for r in sink.appended] == ["r0"]
+
+
+def test_independent_row_cancellation_fails_run_without_wedging_backlog():
+    """If a custom send() raises CancelledError independently of run cancellation, through()
+    must release its backlog permit and fail the run instead of wedging backlog=1."""
+
+    class CancellingClient:
+        def __init__(self, lim: AdaptiveLimiter) -> None:
+            self.limiter = lim
+
+        async def send(self, req, route="/chat/completions", on_admit=None):
+            if on_admit is not None:
+                on_admit()
+            raise asyncio.CancelledError("inner cancel")
+
+    async def go():
+        async with AdaptiveLimiter(Fixed(2)) as lim:
+            async with through(
+                cast(Any, CancellingClient(lim)),
+                rows(3),
+                lambda r: r,
+                lambda row, body: {"reply": "ok"},
+                backlog=1,
+            ) as results:
+                async for _ in results:
+                    pass
+
+    with pytest.raises(RuntimeError, match="cancelled independently"):
+        run_checked(go)
+
+
+def test_overlapping_limiter_and_client_entry_rejected_and_reentry_resets_counters():
+    """Nested/concurrent __aenter__ on an already-running AdaptiveLimiter or AdaptiveClient
+    fails fast without corrupting the active run; sequential re-entry clears per-run
+    ticks and retries_total."""
+    from saturate import AdaptiveClient
+    from saturate.core import Attempt
+
+    async def go():
+        lim = AdaptiveLimiter(Fixed(4))
+        async with lim:
+            lim.observe(Attempt(ok=False, retry=True))
+            await lim._tick()
+            assert lim.retries_total == 1 and len(lim.ticks) == 1
+            with pytest.raises(RuntimeError, match="already running"):
+                await lim.__aenter__()
+            assert lim.running
+        assert not lim.running
+        async with lim:
+            assert lim.retries_total == 0
+            assert lim.ticks == []
+
+        client = AdaptiveClient("http://127.0.0.1:1", Fixed(4))
+        async with client:
+            with pytest.raises(RuntimeError, match="already entered"):
+                await client.__aenter__()
+            assert client.limiter.running
+        assert client._client.closed
+
+    run_checked(go)
+
+
+def test_skip_done_snapshots_mutable_set_returned_by_custom_sink():
+    """If a custom sink returns its own mutable set from success_ids(), mutating that set
+    during iteration must not shift skip_done()'s prior-done membership or stats."""
+    from saturate.stats import Stats
+
+    class LiveSetSink:
+        def __init__(self) -> None:
+            self.ids = {"r0"}
+
+        def success_ids(self) -> set[str]:
+            return self.ids
+
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            self.ids.add(id)
+
+        def flush(self) -> None:
+            pass
+
+    sink = LiveSetSink()
+    stats = Stats()
+    kept: list[str] = []
+    for rid, _ in skip_done([("r0", {}), ("r1", {}), ("r2", {})], sink, stats=stats):
+        kept.append(rid)
+        sink.ids.add("r2")  # simulate in-run mutation of the sink's internal set
+    assert kept == ["r1", "r2"]
+    assert stats.rows_done_prior == 1
+
+
+def test_rolling_map_never_exceeds_window_on_larger_executor():
+    """rolling_map(..., window=2) must never have more than 2 calls in flight concurrently,
+    even when backed by an executor with more worker threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from saturate.source import rolling_map
+
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def work(x: int) -> int:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return x * 2
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        out = list(rolling_map(range(10), work, executor=pool, window=2))
+    assert out == [i * 2 for i in range(10)]
+    assert peak <= 2

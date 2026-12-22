@@ -87,7 +87,7 @@ zero-join schema augmentation.
   `Fixed`, `AdaptiveLimiter`, `through`, `drain`, `pump`, `JsonlSink`, `FileSink`) never
   imports `pyarrow`, `fsspec`, or `datasets` (`ParquetSink` and `ArrowSchemaLike` are lazy
   exports) (#195).
-- **Lean 4 state-machine proofs & DES fuzz suite:** machine-checked transition proofs for
+- **Lean 4 transition-model proofs & DES fuzz suite:** hand-written abstract transition models for
   `Auto`, `Breaker`, and Parquet/JSONL crash/restart/resume convergence in `formal/`, plus a
   Hypothesis discrete-event simulation fuzz suite (`tests/des_sim.py`,
   `tests/test_des_fuzz.py`) (#189, #192).

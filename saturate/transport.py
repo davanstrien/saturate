@@ -25,6 +25,7 @@ from datetime import UTC
 from email.message import Message
 from typing import Any, Literal
 
+import anyio
 from multidict import CIMultiDict, CIMultiDictProxy
 
 from saturate.http import HttpClient, Reply, TransportError, open_multipart, resendable
@@ -907,11 +908,12 @@ async def _send(
                 cancel_sent = True
                 task.cancel()  # single cancel only: never interrupt async finally cleanup!
             caller_cancel: asyncio.CancelledError | None = None
-            while not task.done():
-                try:
-                    await asyncio.wait({task})
-                except asyncio.CancelledError as e:
-                    caller_cancel = caller_cancel or e
+            with anyio.CancelScope(shield=True):
+                while not task.done():
+                    try:
+                        await asyncio.wait({task})
+                    except asyncio.CancelledError as e:
+                        caller_cancel = caller_cancel or e
             return caller_cancel
 
         try:

@@ -185,8 +185,9 @@ Defaults: `Auto()` (`initial=None` → 64, `min_limit=1`, `max_limit=512`, `impr
 `stall_ticks=3`, `bp_frac=0.05`, `seed=None`). `Fixed(n)` holds the admission limit constant at `n`.
 
 The controller, circuit breaker, and Parquet/JSONL sink state machines are backed by discrete-event
-simulation fuzzing (`tests/des_sim.py`, `tests/test_des_fuzz.py`) and machine-checked Lean 4
-transition proofs in [`formal/`](../formal/README.md).
+simulation fuzzing (`tests/des_sim.py`, `tests/test_des_fuzz.py`) and hand-written Lean 4
+transition-model proofs in
+[`formal/`](https://github.com/davanstrien/saturate/blob/v0.5.0/formal/README.md).
 
 ### Seams
 

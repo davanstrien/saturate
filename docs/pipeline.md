@@ -147,8 +147,12 @@ the caller leaves the `async with`.
 
 **Cancellation.** saturate runs under `asyncio.run`, so a Ctrl-C arrives as a native
 `CancelledError`, which anyio's shield does not stop. `drain` catches it and runs its cleanup as a
-separate task under `asyncio.shield`: stop the producers, take every row left in the queue, hand
-them to the writer, wait for it to finish, then re-raise.
+separate task under `asyncio.shield` inside `anyio.CancelScope(shield=True)` (so an enclosing
+AnyIO cancel scope such as `move_on_after` does not re-fire as a spurious second cancel): stop the
+producers, take every row left in the queue, hand them to the writer, wait for it to finish, then
+re-raise. A second native cancel (second Ctrl-C) detaches cleanup immediately so the caller exits
+promptly; any rows still flushing in the detached task remain best-effort if the process exits
+right away.
 
 **Error precedence.** The run records the first failure; later ones are logged. The recorded error
 is raised outside the task groups, so the caller gets the error itself, not an exception group.

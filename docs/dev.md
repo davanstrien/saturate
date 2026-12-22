@@ -46,8 +46,9 @@ PyPI. Lock and run with user config off (`UV_NO_CONFIG=1 uv lock`, and the same 
   `/v1/embeddings`, and `/health`). They cover the storage CONTRACT (parts, error sidecars,
   markers, stats, telemetry keys), exact resume and healing, agent-mode stdout, circuit-breaker
   recovery, and adaptive concurrency.
-- **Formal state-machine proofs** (`formal/`): Lean 4 transition proofs for `Auto`, `Breaker`,
-  and Parquet/JSONL sink crash/restart/resume convergence (see [formal/README.md](../formal/README.md)).
+- **Lean 4 transition-model proofs** (`formal/`): hand-written abstract state-machine models for
+  `Auto`, `Breaker`, and Parquet/JSONL sink crash/restart/resume convergence (see
+  [formal/README.md](https://github.com/davanstrien/saturate/blob/v0.5.0/formal/README.md)).
 
 **The acceptance oracle** is a differential test suite in a separate, currently-private repo:
 nine end-to-end scenarios (kill/resume, breaker behavior, fan-out uniqueness, …) run against fake

@@ -425,6 +425,11 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
         if not isinstance(out, dict):  # storage contract: rows are dicts
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
         run.publish(Done(id_, out_row, _snapshot_buffers(out), None, usage, reasons))
+    except asyncio.CancelledError:
+        if not run.scope.cancel_called:  # unexpected independent row cancel (e.g. custom send())
+            run.backlog.release()
+            run.fail(RuntimeError(f"row {id_!r} was cancelled independently of the run"))
+        raise
     except FatalTransportError as e:  # the run cannot go on: stop it, never a row error
         run.backlog.release()
         run.fail(e)

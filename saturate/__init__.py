@@ -24,6 +24,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import anyio
+
 from saturate import _logs, settings
 from saturate._protocol import (
     ErrorSink as ErrorSink,
@@ -521,7 +523,8 @@ async def _periodic_telemetry(
         yield on_tick, flush
     finally:
         if writer is not None:
-            await writer  # never two writers on one file, even when exiting on error
+            with anyio.CancelScope(shield=True):
+                await writer  # never two writers on one file, even when exiting on error
 
 
 def _done_line(stats: Stats) -> str:
@@ -588,19 +591,23 @@ async def _pump(
     t0 = time.monotonic()
 
     hooks = sink_hooks(sink)
+    push_shard = shard if select_shard else None
     if isinstance(rows, Rows):
         if id_fn is not None or id_key is not None:
             raise TypeError(
                 "id_key/id_fn apply to dict rows, but this source yields (id, row) "
                 "pairs that already carry an id; drop id_key/id_fn or pass dicts"
             )
-        push_shard = shard if select_shard else None
         shard = rows._check_pushdown_shard(push_shard) or shard
-        if hooks.begin_run is not None:
-            hooks.begin_run(shard)  # initialize sink before scanning (preserves custom sink lifecycle)
-        skip_ids, error_only = await asyncio.to_thread(
-            functools.partial(_resolve_resume_sets, sink, retry_errors=retry_errors)
-        )
+    if hooks.begin_run is not None:
+        hooks.begin_run(shard)  # initialize sink before scanning (preserves custom sink lifecycle)
+    # Precompute resume sets before starting through()/drain() so success_ids()/error_ids()
+    # always finish before any writer thread touches append()/flush(), even on early cancel.
+    skip_ids, error_only = await asyncio.to_thread(
+        functools.partial(_resolve_resume_sets, sink, retry_errors=retry_errors)
+    )
+    precomputed = _PrecomputedDone(skip_ids, error_only)
+    if isinstance(rows, Rows):
 
         def on_skip(rid: str) -> None:
             stats.rows_total += 1
@@ -611,7 +618,7 @@ async def _pump(
         pushed = rows._pushdown(shard=push_shard, skip=skip_ids, on_skip=on_skip)
         pending: Iterator[tuple[str, dict[str, Any]]] = skip_done(
             pushed,
-            _PrecomputedDone(skip_ids, error_only),
+            precomputed,
             retry_errors=retry_errors,
             stats=stats,
         )
@@ -619,9 +626,7 @@ async def _pump(
         pending = stream(rows, id_key=id_key, id_fn=id_fn)
         if select_shard:
             pending = shard_select(pending, *shard)
-        pending = skip_done(pending, sink, retry_errors=retry_errors, stats=stats)
-        if hooks.begin_run is not None:
-            hooks.begin_run(shard)  # this run's telemetry gets its own file, whatever the last run did
+        pending = skip_done(pending, precomputed, retry_errors=retry_errors, stats=stats)
     if order is not None:
         pending = _apply_order(pending, order)
 

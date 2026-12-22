@@ -8,7 +8,16 @@ import pytest
 
 import saturate.http as http
 from saturate.engine import _get
-from saturate.http import HttpClient, TimedOut, Timeouts, TransportError, multipart, resendable, server_root
+from saturate.http import (
+    HttpClient,
+    TimedOut,
+    Timeouts,
+    TransportError,
+    multipart,
+    open_multipart,
+    resendable,
+    server_root,
+)
 
 OK = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{"ok": true}'
 
@@ -376,9 +385,71 @@ def test_bytes_can_be_sent_twice_and_an_open_file_cannot(tmp_path):
 
 def test_a_file_tuple_keeps_the_filename_it_gives_even_none():
     """Only a bare file goes by a name saturate picks; a tuple's filename is sent as given."""
+    from pathlib import Path
+
     from saturate.http import _file_parts
 
     assert _file_parts("file", b"x") == ("file", b"x", None)
     assert _file_parts("file", ("a.wav", b"x")) == ("a.wav", b"x", None)
     assert _file_parts("file", (None, b"x", "audio/wav")) == (None, b"x", "audio/wav")
     assert _file_parts("file", io.BytesIO(b"x")) == ("file", b"x", None)
+    assert _file_parts("file", Path("/tmp/dir/clip.wav")) == ("clip.wav", Path("/tmp/dir/clip.wav"), None)
+    assert _file_parts("file", ("custom.wav", Path("/tmp/dir/clip.wav"), "audio/wav")) == (
+        "custom.wav",
+        Path("/tmp/dir/clip.wav"),
+        "audio/wav",
+    )
+    assert _file_parts("file", (None, Path("/tmp/dir/clip.wav"), "audio/wav")) == (
+        None,
+        Path("/tmp/dir/clip.wav"),
+        "audio/wav",
+    )
+
+
+def test_path_multipart_is_resendable_and_closes_handles_on_every_exit(tmp_path, monkeypatch):
+    """Local Path entries are resendable, send full bytes across repeated attempts via
+    open_multipart(), and close every opened handle cleanly on normal exit or error."""
+    import builtins
+
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"RIFF-AUDIO-PAYLOAD")
+
+    assert resendable({"file": clip})
+    assert resendable({"file": ("a.wav", clip, "audio/wav")})
+    with pytest.raises(TypeError, match="open_multipart"):
+        multipart(None, {"file": clip})
+
+    opened: list[io.BufferedReader] = []
+    real_open = builtins.open
+
+    def tracking_open(file, mode="r", *a, **kw):
+        f = real_open(file, mode, *a, **kw)
+        if str(file) == str(clip):
+            opened.append(f)
+        return f
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+
+    async def ok(writer):
+        writer.write(OK)
+        await writer.drain()
+
+    async def send_twice():
+        async with RawServer(ok) as server, HttpClient() as client:
+            for _ in range(2):
+                with open_multipart({"model": "whisper"}, {"file": ("a.wav", clip, "audio/wav")}) as form:
+                    await client.post(f"{server.url}/v1/transcribe", form=form)
+            return server.received
+
+    bodies = run(send_twice())
+    assert len(bodies) == 2
+    assert all(b"RIFF-AUDIO-PAYLOAD" in body and b'filename="a.wav"' in body for body in bodies)
+    assert all(str(tmp_path).encode() not in body for body in bodies)
+    assert len(opened) == 2 and all(f.closed for f in opened)
+
+    # Error while opening a second file still closes the first handle immediately.
+    opened.clear()
+    with pytest.raises(FileNotFoundError):
+        with open_multipart(None, {"first": clip, "second": tmp_path / "missing.wav"}):
+            pass
+    assert len(opened) == 1 and opened[0].closed

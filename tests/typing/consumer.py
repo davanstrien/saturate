@@ -20,6 +20,7 @@ from saturate import (
     Response,
     ResponseParser,
     RowRejected,
+    Rows,
     Stats,
     bucket_rows,
     dataset_rows,
@@ -27,6 +28,7 @@ from saturate import (
     existing_ids,
     make_json_request,
     make_multipart_request,
+    parquet_rows,
     pump,
     read_errors,
     read_output,
@@ -95,19 +97,32 @@ req_b = make_json_request("/audio/speech", {"model": "tts", "input": "hi"}, resp
 req_m = make_multipart_request(
     "/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", b"")}, response="text"
 )
+req_m_path = make_multipart_request(
+    "/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", Path("a.wav"), "audio/wav")}
+)
+req_m_bare_path = make_multipart_request("/audio/transcriptions", None, {"file": Path("a.wav")})
 assert_type(req_j, Request)
 assert_type(req_direct, Request)
 assert_type(req_direct.json, dict[str, Any] | None)
 assert_type(req_b, Request)
 assert_type(req_m, Request)
+assert_type(req_m_path, Request)
+assert_type(req_m_bare_path, Request)
 resp_parser = ResponseParser(
     lambda row, resp: {"audio": resp.body, "status": resp.status_code, "ct": resp.headers.get("content-type")}
 )
 pump([], lambda row: req_b, resp_parser, "url", FileSink(Path("audio"), ext=".wav", key="audio"))
-dataset_rows("org/ds", ids=lambda ex: ex["id"])
+ds_rows = dataset_rows("org/ds", ids=lambda ex: ex["id"])
+assert_type(ds_rows, Rows)
+_ds_schema = ds_rows.schema_with({"caption": str})
+_ds_schema_carrier = ds_rows.schema_with(carrier)
 dataset_rows(typed_rows, ids=lambda ex: ex["text"])
 dataset_rows("org/ds", decode=False, ids=("column", "index"))
 dataset_rows("org/ds", ids=("bad", "x"))  # type: ignore[arg-type]
+pq_rows = parquet_rows(Path("data"), columns=["text"], ids=("column", "id"))
+assert_type(pq_rows, Rows)
+_pq_schema = pq_rows.schema_with({"summary": str})
+parquet_rows("data/*.parquet", ids="bad")  # type: ignore[arg-type]
 
 
 def reorder_iterator(
@@ -128,7 +143,9 @@ pump([], lambda row: row, lambda body: body, "url", sink, order=123)  # type: ig
 Engine("model", env={"FOO": "1", "BAR": None})
 bad_env: dict[str, int] = {"FOO": 123}
 Engine("model", env=bad_env)  # type: ignore[arg-type]
-bucket_rows("*.png", ids=lambda path: path, skip=frozenset({"a.png"}))
+b_rows = bucket_rows("*.png", ids=lambda path: path, skip=frozenset({"a.png"}))
+assert_type(b_rows, Rows)
+_b_schema = b_rows.schema_with({"ocr": str})
 pump([], lambda row: req_j, lambda row, body: body, "url", FileSink(Path("files")))
 pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]
 pump([1], lambda row: row, lambda body: body, "url", sink)  # type: ignore[list-item]

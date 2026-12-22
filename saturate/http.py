@@ -9,6 +9,7 @@ scrape decide what a reply or a failure means. Why aiohttp: bench/README.md, "Th
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import io
@@ -16,7 +17,8 @@ import json as jsonlib
 import math
 import os
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Generator, Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -230,43 +232,77 @@ def environment_proxy(scheme: str, host: str, port: int | None = None) -> str | 
 
 def _file_parts(name: str, value) -> tuple[str | None, Any, str | None]:
     """(filename, content, content type) of the entry `name` of a request's `files`. A
-    (filename, content[, content type]) tuple says them itself. A bare file object or bytes goes
-    by the base name of its path, else by `name` (never the local path), with no content type.
+    (filename, content[, content type]) tuple says them itself. A bare Path or file object goes
+    by its base name, else by `name` (never the local directory path), with no content type.
     A BytesIO is read here, whole: its content is in memory already, and as bytes it can be
-    sent again."""
+    sent again. A local `PathLike` is normalized to `Path` so every retry opens it fresh."""
     if isinstance(value, tuple):
         filename, content = value[0], value[1]
         content_type = value[2] if len(value) > 2 else None
     else:
         content, content_type = value, None
-        path = getattr(content, "name", None)
-        filename = os.path.basename(path) if isinstance(path, str) else name
-    if isinstance(content, io.BytesIO):
+        if isinstance(content, os.PathLike):
+            filename = os.path.basename(os.fsdecode(os.fspath(content)))
+        else:
+            path = getattr(content, "name", None)
+            filename = os.path.basename(path) if isinstance(path, str) else name
+    if isinstance(content, os.PathLike):
+        content = Path(os.fsdecode(os.fspath(content)))
+    elif isinstance(content, io.BytesIO):
         content = content.getvalue()
     return filename, content, content_type
 
 
 def resendable(files: Mapping) -> bool:
     """Whether a multipart body with these files can go on the wire a second time: every file is
-    bytes held in memory (bytes, a bytearray or a BytesIO). Any other file object cannot: the
-    first send reads it, and closes it."""
-    return all(isinstance(_file_parts(name, value)[1], bytes | bytearray) for name, value in files.items())
+    bytes held in memory (bytes, bytearray, BytesIO) or a local Path (opened fresh per attempt).
+    Any other open file object cannot: the first send reads it, and closes it."""
+    return all(
+        isinstance(_file_parts(name, value)[1], bytes | bytearray | os.PathLike)
+        for name, value in files.items()
+    )
 
 
-def multipart(data: Mapping | None, files: Mapping) -> aiohttp.FormData:
-    """Form fields and files as one multipart body. A list or tuple form value sends one field
-    per item (matching httpx/requests). A file is bytes or a file object, or a
-    (filename, file[, content type]) tuple. A BytesIO is sent whole and a seekable file from its
-    start, wherever either was left (a BytesIO just written to sits at its end)."""
-    form = aiohttp.FormData()
+def _add_form_fields(form: aiohttp.FormData, data: Mapping | None) -> None:
     for name, value in (data or {}).items():
         if isinstance(value, list | tuple):
             for item in value:
                 form.add_field(name, str(item))
         else:
             form.add_field(name, str(value))
+
+
+@contextlib.contextmanager
+def open_multipart(data: Mapping | None, files: Mapping) -> Generator[aiohttp.FormData, None, None]:
+    """Form fields and files as one multipart body, opening any local `PathLike` files for the
+    duration of the context and closing every opened handle cleanly on exit."""
+    with contextlib.ExitStack() as stack:
+        form = aiohttp.FormData()
+        _add_form_fields(form, data)
+        for name, value in files.items():
+            filename, fileobj, content_type = _file_parts(name, value)
+            if isinstance(fileobj, os.PathLike):
+                fileobj = stack.enter_context(open(fileobj, "rb"))
+            elif getattr(fileobj, "seekable", lambda: False)():
+                fileobj.seek(0)
+            form.add_field(name, fileobj, filename=filename, content_type=content_type)
+        yield form
+
+
+def multipart(data: Mapping | None, files: Mapping) -> aiohttp.FormData:
+    """Form fields and files as one multipart body. A list or tuple form value sends one field
+    per item (matching httpx/requests). A file is bytes or a file object, or a
+    (filename, file[, content type]) tuple. A BytesIO is sent whole and a seekable file from its
+    start, wherever either was left (a BytesIO just written to sits at its end). For `Path`
+    files, use `open_multipart()` so file handles close deterministically."""
+    form = aiohttp.FormData()
+    _add_form_fields(form, data)
     for name, value in files.items():
         filename, fileobj, content_type = _file_parts(name, value)
+        if isinstance(fileobj, os.PathLike):
+            raise TypeError(
+                "multipart() does not own Path file handles; use open_multipart() as a context manager"
+            )
         if getattr(fileobj, "seekable", lambda: False)():
             fileobj.seek(0)
         form.add_field(name, fileobj, filename=filename, content_type=content_type)

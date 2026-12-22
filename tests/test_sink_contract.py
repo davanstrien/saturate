@@ -44,7 +44,7 @@ class SinkCase:
 
 
 def _parquet_case(tmp_path: pathlib.Path) -> Sink:
-    return ParquetSink(tmp_path / "pq", flush_every=2)
+    return ParquetSink(tmp_path / "pq", {"text": str}, flush_every=2)
 
 
 def _parquet_read(tmp_path: pathlib.Path, _sink: Sink) -> dict[str, str]:
@@ -200,19 +200,17 @@ def test_sink_contract_latest_write_wins(case: SinkCase, tmp_path: pathlib.Path)
     assert case.read_text_map(tmp_path, sink) == {"x": "v2"}
 
 
-def test_sink_hooks_exposes_rows_demoted_and_error_only_ids(tmp_path: pathlib.Path):
-    """All optional sink hooks including rows_demoted and error_only_ids live in sink_hooks()."""
+def test_sink_hooks_exposes_error_only_ids(tmp_path: pathlib.Path):
+    """All optional sink hooks including error_only_ids live in sink_hooks()."""
     minimal = MinimalSink()
     m_hooks = sink_hooks(minimal)
-    assert m_hooks.rows_demoted() == 0
     assert m_hooks.error_only_ids() == set()
 
-    pq_sink = ParquetSink(tmp_path / "pq", flush_every=1)
+    pq_sink = ParquetSink(tmp_path / "pq", {"text": str}, flush_every=1)
     p_hooks = sink_hooks(pq_sink)
     pq_sink.append({"id": "e1", "error": "http 400: bad"})
     pq_sink.existing_ids()
     assert p_hooks.error_only_ids() == {"e1"}
-    assert p_hooks.rows_demoted() == 0
 
 
 def test_skip_done_tolerates_none_telemetry_setting_on_resume_only_object():

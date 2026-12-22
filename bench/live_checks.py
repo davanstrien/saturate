@@ -56,6 +56,7 @@ def run(args) -> None:
         parse,
         endpoint=args.endpoint,
         output=args.output,
+        schema={"reply": str},
         window=window,
         id_key="id",
         route=route,

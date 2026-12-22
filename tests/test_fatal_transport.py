@@ -36,7 +36,7 @@ def test_fatal_aborts_run_without_error_rows(tmp_path):
         async def post(self, request, route="/chat/completions", on_admit=None):
             raise FatalTransportError("circuit breaker gave up")
 
-    sink = ParquetSink(str(tmp_path), flush_every=5)
+    sink = ParquetSink(str(tmp_path), {"p": int}, flush_every=5)
 
     async def go():
         client = cast(AdaptiveClient, _FatalClient())  # a stand-in with the `limiter` and `post` through uses
@@ -58,7 +58,7 @@ def test_nondict_parse_is_error_row(tmp_path):
         async def post(self, request, route="/chat/completions", on_admit=None):
             return {"usage": {}}, None
 
-    sink = ParquetSink(str(tmp_path), flush_every=1)
+    sink = ParquetSink(str(tmp_path), {"v": str}, flush_every=1)
 
     async def go():
         client = cast(AdaptiveClient, _OkClient())  # a stand-in with the `limiter` and `post` through uses

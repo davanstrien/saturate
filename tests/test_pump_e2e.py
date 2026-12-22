@@ -20,6 +20,7 @@ from saturate import (
     Auto,
     FatalTransportError,
     Fixed,
+    ParquetSink,
     RowsLostError,
     Stats,
     existing_ids,
@@ -79,6 +80,9 @@ STATS_KEYS = {
 }  # CONTRACT §7
 
 
+PARSE_SCHEMA = {"text": str, "prompt_tokens": int}
+
+
 def to_request(row):
     return {"model": "stub", "messages": [{"role": "user", "content": row["text"]}]}
 
@@ -129,9 +133,11 @@ def test_pump_inside_a_running_loop_says_how_to_run_it_there(stub, tmp_path):
 
     async def cell():
         with pytest.raises(RuntimeError, match=r"asyncio\.to_thread\(pump"):
-            pump(counted(5), to_request, parse, stub.endpoint, str(tmp_path))
+            pump(counted(5), to_request, parse, stub.endpoint, ParquetSink(tmp_path, PARSE_SCHEMA))
         assert read == [] and stub.requests == 0
-        return await asyncio.to_thread(pump, counted(5), to_request, parse, stub.endpoint, str(tmp_path))
+        return await asyncio.to_thread(
+            pump, counted(5), to_request, parse, stub.endpoint, ParquetSink(tmp_path, PARSE_SCHEMA)
+        )
 
     stats = asyncio.run(cell())
     assert (stats.rows_processed, stats.rows_failed) == (5, 0)
@@ -144,7 +150,7 @@ def test_pump_happy_path(stub, tmp_path):
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Auto(initial=4, max_limit=32),
     )
 
@@ -177,10 +183,24 @@ def test_pump_happy_path(stub, tmp_path):
 
 
 def test_pump_resume_is_exact(stub, tmp_path):
-    first = pump(rows(100), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(8))
+    first = pump(
+        rows(100),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(8),
+    )
     assert (first.rows_processed, stub.requests) == (100, 100)
 
-    second = pump(rows(150), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(8))
+    second = pump(
+        rows(150),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(8),
+    )
     assert second.rows_total == 150
     assert second.rows_done_prior == 100
     assert (second.rows_processed, second.rows_failed) == (50, 0)
@@ -191,17 +211,17 @@ def test_pump_resume_is_exact(stub, tmp_path):
 def test_order_reorders_after_skip_done_with_one_existing_ids_call_and_exact_stats(
     stub, tmp_path, monkeypatch
 ):
-    from saturate.sink import ParquetSink
+    from saturate.sink import ParquetSink as RealParquetSink
 
     calls = 0
-    real_existing_ids = ParquetSink.existing_ids
+    real_existing_ids = RealParquetSink.existing_ids
 
     def counting_existing_ids(self, *args, **kwargs):
         nonlocal calls
         calls += 1
         return real_existing_ids(self, *args, **kwargs)
 
-    monkeypatch.setattr(ParquetSink, "existing_ids", counting_existing_ids)
+    monkeypatch.setattr(RealParquetSink, "existing_ids", counting_existing_ids)
     dispatched: list[str] = []
 
     def record_status(request):
@@ -224,7 +244,7 @@ def test_order_reorders_after_skip_done_with_one_existing_ids_call_and_exact_sta
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(1),
         order=order,
     )
@@ -239,7 +259,14 @@ def test_order_reorders_after_skip_done_with_one_existing_ids_call_and_exact_sta
 
 
 def test_order_is_not_given_already_done_rows_on_resume(stub, tmp_path):
-    first = pump(rows(5), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(2))
+    first = pump(
+        rows(5),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(2),
+    )
     assert first.rows_processed == 5
     seen: list[str] = []
 
@@ -253,7 +280,7 @@ def test_order_is_not_given_already_done_rows_on_resume(stub, tmp_path):
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(2),
         order=order,
     )
@@ -273,7 +300,7 @@ def test_order_dropping_a_row_raises_rows_lost_and_writes_no_marker(stub, tmp_pa
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
             window=Fixed(2),
             order=drop_one,
         )
@@ -288,7 +315,7 @@ def test_order_truncating_with_islice_raises_rows_lost_and_writes_no_marker(stub
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
             window=Fixed(2),
             order=lambda pending: itertools.islice(pending, 2),
         )
@@ -302,7 +329,7 @@ def test_order_returning_nothing_with_pending_rows_raises_rows_lost_and_writes_n
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
             window=Fixed(2),
             order=lambda pending: [],
         )
@@ -316,7 +343,7 @@ def test_order_returning_nothing_with_no_pending_rows_completes_cleanly(stub, tm
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path / "empty"),
+        output=ParquetSink(tmp_path / "empty", PARSE_SCHEMA),
         window=Fixed(2),
         order=lambda pending: [],
     )
@@ -324,13 +351,20 @@ def test_order_returning_nothing_with_no_pending_rows_completes_cleanly(stub, tm
     assert (tmp_path / "empty" / "__saturate" / "completions" / "shard-0.done").exists()
 
     out = tmp_path / "resumed"
-    pump(rows(5), to_request, parse, endpoint=stub.endpoint, output=str(out), window=Fixed(2))
+    pump(
+        rows(5),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out, PARSE_SCHEMA),
+        window=Fixed(2),
+    )
     resumed = pump(
         rows(5),
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(out),
+        output=ParquetSink(out, PARSE_SCHEMA),
         window=Fixed(2),
         order=lambda pending: [],
     )
@@ -358,7 +392,7 @@ def test_order_duplicating_an_id_raises_value_error_before_dispatch_and_writes_n
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
             window=Fixed(1),
             order=duplicate,
         )
@@ -377,7 +411,7 @@ def test_order_fabricating_an_id_raises_value_error_before_dispatch_and_writes_n
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
             window=Fixed(2),
             order=fabricate,
         )
@@ -397,7 +431,7 @@ def test_order_substituting_row_payload_raises_value_error_and_writes_no_marker(
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
             window=Fixed(2),
             order=swap_payloads,
         )
@@ -422,7 +456,7 @@ def test_order_swallowing_source_exception_still_fails_without_writing_marker(st
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
             window=Fixed(2),
             id_key="id",
             order=swallow_source_error,
@@ -457,7 +491,7 @@ def test_order_runs_eager_transforms_on_the_reader_thread(stub, tmp_path):
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(2),
         order=eager_order,
     )
@@ -493,7 +527,14 @@ def test_error_rows_and_heal(stub, tmp_path):
     poisoned = {content_id(r) for r in data if "poison" in r["text"]}
     healthy = {content_id(r) for r in data} - poisoned
 
-    stats = pump(data, to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
+    stats = pump(
+        data,
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(4),
+    )
     assert (stats.rows_processed, stats.rows_failed) == (25, 5)
     assert existing_ids(str(tmp_path)) == poisoned | healthy  # errors are durable...
     assert existing_ids(str(tmp_path), retry_errors=True) == healthy  # ...and healable
@@ -509,7 +550,7 @@ def test_error_rows_and_heal(stub, tmp_path):
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(4),
         retry_errors=True,
     )
@@ -545,7 +586,14 @@ def test_agent_mode_stdout_is_one_json_line(stub, tmp_path, monkeypatch, capsys,
     for var in saturate.AGENT_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("AI_AGENT", "1")
-    stats = pump(rows(5), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(2))
+    stats = pump(
+        rows(5),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(2),
+    )
 
     out, _ = capsys.readouterr()
     assert out.endswith("\n") and out.count("\n") == 1
@@ -564,7 +612,14 @@ def test_agent_reports_unresolved_errors_until_healed(stub, tmp_path, monkeypatc
     stub.status_for = lambda req: 200 if req["messages"][0]["content"] == "row 0" else 400
 
     def run(n, failed, prior, counts, retry=False):
-        stats = pump(rows(n), to_request, parse, stub.endpoint, tmp_path, retry_errors=retry)
+        stats = pump(
+            rows(n),
+            to_request,
+            parse,
+            stub.endpoint,
+            ParquetSink(tmp_path, PARSE_SCHEMA),
+            retry_errors=retry,
+        )
         out, err = capsys.readouterr()
         assert out == stats.to_json() + "\n"
         line = json.loads(out)
@@ -631,7 +686,14 @@ def test_breaker_aborts_run_when_server_dies(stub, tmp_path, monkeypatch):
 
     monkeypatch.setattr(saturate.core, "Breaker", QuickBreaker)
     with pytest.raises(FatalTransportError, match="not coming back"):
-        pump(rows(50), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
+        pump(
+            rows(50),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
+            window=Fixed(4),
+        )
 
     assert stub.probes == 0 and stub.requests >= 3  # real recovery trials ran; zero synthetic probes
     assert existing_ids(str(tmp_path)) == set()  # nothing durable: every row is re-admitted next run
@@ -680,7 +742,7 @@ def test_breaker_recovers_non_chat_route_with_real_requests(stub, tmp_path, quic
         lambda r: {"model": "stub", "input": [r["text"]]},
         lambda r, resp: {"dim": len(resp["data"][0]["embedding"])},
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"dim": int}),
         window=Fixed(4),
         route="/embeddings",
     )
@@ -697,7 +759,14 @@ def test_breaker_recovers_long_generations_without_double_sending(stub, tmp_path
     stub.latency_s = 0.2
     stub.status_for = down_then_up(4)
     long_request = lambda r: {**to_request(r), "max_tokens": 4096}  # noqa: E731
-    stats = pump(rows(6), long_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
+    stats = pump(
+        rows(6),
+        long_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(4),
+    )
 
     assert stats.breaker_opens >= 1
     assert stub.probes == 0
@@ -727,7 +796,13 @@ def test_poison_4xx_trial_closes_circuit_and_poison_500_rotates_to_healthy_rows(
     stub.status_for = status_422
     data1 = [{"text": "ok 0"}, {"text": "ok 1"}, {"text": "poison 2"}, {"text": "ok 3"}]
     stats1 = pump(
-        data1, to_request, parse, endpoint=stub.endpoint, output=str(out1), window=Fixed(4), fail_fast=0
+        data1,
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out1, PARSE_SCHEMA),
+        window=Fixed(4),
+        fail_fast=0,
     )
     assert stats1.breaker_opens >= 1 and stub.probes == 0
     assert (stats1.rows_processed, stats1.rows_failed) == (3, 1)
@@ -738,7 +813,13 @@ def test_poison_4xx_trial_closes_circuit_and_poison_500_rotates_to_healthy_rows(
     stub.status_for = lambda request: 500 if "poison" in str(request.get("messages")) else 200
     data2 = [{"text": "poison 0"}, {"text": "poison 1"}, {"text": "ok 2"}, {"text": "ok 3"}, {"text": "ok 4"}]
     stats2 = pump(
-        data2, to_request, parse, endpoint=stub.endpoint, output=str(out2), window=Fixed(2), fail_fast=0
+        data2,
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out2, PARSE_SCHEMA),
+        window=Fixed(2),
+        fail_fast=0,
     )
     assert stats2.breaker_opens == 1 and stub.probes == 0
     assert (stats2.rows_processed, stats2.rows_failed) == (3, 2)
@@ -761,7 +842,7 @@ def test_a_slow_parse_reads_loop_bound(stub, tmp_path):
         to_request,
         slow_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path / "slow"),
+        output=ParquetSink(tmp_path / "slow", PARSE_SCHEMA),
         window=Fixed(6),
     )
     assert stats.rows_processed == 60
@@ -775,7 +856,7 @@ def test_a_slow_parse_reads_loop_bound(stub, tmp_path):
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path / "fast"),
+        output=ParquetSink(tmp_path / "fast", PARSE_SCHEMA),
         window=Fixed(6),
     )
     assert stats.bound_by.get("loop", 0) < sum(stats.bound_by.values()) / 2, stats.bound_by
@@ -807,7 +888,7 @@ def test_prepared_bodies_are_bounded_independently_of_the_feeder(stub, tmp_path,
         counting_to_request,
         first_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(2),
         prepare_workers=workers,
     )
@@ -872,7 +953,7 @@ def test_prepare_stage_offloads_to_request_and_the_verdict_names_it(stub, tmp_pa
             prepare,
             parse,
             endpoint=stub.endpoint,
-            output=str(out),
+            output=ParquetSink(out, PARSE_SCHEMA),
             window=Fixed(14),
             prepare_workers=workers,
         )
@@ -903,9 +984,8 @@ def test_window_ramps_and_endpoint_sees_concurrency(stub, tmp_path):
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA, flush_every=50),
         window=Auto(initial=4, max_limit=64),
-        flush_every=50,
     )
     assert (stats.rows_processed, stats.rows_failed) == (300, 0)
     assert stub.peak_inflight > 4  # the window widened and the endpoint actually saw it
@@ -921,24 +1001,52 @@ def test_a_run_where_every_row_fails_stops_early_and_stores_nothing(stub, tmp_pa
     and stores nothing, so it does not pay for every row and a fixed re-run does them all."""
     out = str(tmp_path)
     with pytest.raises(FatalTransportError, match=r"first 32 rows all failed.*KeyError"):
-        pump(rows(300), to_request, bad_parse, endpoint=stub.endpoint, output=out, window=Fixed(4))
+        pump(
+            rows(300),
+            to_request,
+            bad_parse,
+            endpoint=stub.endpoint,
+            output=ParquetSink(out, PARSE_SCHEMA),
+            window=Fixed(4),
+        )
     assert stub.requests < 300  # stopped early, not a full paid run
     assert existing_ids(out) == set()  # nothing stored...
-    stats = pump(rows(300), to_request, parse, endpoint=stub.endpoint, output=out, window=Fixed(8))
+    stats = pump(
+        rows(300),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out, PARSE_SCHEMA),
+        window=Fixed(8),
+    )
     assert (stats.rows_done_prior, stats.rows_processed) == (0, 300)  # ...so the fixed re-run does it all
 
 
 def test_an_endpoint_wide_4xx_stops_early(stub, tmp_path):
     stub.status_for = lambda request: 404  # "the model does not exist"
     with pytest.raises(FatalTransportError, match="http 404"):
-        pump(rows(300), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
+        pump(
+            rows(300),
+            to_request,
+            parse,
+            endpoint=stub.endpoint,
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
+            window=Fixed(4),
+        )
     assert existing_ids(str(tmp_path)) == set()
 
 
 def test_failures_after_a_success_are_ordinary_error_rows(stub, tmp_path):
     """Only an all-failing start is a config error: once a row succeeds, held errors land."""
     stub.status_for = lambda request: 200 if request["messages"][0]["content"] == "row 0" else 400
-    stats = pump(rows(100), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(1))
+    stats = pump(
+        rows(100),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(1),
+    )
     assert (stats.rows_processed, stats.rows_failed) == (1, 99)
 
 
@@ -950,7 +1058,7 @@ def test_fail_fast_zero_restores_storing_every_failure(stub, tmp_path, monkeypat
         to_request,
         bad_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(4),
         fail_fast=0,
     )
@@ -966,9 +1074,11 @@ def test_non_agent_mixed_failures_log_advisor_and_keep_stdout_empty(
     for var in saturate.AGENT_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     stub.status_for = lambda req: 200 if req["messages"][0]["content"] == "row 0" else 400
-    pump(rows(2), to_request, parse, stub.endpoint, tmp_path, window=Fixed(2))
+    pump(rows(2), to_request, parse, stub.endpoint, ParquetSink(tmp_path, PARSE_SCHEMA), window=Fixed(2))
     caplog.clear()
-    stats = pump(rows(4), to_request, parse, stub.endpoint, tmp_path, window=Fixed(2))
+    stats = pump(
+        rows(4), to_request, parse, stub.endpoint, ParquetSink(tmp_path, PARSE_SCHEMA), window=Fixed(2)
+    )
     assert capsys.readouterr().out == ""
     assert (stats.rows_failed, stats.rows_errored_prior) == (2, 1)
     (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS:")]
@@ -982,13 +1092,33 @@ def test_resume_says_how_many_skipped_rows_are_errors(stub, tmp_path):
     retry_errors instead of reporting a silent 0 ok, 0 failed."""
     stub.status_for = lambda request: 400 if request["messages"][0]["content"] in {"row 3", "row 7"} else 200
     out = str(tmp_path)
-    pump(rows(20), to_request, parse, endpoint=stub.endpoint, output=out, window=Fixed(2))
+    pump(
+        rows(20),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out, PARSE_SCHEMA),
+        window=Fixed(2),
+    )
     stub.status_for = lambda request: 200
-    stats = pump(rows(20), to_request, parse, endpoint=stub.endpoint, output=out, window=Fixed(2))
+    stats = pump(
+        rows(20),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out, PARSE_SCHEMA),
+        window=Fixed(2),
+    )
     assert (stats.rows_done_prior, stats.rows_errored_prior, stats.rows_processed) == (20, 2, 0)
     assert any(h.startswith("RETRY-ERRORS: 2 rows") and "retry_errors=True" in h for h in stats.hints)
     stats = pump(
-        rows(20), to_request, parse, endpoint=stub.endpoint, output=out, window=Fixed(2), retry_errors=True
+        rows(20),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out, PARSE_SCHEMA),
+        window=Fixed(2),
+        retry_errors=True,
     )
     assert (stats.rows_errored_prior, stats.rows_processed) == (0, 2)
     assert not any(h.startswith("RETRY-ERRORS") for h in stats.hints)
@@ -1001,7 +1131,14 @@ def test_a_parse_with_a_defaulted_second_parameter_takes_the_response(stub, tmp_
     def one_arg(body, model="m"):
         return {"text": body["choices"][0]["message"]["content"], "model": model}
 
-    stats = pump(rows(10), to_request, one_arg, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(2))
+    stats = pump(
+        rows(10),
+        to_request,
+        one_arg,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, {"text": str, "model": str}),
+        window=Fixed(2),
+    )
     assert (stats.rows_processed, stats.rows_failed) == (10, 0)
 
 
@@ -1009,13 +1146,21 @@ def test_retry_errors_over_rows_that_still_fail_completes(stub, tmp_path):
     """A retry run's input is mostly rows that failed before; some fail for good (a corrupt
     image). The run must finish and re-store their errors, not stop on fail_fast."""
     out = str(tmp_path)
-    pump(rows(50), to_request, bad_parse, endpoint=stub.endpoint, output=out, window=Fixed(4), fail_fast=0)
+    pump(
+        rows(50),
+        to_request,
+        bad_parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(out, PARSE_SCHEMA),
+        window=Fixed(4),
+        fail_fast=0,
+    )
     stats = pump(
         rows(50),
         to_request,
         bad_parse,
         endpoint=stub.endpoint,
-        output=out,
+        output=ParquetSink(out, PARSE_SCHEMA),
         window=Fixed(4),
         retry_errors=True,
     )
@@ -1036,7 +1181,14 @@ def test_retries_are_counted_per_attempt_in_stats_and_telemetry(stub, tmp_path, 
         return 200
 
     stub.status_for = flaky
-    stats = pump(rows(30), to_request, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(4))
+    stats = pump(
+        rows(30),
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(4),
+    )
     assert (stats.rows_processed, stats.rows_failed) == (30, 0)
     assert stats.retries == 20  # 10 rows x 2 re-sends
 
@@ -1049,7 +1201,7 @@ def test_duplicate_rows_are_named_in_the_log(stub, tmp_path, caplog):
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(2),
     )
     assert (stats.rows_processed, stats.rows_deduped) == (1, 4)
@@ -1066,7 +1218,14 @@ def test_rows_with_raw_bytes_get_content_ids_and_identical_files_dedupe(stub, tm
         return to_request({"text": row["text"]})
 
     def run():
-        return pump(rows, text_only, parse, endpoint=stub.endpoint, output=str(tmp_path), window=Fixed(2))
+        return pump(
+            rows,
+            text_only,
+            parse,
+            endpoint=stub.endpoint,
+            output=ParquetSink(tmp_path, PARSE_SCHEMA),
+            window=Fixed(2),
+        )
 
     first = run()
     assert (first.rows_processed, first.rows_deduped, first.rows_failed) == (3, 3, 0)
@@ -1089,7 +1248,7 @@ def test_shard_processes_only_its_own_rows(stub, tmp_path):
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path / str(rank)),
+            output=ParquetSink(tmp_path / str(rank), PARSE_SCHEMA),
             window=Fixed(4),
             shard=(rank, 3),
         )
@@ -1120,7 +1279,7 @@ def test_input_split_by_shard_select_runs_every_row_of_the_shard(stub, tmp_path)
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Fixed(4),
         shard=(1, 4),
     )
@@ -1147,7 +1306,7 @@ def test_auto_widens_on_requests_slower_than_max_samples_ticks(stub, tmp_path, m
         to_request,
         parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Auto(initial=6, max_limit=16, seed=0),
     )
     assert (stats.rows_processed, stats.rows_failed) == (24, 0)

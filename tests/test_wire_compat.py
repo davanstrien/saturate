@@ -685,13 +685,15 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
         assert (audio_dir / "c2.wav").read_bytes() == b"RIFFworld"
 
         # 2. TEI bare JSON array -> ParquetSink
+        import pyarrow as pa
+
         tei_dir = tmp_path / "tei"
         s_tei = pump(
             [{"id": "e1", "text": "abcd"}],
             lambda r: make_json_request("/embed", {"inputs": r["text"]}),
             lambda row, arr: {"vec": arr[0]},
             endpoint=srv.endpoint,
-            output=tei_dir,
+            output=ParquetSink(tei_dir, {"vec": pa.list_(pa.float64())}),
             window=Fixed(1),
             id_key="id",
         )
@@ -721,7 +723,7 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             lambda r: make_json_request(r["path"], {}),
             ResponseParser(lambda row, resp: {"status": resp.status_code, "was_none": resp.body is None}),
             endpoint=srv.endpoint,
-            output=null_dir,
+            output=ParquetSink(null_dir, {"status": int, "was_none": bool}),
             window=Fixed(2),
             id_key="id",
         )
@@ -741,7 +743,7 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             lambda r: make_json_request(r["path"], {}),
             lambda row, body: {"ok": True},
             endpoint=srv.endpoint,
-            output=sse_dir,
+            output=ParquetSink(sse_dir, {"ok": bool}),
             window=Fixed(2),
             read_timeout=30.0,
             id_key="id",
@@ -759,7 +761,7 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             lambda r: make_json_request(r["path"], {}),
             lambda row, body: {"ok": body["ok"]},
             endpoint=srv.endpoint,
-            output=huge_dir,
+            output=ParquetSink(huge_dir, {"ok": bool}),
             window=Fixed(2),
             id_key="id",
         )
@@ -932,7 +934,7 @@ def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path, monkey
             lambda r: make_json_request("/null", {}),
             parse_one,
             endpoint=srv.endpoint,
-            output=ParquetSink(tmp_path / "pq"),
+            output=ParquetSink(tmp_path / "pq", {"ok": bool}),
             window=Fixed(2),
             fail_fast=0,
             id_key="id",

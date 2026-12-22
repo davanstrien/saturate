@@ -179,6 +179,9 @@ def default_to_request(row):
     return {"model": "stub", "messages": [{"role": "user", "content": row["text"]}]}
 
 
+REPLY_SCHEMA = {"reply": str}
+
+
 def default_parse(row, resp):
     return {"reply": resp["choices"][0]["message"]["content"]}
 
@@ -193,7 +196,7 @@ def rows(n, start=0):
 
 
 def on_disk(path) -> set[str]:
-    return ParquetSink(str(path)).existing_ids()
+    return saturate.existing_ids(str(path))
 
 
 async def until(condition, what: str, wait_s: float = 10.0) -> None:
@@ -310,7 +313,11 @@ def test_source_failure_lands_the_submitted_rows_then_raises(stub, tmp_path):
         raise SourceBoom("source died at row 10")
 
     with pytest.raises(SourceBoom):
-        run_checked(lambda: pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), flush_every=1000)))
+        run_checked(
+            lambda: pipeline(
+                stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000)
+            )
+        )
     assert on_disk(tmp_path) == {f"r{i}" for i in range(10)}
 
 
@@ -338,7 +345,7 @@ def test_fatal_cancels_in_flight_rows_instead_of_waiting_for_them(stub, tmp_path
             lambda: pipeline(
                 stub.endpoint,
                 rows(2),
-                ParquetSink(str(tmp_path)),
+                ParquetSink(str(tmp_path), REPLY_SCHEMA),
                 to_request=to_request_fatal_on_r1,
                 prepare_workers=1,
             )
@@ -376,7 +383,7 @@ def test_fatal_lands_every_row_that_completed_before_it(stub, tmp_path):
         await pipeline(
             stub.endpoint,
             rows(3),
-            ParquetSink(str(tmp_path), flush_every=1000),
+            ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000),
             to_request=to_request_fatal_on_r2,
             parse=recording_parse,
             prepare_workers=1,
@@ -394,7 +401,11 @@ def test_fail_fast_stores_nothing_when_every_early_row_fails(stub, tmp_path):
     with pytest.raises(FatalTransportError, match="first 4 rows all failed"):
         run_checked(
             lambda: pipeline(
-                stub.endpoint, rows(20), ParquetSink(str(tmp_path)), window=Fixed(1), fail_fast=4
+                stub.endpoint,
+                rows(20),
+                ParquetSink(str(tmp_path), REPLY_SCHEMA),
+                window=Fixed(1),
+                fail_fast=4,
             )
         )
     assert on_disk(tmp_path) == set()
@@ -406,10 +417,16 @@ def test_fail_fast_releases_the_held_errors_once_a_row_succeeds(stub, tmp_path):
     early = {"row 0", "row 1", "row 2"}
     stub.status_for = lambda request: 400 if content(request) in early else 200
     stats = run_checked(
-        lambda: pipeline(stub.endpoint, rows(10), ParquetSink(str(tmp_path)), window=Fixed(1), fail_fast=8)
+        lambda: pipeline(
+            stub.endpoint,
+            rows(10),
+            ParquetSink(str(tmp_path), REPLY_SCHEMA),
+            window=Fixed(1),
+            fail_fast=8,
+        )
     )
     assert (stats.rows_processed, stats.rows_failed) == (7, 3)
-    sink = ParquetSink(str(tmp_path))
+    sink = ParquetSink(str(tmp_path), REPLY_SCHEMA)
     assert sink.existing_ids() == {f"r{i}" for i in range(10)}
     assert sink.existing_ids(retry_errors=True) == {f"r{i}" for i in range(3, 10)}
 
@@ -448,7 +465,7 @@ def test_caller_cancellation_lands_the_completed_rows_and_cleans_up(stub, tmp_pa
             parsed.append(f"r{row['text'].split()[-1]}")
             return default_parse(row, resp)
 
-        sink = ParquetSink(str(tmp_path), flush_every=1000)
+        sink = ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000)
         task = asyncio.ensure_future(
             pipeline(stub.endpoint, rows(200), sink, parse=recording_parse, clients=clients, gate=never)
         )
@@ -475,7 +492,13 @@ def test_a_second_cancel_does_not_hang_the_run(stub, tmp_path):
             return default_parse(row, resp)
 
         task = asyncio.ensure_future(
-            pipeline(stub.endpoint, rows(200), ParquetSink(str(tmp_path)), parse=recording_parse, gate=never)
+            pipeline(
+                stub.endpoint,
+                rows(200),
+                ParquetSink(str(tmp_path), REPLY_SCHEMA),
+                parse=recording_parse,
+                gate=never,
+            )
         )
         await until(lambda: len(parsed) >= 6, "six rows parsed")
         task.cancel()
@@ -543,7 +566,9 @@ def test_an_input_stuck_in_next_does_not_hold_up_a_cancel(stub, tmp_path):
         yield from rows(3, start=3)
 
     async def go():
-        task = asyncio.ensure_future(pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path))))
+        task = asyncio.ensure_future(
+            pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA))
+        )
         await until(lambda: stub.requests >= 3, "three rows sent")
         await asyncio.sleep(0.1)
         task.cancel()
@@ -570,7 +595,7 @@ def test_a_cancel_waits_for_a_write_in_progress(stub, tmp_path):
             super().flush()
 
     async def go():
-        sink = SlowFlush(str(tmp_path), flush_every=5)
+        sink = SlowFlush(str(tmp_path), REPLY_SCHEMA, flush_every=5)
         task = asyncio.ensure_future(pipeline(stub.endpoint, rows(200), sink))
         await until(flushing.is_set, "a flush in progress")
         task.cancel()
@@ -633,7 +658,11 @@ def test_a_cancel_landing_as_a_row_is_handed_over_loses_nothing(stub, tmp_path):
     async def go():
         holder["task"] = asyncio.current_task()
         await pipeline(
-            stub.endpoint, rows(1), ParquetSink(str(tmp_path)), parse=parse_then_cancel, fail_fast=0
+            stub.endpoint,
+            rows(1),
+            ParquetSink(str(tmp_path), REPLY_SCHEMA),
+            parse=parse_then_cancel,
+            fail_fast=0,
         )
 
     with pytest.raises(asyncio.CancelledError):
@@ -728,7 +757,9 @@ def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
         released.wait(10)
 
     async def go():
-        task = asyncio.ensure_future(pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path))))
+        task = asyncio.ensure_future(
+            pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA))
+        )
         await until(lambda: stub.requests >= 1, "the row sent")
         await asyncio.sleep(0.2)  # its 400 is back and held
         task.cancel()
@@ -951,7 +982,9 @@ def test_a_zero_flush_interval_means_no_timer():
 
 def test_any_2xx_is_a_success(stub, tmp_path, no_retries):
     stub.status_for = lambda request: 201
-    stats = run_checked(lambda: pipeline(stub.endpoint, rows(3), ParquetSink(str(tmp_path)), fail_fast=0))
+    stats = run_checked(
+        lambda: pipeline(stub.endpoint, rows(3), ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=0)
+    )
     assert (stats.rows_processed, stats.rows_failed) == (3, 0)
 
 
@@ -985,7 +1018,9 @@ def test_a_proxy_page_for_every_request_ends_the_run_through_the_breaker(stub, t
     stays open and the run ends when the breaker gives up."""
     stub.raw_for = lambda request: b"<html>maintenance</html>"
     with pytest.raises(FatalTransportError, match="not coming back"):
-        run_checked(lambda: pipeline(stub.endpoint, rows(20), ParquetSink(str(tmp_path)), fail_fast=0))
+        run_checked(
+            lambda: pipeline(stub.endpoint, rows(20), ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=0)
+        )
     assert stub.probes == 0 and stub.requests >= 4  # real trials only; never closed on the page
 
 
@@ -1005,7 +1040,7 @@ def test_a_later_row_does_not_restart_the_flush_interval(tmp_path, monkeypatch):
     clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
     monkeypatch.setattr(saturate.sink, "time", clock)
     monkeypatch.setattr(saturate.writer, "time", clock)
-    sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.5)
+    sink = ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000, flush_interval_s=0.5)
     buffered_since = sink_hooks(sink).buffered_since
     assert buffered_since is not None
     writer = saturate.writer._Writer(sink, saturate.Stats())
@@ -1027,7 +1062,7 @@ def _flush_ids(tmp_path):
             yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
             await release.wait()
 
-        sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.05)
+        sink = ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000, flush_interval_s=0.05)
         task = asyncio.ensure_future(drain(source(), sink))
         await until(lambda: bool(list(tmp_path.glob("part-*.parquet"))), "a part flushed while open")
         release.set()
@@ -1067,7 +1102,7 @@ def test_a_trickling_stream_cannot_hold_a_row_past_the_flush_interval(tmp_path):
                 super().flush()
                 loop.call_soon_threadsafe(flushed.set)
 
-        sink = TimingSink(str(tmp_path), flush_every=1000, flush_interval_s=0.25)
+        sink = TimingSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000, flush_interval_s=0.25)
         task = asyncio.ensure_future(drain(source(), sink))
         try:
             await asyncio.wait_for(flushed.wait(), timeout=1.0)
@@ -1105,7 +1140,7 @@ def test_the_default_retry_budget_holds_a_retry_of_a_slow_request(
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(1),
         read_timeout=1.0,
         retry_budget_s=retry_budget_s,
@@ -1131,7 +1166,7 @@ def test_a_row_whose_attempts_fail_differently_keeps_the_first_failure(stub, tmp
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(1),
         retry_budget_s=10.0,
         fail_fast=0,
@@ -1154,7 +1189,7 @@ def test_a_response_with_malformed_usage_lands_its_row(stub, tmp_path):
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(1),
         fail_fast=0,
     )
@@ -1600,7 +1635,7 @@ def test_a_run_that_loses_a_row_raises_and_writes_no_marker(stub, tmp_path, monk
             default_to_request,
             default_parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, REPLY_SCHEMA),
             window=Fixed(2),
             fail_fast=0,
         )
@@ -1610,7 +1645,7 @@ def test_a_run_that_loses_a_row_raises_and_writes_no_marker(stub, tmp_path, monk
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(2),
         fail_fast=0,
     )  # the re-run fills the gap
@@ -1627,7 +1662,7 @@ def test_writer_flush_due_in_returns_none_after_failure(tmp_path):
     from saturate.stats import Stats
     from saturate.writer import _Writer
 
-    sink = ParquetSink(tmp_path / "out", flush_every=100, flush_interval_s=0.01)
+    sink = ParquetSink(tmp_path / "out", REPLY_SCHEMA, flush_every=100, flush_interval_s=0.01)
     w = _Writer(sink, Stats())
     try:
         w._oldest_unflushed = time.monotonic() - 10.0  # overdue

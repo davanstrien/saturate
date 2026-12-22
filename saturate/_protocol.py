@@ -16,6 +16,10 @@ class _LegacyLayoutError(ValueError):
     """Raised on legacy pre-0.5.0 layouts (`_manifest/` or inline `error` column in parts)."""
 
 
+class _SchemaMismatchError(ValueError):
+    """Raised when existing Parquet parts on disk do not match ParquetSink's declared schema."""
+
+
 def cap_error(error: str, max_bytes: int = MAX_ERROR_BYTES) -> str:
     """Cap a diagnostic string to `max_bytes` UTF-8 bytes with a truncation marker.
 
@@ -53,7 +57,7 @@ class Resumable(Protocol):
 class Sink(Resumable, Protocol):
     """What a run needs from an output: the ids it holds, and somewhere to put a record. Anything
     with these three methods is a sink. The optional extras (probe, buffered_since, begin_run,
-    write_telemetry, write_stats, write_marker, rows_demoted, error_only_ids and two settings)
+    write_telemetry, write_stats, write_marker, error_only_ids and two settings)
     are read in one place, saturate.sink.sink_hooks()."""
 
     def append(self, record: dict[str, Any], /) -> None: ...
@@ -76,7 +80,6 @@ class SinkHooks:
     write_marker: Callable[[Shard], None] | None  # the shard is complete
     telemetry_every_ticks: int
     buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
-    rows_demoted: Callable[[], int] = lambda: 0  # cumulative rows flush demoted to errors
     error_only_ids: Callable[[], set[str]] = lambda: set()  # error-only ids from last existing_ids()
 
 
@@ -94,6 +97,5 @@ def sink_hooks(sink: Resumable) -> SinkHooks:
         write_marker=getattr(sink, "write_marker", None),
         telemetry_every_ticks=max(1, ticks),
         buffered_since=getattr(sink, "buffered_since", None),
-        rows_demoted=lambda: getattr(sink, "rows_demoted", 0),
         error_only_ids=lambda: getattr(sink, "error_only_ids", set()),
     )

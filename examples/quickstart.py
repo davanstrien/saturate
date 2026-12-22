@@ -62,6 +62,7 @@ def main() -> None:
             parse,
             endpoint,
             f"hf://datasets/{repo}/data",
+            schema={"instruction": str, "response": str},
         )
     unresolved = stats.rows_failed + stats.rows_errored_prior
     if unresolved:

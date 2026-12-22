@@ -1,13 +1,16 @@
-"""Type rules for ParquetSink: what a pinned column may hold and the type its values are stored
-as (dynamic mode), and which record keys a declared schema lacks (declared mode).
+"""Fixed-schema validation helpers for ParquetSink.
 
-ParquetSink owns the pin (the schema the first parts fixed) and calls these pure functions to
-check each row against it. Nothing here does I/O or holds state.
+Pure functions over `pyarrow.Schema` and Python rows: Parquet read-back safety, temporal
+materialization, non-nullable enforcement, undeclared nested key detection, and strict
+Python-to-Arrow type checks. Nothing here does I/O or holds state.
 """
 
 from __future__ import annotations
 
+import numbers
 import re
+from collections.abc import Collection, Mapping
+from typing import Any
 
 import pyarrow as pa
 
@@ -35,18 +38,11 @@ def pyarrow_version() -> tuple[int, int]:
     return (major, minor)
 
 
-def is_list(arrow_type: pa.DataType) -> bool:
-    return pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type)
-
-
-def is_nested(arrow_type: pa.DataType) -> bool:
-    return pa.types.is_struct(arrow_type) or is_list(arrow_type)
-
-
 def _is_sequence(arrow_type: pa.DataType) -> bool:
     """List-like Arrow types whose items live in `.value_type` / `.value_field`."""
     return (
-        is_list(arrow_type)
+        pa.types.is_list(arrow_type)
+        or pa.types.is_large_list(arrow_type)
         or pa.types.is_fixed_size_list(arrow_type)
         or pa.types.is_list_view(arrow_type)
         or pa.types.is_large_list_view(arrow_type)
@@ -65,87 +61,12 @@ def _unwrap_type(arrow_type: pa.DataType) -> pa.DataType:
             return arrow_type
 
 
-def is_untyped(arrow_type: pa.DataType) -> bool:
-    """A type with no typed leaf (null, list<null>, fixed_size_list<null>, map<K, null>,
-    struct<>, ...): inferred from values that carry no information, so it can never be a pin —
-    a later real value must be free to set it."""
-    if pa.types.is_null(arrow_type):
-        return True
-    if is_list(arrow_type) or pa.types.is_fixed_size_list(arrow_type):
-        return is_untyped(arrow_type.value_type)
-    if pa.types.is_map(arrow_type):
-        return is_untyped(arrow_type.item_type)
-    if pa.types.is_struct(arrow_type):
-        return all(is_untyped(field.type) for field in arrow_type)
-    return False
-
-
-def _field_with_type(field: pa.Field, arrow_type: pa.DataType, *, force_nullable: bool) -> pa.Field:
-    return pa.field(field.name, arrow_type, nullable=True if force_nullable else field.nullable)
-
-
-def without_untyped(arrow_type: pa.DataType, *, force_nullable: bool = False) -> pa.DataType | None:
-    """`arrow_type` with every untyped field removed, or None when nothing typed is left: a
-    struct field only ever seen as None (or as empty lists) is dropped, and so is a struct left
-    with no field. This is the type a parquet file stores and the pin holds. A null type is never
-    written, because a later file that types the field cannot be read beside it
-    (pq.read_table(dir) cannot cast string to null). With `force_nullable=True` (dynamic mode),
-    every field that Arrow permits to be nullable is normalized to `nullable=True` so resuming a
-    declared non-nullable output dynamically never fails when padding absent fields."""
-    if pa.types.is_null(arrow_type):
-        return None
-    if is_list(arrow_type):
-        item = without_untyped(arrow_type.value_type, force_nullable=force_nullable)
-        if item is None:
-            return None
-        item_field = _field_with_type(arrow_type.value_field, item, force_nullable=force_nullable)
-        return pa.large_list(item_field) if pa.types.is_large_list(arrow_type) else pa.list_(item_field)
-    if pa.types.is_struct(arrow_type):
-        fields = [
-            _field_with_type(f, typed, force_nullable=force_nullable)
-            for f in arrow_type
-            if (typed := without_untyped(f.type, force_nullable=force_nullable)) is not None
-        ]
-        return pa.struct(fields) if fields else None
-    if pa.types.is_fixed_size_list(arrow_type):
-        item = without_untyped(arrow_type.value_type, force_nullable=force_nullable)
-        if item is None:
-            return None
-        return pa.list_(
-            _field_with_type(arrow_type.value_field, item, force_nullable=force_nullable),
-            arrow_type.list_size,
-        )
-    if pa.types.is_map(arrow_type):
-        item = without_untyped(arrow_type.item_type, force_nullable=force_nullable)
-        if item is None:
-            return None
-        # Arrow requires map keys to stay non-nullable; normalize only the item field.
-        return pa.map_(
-            arrow_type.key_field,
-            _field_with_type(arrow_type.item_field, item, force_nullable=force_nullable),
-            keys_sorted=arrow_type.keys_sorted,
-        )
-    return arrow_type
-
-
-def without_untyped_schema(schema: pa.Schema, *, force_nullable: bool = False) -> pa.Schema:
-    """`schema` with its untyped columns dropped and the untyped fields removed from the rest
-    (`without_untyped`)."""
-    fields = [
-        _field_with_type(f, typed, force_nullable=force_nullable)
-        for f in schema
-        if (typed := without_untyped(f.type, force_nullable=force_nullable)) is not None
-    ]
-    return pa.schema(fields)
-
-
 def parquet_type_issue(
     path: str,
     arrow_type: pa.DataType,
     *,
     nullable: bool = True,
     nullable_ancestor: bool = False,
-    allow_top_empty_struct: bool = False,
     pa_ver: tuple[int, int] | None = None,
 ) -> str | None:
     """Return an actionable diagnostic if `arrow_type` cannot be written to Parquet and read
@@ -159,7 +80,6 @@ def parquet_type_issue(
             unwrapped,
             nullable=nullable,
             nullable_ancestor=nullable_ancestor,
-            allow_top_empty_struct=False,
             pa_ver=ver,
         )
 
@@ -200,9 +120,7 @@ def parquet_type_issue(
     child_ancestor = nullable_ancestor or nullable
     if pa.types.is_struct(arrow_type):
         if len(arrow_type) == 0:
-            if not allow_top_empty_struct:
-                return f"{path}: {arrow_type} has an empty struct, which parquet cannot store"
-            return None
+            return f"{path}: {arrow_type} has an empty struct, which parquet cannot store"
         names = [field.name for field in arrow_type]
         if len(names) != len(set(names)):
             dups = sorted({name for name in names if names.count(name) > 1})
@@ -216,7 +134,6 @@ def parquet_type_issue(
                 field.type,
                 nullable=field.nullable,
                 nullable_ancestor=child_ancestor,
-                allow_top_empty_struct=False,
                 pa_ver=ver,
             )
             if issue is not None:
@@ -237,7 +154,6 @@ def parquet_type_issue(
                 field.type,
                 nullable=field.nullable,
                 nullable_ancestor=map_ancestor,
-                allow_top_empty_struct=False,
                 pa_ver=ver,
             )
             if issue is not None:
@@ -252,7 +168,6 @@ def parquet_type_issue(
             child.type,
             nullable=child.nullable,
             nullable_ancestor=child_ancestor,
-            allow_top_empty_struct=False,
             pa_ver=ver,
         )
         if issue is not None:
@@ -273,10 +188,18 @@ def validate_parquet_schema(
             field.type,
             nullable=field.nullable,
             nullable_ancestor=False,
-            allow_top_empty_struct=False,
         )
         if issue is not None:
             raise exc_type(f"{prefix}{issue}")
+
+
+def has_dictionary_leaf(arrow_type: pa.DataType) -> bool:
+    """Whether `arrow_type` contains a dictionary-encoded type at top level or nested depth."""
+    while isinstance(arrow_type, pa.BaseExtensionType):
+        arrow_type = arrow_type.storage_type
+    if pa.types.is_dictionary(arrow_type):
+        return True
+    return any(has_dictionary_leaf(arrow_type.field(i).type) for i in range(arrow_type.num_fields))
 
 
 def has_temporal_leaf(arrow_type: pa.DataType) -> bool:
@@ -380,129 +303,16 @@ def check_non_nullable(table: pa.Table) -> None:
             _check_non_nullable_array(field.name, field, chunk)
 
 
-def check_storable(column: str, arrow_type: pa.DataType) -> None:
-    """Raise TypeError when Parquet cannot store and read back values of `arrow_type`."""
-    issue = parquet_type_issue(
-        column,
-        arrow_type,
-        nullable=True,
-        nullable_ancestor=False,
-        allow_top_empty_struct=True,
-    )
-    if issue is not None:
-        raise TypeError(issue)
-
-
-def _is_number(arrow_type: pa.DataType) -> bool:
-    return pa.types.is_integer(arrow_type) or pa.types.is_floating(arrow_type)  # bool is not an integer here
-
-
-def _is_text(arrow_type: pa.DataType) -> bool:
-    return pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type)
-
-
-def _is_bytes(arrow_type: pa.DataType) -> bool:
-    return pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type)
-
-
-SCALAR_KINDS = (
-    pa.types.is_decimal,
-    pa.types.is_timestamp,
-    pa.types.is_date,
-    pa.types.is_time,
-    pa.types.is_duration,
-    pa.types.is_boolean,
-    _is_text,
-    _is_bytes,
-)
-
-
-def same_kind(value_type: pa.DataType, pinned_type: pa.DataType) -> bool:
-    """Whether scalar values of `value_type` may be stored in a column pinned to `pinned_type`:
-    the same kind of thing, with the value-level check left to a safe cast (2 fits int32; 0.5
-    into int64 is refused by the cast). Kinds never cross: a float into an int column, an int
-    into a string column, a bool into an int column are conflicts, because a cast there
-    rewrites the value rather than records it."""
-    if _is_number(value_type) and _is_number(pinned_type):
-        return not (pa.types.is_floating(value_type) and pa.types.is_integer(pinned_type))
-    return any(kind(value_type) and kind(pinned_type) for kind in SCALAR_KINDS)
-
-
-def fit(value_type: pa.DataType, pinned_type: pa.DataType) -> pa.DataType | None:
-    """The type that values of `value_type` are stored as in a column pinned to `pinned_type`;
-    None when they do not fit. Usually that is `pinned_type` itself: the same type, an untyped
-    one (nulls), or a scalar of the same kind (`same_kind`). Lists and structs are checked item
-    by item and field by field (`_fit_struct`). A pinned field's type never changes."""
-    if value_type == pinned_type or is_untyped(value_type):
-        return pinned_type
-    if pa.types.is_struct(value_type) and pa.types.is_struct(pinned_type):
-        return _fit_struct(value_type, pinned_type)
-    if is_list(value_type) and is_list(pinned_type):
-        item = fit(value_type.value_type, pinned_type.value_type)
-        if item is None:
-            return None
-        vf = pinned_type.value_field
-        item_field = pa.field(vf.name, item, vf.nullable)
-        return pa.large_list(item_field) if pa.types.is_large_list(pinned_type) else pa.list_(item_field)
-    if pa.types.is_fixed_size_list(value_type) and pa.types.is_fixed_size_list(pinned_type):
-        if value_type.list_size != pinned_type.list_size:
-            return None
-        item = fit(value_type.value_type, pinned_type.value_type)
-        if item is None:
-            return None
-        vf = pinned_type.value_field
-        return pa.list_(pa.field(vf.name, item, vf.nullable), pinned_type.list_size)
-    if pa.types.is_map(value_type) and pa.types.is_map(pinned_type):
-        if pinned_type.keys_sorted and not value_type.keys_sorted:
-            return None
-        if value_type.key_type != pinned_type.key_type:
-            return None
-        item = fit(value_type.item_type, pinned_type.item_type)
-        if item is None:
-            return None
-        itf = pinned_type.item_field
-        return pa.map_(
-            pinned_type.key_field,
-            pa.field(itf.name, item, itf.nullable),
-            keys_sorted=pinned_type.keys_sorted,
-        )
-    return pinned_type if same_kind(value_type, pinned_type) else None
-
-
-def _fit_struct(value_type: pa.StructType, pinned_type: pa.StructType) -> pa.StructType | None:
-    """A struct value against a pinned struct. A pinned field the value lacks is stored as null.
-    A field the pin also has must fit the pinned field's type. A typed field the pin lacks is
-    appended to the pinned struct, in the order the fields arrive."""
-    fields = list(pinned_type)
-    pinned_names = [field.name for field in pinned_type]
-    for field in value_type:
-        if field.name in pinned_names:
-            i = pinned_names.index(field.name)
-            inner = fit(field.type, fields[i].type)
-            if inner is None:
-                return None
-            fields[i] = pa.field(field.name, inner, fields[i].nullable)
-        else:
-            typed = without_untyped(field.type)
-            if typed is not None:
-                fields.append(pa.field(field.name, typed))
-    return pa.struct(fields)
-
-
-def cast_columns(table: pa.Table, schema: pa.Schema) -> pa.Table:
-    """`table` with each column cast to its type in `schema`. The cast is safe (values that do
-    not fit raise) and matches struct fields by name."""
-    for i, field in enumerate(table.schema):
-        target = schema.field(field.name).type
-        if target != field.type:
-            table = table.set_column(i, pa.field(field.name, target), table.column(i).cast(target))
-    return table
-
-
 def _pair_key(item: object) -> str | None:
-    """Field name if `item` is a `(str, value)` pair, else None."""
-    if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
-        return item[0]
+    """Field name if `item` is a `(str | bytes, value)` pair, else None."""
+    if isinstance(item, (list, tuple)) and len(item) == 2:
+        if isinstance(item[0], str):
+            return item[0]
+        if isinstance(item[0], bytes):
+            try:
+                return item[0].decode("utf-8")
+            except UnicodeDecodeError:
+                return None
     return None
 
 
@@ -546,13 +356,32 @@ def _undeclared_struct(value: object, struct_type: pa.StructType, path: str) -> 
     return found
 
 
-def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
+def _as_sequence_items(value: Any) -> Collection[Any] | None:
+    """Return iterable items for any Python collection or Arrow-compatible array (`__array__`)
+    that PyArrow may convert as a sequence/map list, excluding strings, bytes, and mappings."""
+    if isinstance(value, (list, tuple)):
+        return value
+    if hasattr(value, "__array__") and hasattr(value, "tolist"):
+        converted = value.tolist()
+        if isinstance(converted, list):
+            return converted
+    if isinstance(value, Collection) and not isinstance(value, (str, bytes, bytearray, memoryview, Mapping)):
+        return value
+    return None
+
+
+def _undeclared_keys(value: Any, declared_type: pa.DataType, path: str) -> list[str]:
     """The paths of the dict keys in `value` (at any depth, inside lists and maps too) that
     `declared_type` has no struct field for, e.g. "m.b" or "items[].z"."""
     if pa.types.is_struct(declared_type):
         return _undeclared_struct(value, declared_type, path)
-    if isinstance(value, (list, tuple)) and _is_sequence(declared_type):
-        return [k for item in value for k in _undeclared_keys(item, declared_type.value_type, f"{path}[]")]
+    if _is_sequence(declared_type):
+        items = _as_sequence_items(value)
+        if items is not None:
+            return [
+                k for item in items for k in _undeclared_keys(item, declared_type.value_type, f"{path}[]")
+            ]
+        return []
     if pa.types.is_map(declared_type):
         if isinstance(value, dict):
             key_path = f"{path}[].{declared_type.key_field.name}"
@@ -562,19 +391,87 @@ def _undeclared_keys(value, declared_type: pa.DataType, path: str) -> list[str]:
                 found.extend(_undeclared_keys(k, declared_type.key_type, key_path))
                 found.extend(_undeclared_keys(v, declared_type.item_type, item_path))
             return found
-        if isinstance(value, (list, tuple)):
+        items = _as_sequence_items(value)
+        if items is not None:
             entry_type = pa.struct([declared_type.key_field, declared_type.item_field])
-            return [k for entry in value for k in _undeclared_keys(entry, entry_type, f"{path}[]")]
+            return [k for entry in items for k in _undeclared_keys(entry, entry_type, f"{path}[]")]
     return []
 
 
-def outside_declared(record: dict, schema: pa.Schema) -> list[str]:
+def outside_declared(record: dict[str, Any], schema: pa.Schema) -> list[str]:
     """The fields of `record`, top level or nested, that the declared `schema` lacks. Arrow
     would drop an undeclared struct key without a word, losing the value."""
-    found = []
+    found: list[str] = []
     for key, value in record.items():
         if key in schema.names:
             found.extend(_undeclared_keys(value, schema.field(key).type, key))
         else:
             found.append(key)
     return sorted(set(found))
+
+
+def _check_python_types(value: Any, dtype: pa.DataType, path: str) -> None:
+    """Reject silent PyArrow `from_pylist` coercions (str<->binary, bool->number, float->int)."""
+    if value is None or isinstance(value, pa.Scalar):
+        return
+    dtype = _unwrap_type(dtype)
+    if (
+        pa.types.is_binary(dtype)
+        or pa.types.is_large_binary(dtype)
+        or pa.types.is_fixed_size_binary(dtype)
+        or pa.types.is_binary_view(dtype)
+    ):
+        if isinstance(value, str):
+            raise TypeError(f"{path}: expected bytes for {dtype}, got str")
+        return
+    if pa.types.is_string(dtype) or pa.types.is_large_string(dtype) or pa.types.is_string_view(dtype):
+        if isinstance(value, (bytes, bytearray, memoryview, pa.Buffer)):
+            raise TypeError(f"{path}: expected str for {dtype}, got {type(value).__name__}")
+        return
+    if pa.types.is_integer(dtype):
+        if isinstance(value, bool) or (
+            isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral)
+        ):
+            raise TypeError(f"{path}: expected int for {dtype}, got {type(value).__name__}")
+        return
+    if pa.types.is_floating(dtype) or pa.types.is_decimal(dtype):
+        if isinstance(value, bool):
+            raise TypeError(f"{path}: expected number for {dtype}, got bool")
+        return
+    if pa.types.is_struct(dtype):
+        if isinstance(value, dict):
+            for field in dtype:
+                if field.name in value:
+                    _check_python_types(value[field.name], field.type, f"{path}.{field.name}")
+        elif isinstance(value, tuple) and len(value) == len(dtype):
+            for field, item in zip(dtype, value, strict=True):
+                _check_python_types(item, field.type, f"{path}.{field.name}")
+        elif isinstance(value, list):
+            for field, item in zip(dtype, value, strict=False):
+                if _pair_key(item) == field.name:
+                    _check_python_types(item[1], field.type, f"{path}.{field.name}")
+        return
+    if _is_sequence(dtype):
+        items = _as_sequence_items(value)
+        if items is not None:
+            for item in items:
+                _check_python_types(item, dtype.value_type, f"{path}[]")
+        return
+    if pa.types.is_map(dtype):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                _check_python_types(k, dtype.key_type, f"{path}[].{dtype.key_field.name}")
+                _check_python_types(v, dtype.item_type, f"{path}[].{dtype.item_field.name}")
+        else:
+            items = _as_sequence_items(value)
+            if items is not None:
+                entry_type = pa.struct([dtype.key_field, dtype.item_field])
+                for entry in items:
+                    _check_python_types(entry, entry_type, f"{path}[]")
+
+
+def check_python_types(record: dict[str, Any], schema: pa.Schema) -> None:
+    """Reject silent PyArrow `from_pylist` coercions at top level and nested depth."""
+    for field in schema:
+        if field.name in record:
+            _check_python_types(record[field.name], field.type, field.name)

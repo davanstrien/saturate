@@ -49,7 +49,9 @@ def test_classify_sample_resume_retry_and_extend(classify, capsys):
         assert json.loads(captured.out)["rows_failed"] == 1
         assert "r1: positive" in captured.err
         table = pq.read_table("labels")
-        assert table.schema == pa.schema({"id": pa.string(), "label": pa.string()})
+        assert table.schema == pa.schema(
+            [pa.field("id", pa.string(), nullable=False), ("label", pa.string())]
+        )
         assert table.to_pylist() == [{"id": "r1", "label": "positive"}]
         errors = dict(read_errors("labels"))
         assert set(errors) == {"r2"} and "finish_reason" in errors["r2"]

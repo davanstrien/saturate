@@ -14,7 +14,7 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.transport
-from saturate import FatalTransportError, Fixed, pump, read_errors, read_output
+from saturate import FatalTransportError, Fixed, ParquetSink, pump, read_errors, read_output
 
 # what the server does with a row: (status of the first attempt, whether later attempts succeed)
 FAULTS = {
@@ -83,7 +83,7 @@ def run(stub, out, rows, retry_errors=False):
         lambda r: {"model": "stub", "messages": [{"role": "user", "content": r["text"]}]},
         lambda r, b: {"reply": b["choices"][0]["message"]["content"]},
         endpoint=stub.endpoint,
-        output=out,
+        output=ParquetSink(out, {"reply": str}),
         window=Fixed(4),
         fail_fast=0,
         retry_budget_s=30.0,

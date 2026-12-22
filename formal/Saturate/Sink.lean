@@ -125,8 +125,8 @@ def bad : Row → Option Diagnostic
   | .failure id msg => some (id, msg)
   | _ => none
 
-/-- Frozen input after salvage/demotion. `name` is the stable (ms,seq,uuid)
-identity shared by the part and every numbered JSONL chunk. -/
+/-- Frozen prepared flush. `name` is the stable (ms,seq,uuid) identity shared
+by the part and every numbered JSONL chunk. -/
 structure PendingFlush where
   name : Nat
   rows : List Row
@@ -197,8 +197,11 @@ structure Buffer where
   rows : List Row
   weights : List Nat
 
-def commitPending (p : PendingFlush) (buf : Buffer) : Buffer :=
-  ⟨buf.rows.drop p.rowCount, buf.weights.drop p.rowCount⟩
+def Buffer.empty : Buffer := ⟨[], []⟩
+
+/-- `_commit_pending`: appends are refused while a pending flush is unresolved,
+so committing clears the buffer completely. -/
+def commitPending (_p : PendingFlush) (_buf : Buffer) : Buffer := Buffer.empty
 
 private theorem clear_after_write (p : PendingFlush) (fs : Disk)
     (clear : ¬∃ name, Blocked fs name) :
@@ -231,31 +234,31 @@ private theorem error_durable (p : PendingFlush) (fs : Disk) (id : ID) (msg : Na
 
 /-- Any finite sequence of partially successful calls followed by a successful
 call is exactly one publication (including flags). Other undecodable durable
-parts would make the *entire* reader raise. Historical errors survive healing. -/
+parts would make the *entire* reader raise. Historical errors survive healing.
+Appends are refused while a pending flush is unresolved, so committing clears
+the buffer completely. -/
 theorem pending_flush_idempotent_convergence (p : PendingFlush) (fs : Disk) (masks : List Mask)
-    (clear : ¬∃ name, Blocked fs name) (weights : List Nat) (later : Buffer)
+    (clear : ¬∃ name, Blocked fs name) (weights : List Nat)
     (aligned : weights.length = p.rowCount) :
     let partials := masks.foldl (writePending p) (startWrite fs)
     let final := writePending p partials allKeys
-    let buf : Buffer := ⟨p.rows ++ later.rows, weights ++ later.weights⟩
+    let buf : Buffer := ⟨p.rows, weights⟩
     final = writePending p (startWrite fs) allKeys ∧
     (∀ k, (partials k).written = true → remaining p partials k = false ∧ final k = partials k) ∧
     (∀ k file, payload p k = some file → final k = ⟨some file, true⟩) ∧
     (∃ ids, readOutput (disk final) = .ok ids ∧ ∀ id, .success id ∈ p.rows → ids id) ∧
     (∀ id msg, .failure id msg ∈ p.rows → readErrors (disk final) false id ∧
       (¬successes (disk final) id → readErrors (disk final) true id)) ∧
-    commitPending p buf = later := by
+    buf.rows.length = buf.weights.length ∧
+    commitPending p buf = Buffer.empty := by
   simp only
   refine ⟨finish_after_retries _ _ _, fun k => retry_skips_written _ _ _ k, ?_⟩
   rw [finish_after_retries]
-  refine ⟨?_, ⟨_, ite_eq_right (clear_after_write p fs clear), success_durable p fs⟩, ?_, ?_⟩
+  refine ⟨?_, ⟨_, ite_eq_right (clear_after_write p fs clear), success_durable p fs⟩, ?_, aligned.symm, rfl⟩
   · intro k file hf; simp [writePending, remaining, startWrite, allKeys, hf]
   · intro id msg hm
     have hist := error_durable p fs id msg hm
     exact ⟨hist, fun unresolved => ⟨hist.1, fun _ => unresolved⟩⟩
-  · unfold commitPending
-    simp only [PendingFlush.rowCount, List.drop_left]
-    rw [show p.rows.length = weights.length from aligned.symm, List.drop_left]
 
 end
 end Saturate.Sink

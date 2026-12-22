@@ -8,7 +8,7 @@ re-processing it is safe. Any object satisfying `existing_ids/append/flush`
 (periodically from a worker thread, once more at exit): implement it as a whole-file
 rewrite, never an append, and keep it independent of the append/flush state.
 
-ParquetSink — the full storage CONTRACT (success-only parts + authoritative JSONL
+ParquetSink — fixed-schema storage CONTRACT (success-only parts + authoritative JSONL
 error sidecar + healing). FileSink lives in saturate.file_sink and is re-exported
 here for compatibility.
 """
@@ -26,10 +26,10 @@ import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -57,6 +57,9 @@ from ._protocol import (
     _LegacyLayoutError as _LegacyLayoutError,
 )
 from ._protocol import (
+    _SchemaMismatchError as _SchemaMismatchError,
+)
+from ._protocol import (
     cap_error as cap_error,
 )
 from ._protocol import (
@@ -75,19 +78,14 @@ from .file_sink import (
     FileSink as FileSink,
 )
 from .schema import (
-    cast_columns,
     check_non_nullable,
     check_python_materializable,
-    check_storable,
-    check_temporal_array,
-    fit,
+    check_python_types,
+    has_dictionary_leaf,
     has_non_nullable,
-    is_nested,
-    is_untyped,
+    has_temporal_leaf,
     outside_declared,
     validate_parquet_schema,
-    without_untyped,
-    without_untyped_schema,
 )
 from .settings import Setting
 
@@ -114,7 +112,6 @@ REMOTE_FLUSH_INTERVAL_S = 60.0  # a remote output's: each write there is a slow 
 DEFAULT_FLUSH_BYTES = 128 * 1024 * 1024  # 128 MiB soft part-size threshold (not a process RAM bound)
 _FLUSH_BYTES_SETTING = Setting("flush_bytes", whole=True, low=1, optional=True)
 _FLUSH_INTERVAL_SETTING = settings.seconds("flush_interval_s", optional=True)
-_FALLBACK_MAX_NODES = 512  # node cap for cycle-safe fallback byte sizing when Arrow conversion fails
 
 _NON_RETRYABLE_ERRNOS = frozenset(
     code
@@ -136,6 +133,11 @@ _DECODE_ERRORS = (
     OverflowError,
     NotImplementedError,
 )
+_MISSING_SCHEMA_MSG = (
+    "ParquetSink requires schema=... — e.g. ParquetSink('out/', schema={'text': str}) "
+    "or a pa.Schema / datasets.Features"
+)
+_NO_ATTR = object()
 
 
 class _CorruptErrorFile(ValueError):
@@ -154,6 +156,9 @@ class ArrowSchemaLike(Protocol):
 
     @property
     def arrow_schema(self) -> pa.Schema: ...
+
+
+SchemaInput: TypeAlias = pa.Schema | ArrowSchemaLike | Mapping[str, type | pa.DataType]
 
 
 def _is_non_retryable_write_error(exc: Exception) -> bool:
@@ -200,48 +205,107 @@ def _success_payload(record: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in record.items() if k != "error"}
 
 
-def _resolve_schema(schema: pa.Schema | ArrowSchemaLike | None) -> pa.Schema | None:
-    """Resolve and validate a declared `pyarrow.Schema` or `.arrow_schema` carrier."""
-    if schema is None:
-        return None
-    if isinstance(schema, pa.Schema):
-        declared = schema
-    else:
-        arrow = getattr(schema, "arrow_schema", None)
-        if not isinstance(arrow, pa.Schema):
-            raise TypeError(
-                "declared schema must be a pyarrow.Schema or an object with .arrow_schema "
-                f"returning a pyarrow.Schema (e.g. datasets.Features), got {type(schema).__name__}"
-            )
-        declared = arrow
+def _shorthand_arrow_type(name: str, val: object) -> pa.DataType:
+    """Map one dict-shorthand schema entry to a `pyarrow.DataType` using exact `is` checks."""
+    if val is str:
+        return pa.string()
+    if val is bool:
+        return pa.bool_()
+    if val is int:
+        return pa.int64()
+    if val is float:
+        return pa.float64()
+    if val is bytes:
+        return pa.binary()
+    if isinstance(val, pa.DataType):
+        return val
+    raise TypeError(
+        f"ParquetSink: unsupported schema type for {name!r}: {val!r}; "
+        "supported types are str, int, float, bool, bytes, or a pyarrow.DataType "
+        "such as pa.list_(pa.string())"
+    )
 
-    dups = sorted({name for name in declared.names if declared.names.count(name) > 1})
+
+def _normalize_explicit_schema(explicit: pa.Schema) -> pa.Schema:
+    dups = sorted({name for name in explicit.names if explicit.names.count(name) > 1})
     if dups:
-        raise ValueError(f"declared schema: duplicate field names: {dups}")
-    if "error" in declared.names:
+        raise ValueError(f"ParquetSink: duplicate field names in schema: {dups}")
+    if "error" in explicit.names:
         raise ValueError(
-            "declared schema: remove the 'error' column — in saturate 0.5+, "
+            "ParquetSink: remove the 'error' column — in saturate 0.5+, "
             "part-*.parquet stores successes only and failures live in "
             "__saturate/errors/*.jsonl (read them with read_errors())."
         )
-    if "id" not in declared.names:
-        raise ValueError(
-            "declared schema: missing id. Include id as a string column, e.g. "
-            'pa.schema([("id", pa.string()), ("label", pa.string())]). '
-            "parse() returns only your fields; saturate supplies id."
+    id_metadata: dict[bytes, bytes] | None = None
+    if "id" in explicit.names:
+        id_field = explicit.field("id")
+        if not _is_string_type(id_field.type):
+            raise ValueError(
+                "ParquetSink: 'id' must be string (or omitted; saturate adds 'id' automatically), "
+                f"got {id_field.type}"
+            )
+        id_metadata = id_field.metadata
+        payload_fields = [f for f in explicit if f.name != "id"]
+    else:
+        payload_fields = list(explicit)
+    if not payload_fields:
+        raise ValueError("ParquetSink: schema must declare at least one payload column")
+    return pa.schema(
+        [pa.field("id", pa.string(), nullable=False, metadata=id_metadata), *payload_fields],
+        metadata=explicit.metadata,
+    )
+
+
+def _resolve_schema(schema: SchemaInput) -> pa.Schema:
+    """Resolve and validate a required fixed schema (`pa.Schema`, `.arrow_schema` carrier such
+    as `datasets.Features`, or dict shorthand `{'text': str, ...}`)."""
+    if schema is None:
+        raise ValueError(_MISSING_SCHEMA_MSG)
+
+    # Dispatch order is critical: `datasets.Features` subclasses `dict` and exposes `.arrow_schema`.
+    if isinstance(schema, pa.Schema):
+        resolved = _normalize_explicit_schema(schema)
+    elif (arrow := getattr(schema, "arrow_schema", _NO_ATTR)) is not _NO_ATTR:
+        if not isinstance(arrow, pa.Schema):
+            raise TypeError(
+                "ParquetSink: schema must be a dict shorthand ({'text': str}), pyarrow.Schema, "
+                "or object with .arrow_schema returning a pyarrow.Schema (e.g. datasets.Features), "
+                f"got {type(schema).__name__} with .arrow_schema={type(arrow).__name__}"
+            )
+        resolved = _normalize_explicit_schema(arrow)
+    elif isinstance(schema, Mapping):
+        if not schema:
+            raise ValueError("ParquetSink: schema must declare at least one column")
+        fields: list[pa.Field] = []
+        for name, val in schema.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"ParquetSink: schema column names must be non-empty strings, got {name!r}")
+            if name == "id":
+                raise ValueError(
+                    "ParquetSink: dict schema describes payload columns only — "
+                    "saturate adds 'id' automatically"
+                )
+            if name == "error":
+                raise ValueError(
+                    "ParquetSink: 'error' is reserved — failures are written to "
+                    "__saturate/errors/*.jsonl (read them with read_errors())"
+                )
+            fields.append(pa.field(name, _shorthand_arrow_type(name, val), nullable=True))
+        resolved = pa.schema([pa.field("id", pa.string(), nullable=False), *fields])
+    else:
+        raise TypeError(
+            "ParquetSink: schema must be a dict shorthand ({'text': str}), pyarrow.Schema, "
+            f"or object with .arrow_schema (e.g. datasets.Features), got {type(schema).__name__}"
         )
-    id_type = declared.field("id").type
-    if id_type != pa.string():
-        raise ValueError(f"declared schema: id must be string (pa.string()), got {id_type}")
-    validate_parquet_schema(declared, exc_type=ValueError, prefix="declared schema: ")
+
+    validate_parquet_schema(resolved, exc_type=ValueError, prefix="ParquetSink: ")
     # Preflight empty-table construction: catches extension/tensor schemas PyArrow cannot
-    # materialize via from_pylist (e.g. nested/permuted FixedShapeTensor) while allowing
-    # non-nullable user fields.
+    # materialize via from_pylist (e.g. nested/permuted FixedShapeTensor).
     try:
-        pa.Table.from_pylist([], schema=declared)
+        pa.Table.from_pylist([], schema=resolved)
     except (pa.ArrowException, NotImplementedError, TypeError, ValueError) as e:
-        raise ValueError(f"declared schema: cannot materialize rows for this schema: {e}") from e
-    return declared
+        raise ValueError(f"ParquetSink: cannot materialize rows for this schema: {e}") from e
+    return resolved
 
 
 def _str_bytes(s: str) -> int:
@@ -261,175 +325,44 @@ def _safe_error_record_bytes(id_: str, err: str) -> int:
         return 64
 
 
-def _positive_int(val: object) -> int | None:
-    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
-
-
-def _arrow_scalar_bytes(value: pa.Scalar) -> int | None:
-    try:
-        if not value.is_valid:
-            return 8
-        if isinstance(value, pa.StructScalar):
-            return None
-        if isinstance(value, pa.ListScalar):
-            return value.values.nbytes if value.values is not None else 8
-        as_buffer = getattr(value, "as_buffer", None)
-        if callable(as_buffer):
-            buf = as_buffer()
-            if isinstance(buf, pa.Buffer):
-                return buf.size
-        return 8
-    except Exception:
-        return 64
-
-
-def _leaf_bytes(value: object) -> int | None:
-    """Estimated byte weight of a non-container value for fallback sizing, or None for
-    containers. Never raises on hostile objects (e.g. raising `@property nbytes`)."""
-    if value is None or isinstance(value, (bool, int, float)):
-        return 8
-    if isinstance(value, (bytes, bytearray)):
-        return len(value)
-    if isinstance(value, str):
-        return _str_bytes(value)
-    if isinstance(value, (dict, list, tuple)):
-        return None
-    if isinstance(value, pa.Buffer):
-        return value.size
-    if isinstance(value, memoryview):
-        try:
-            return value.nbytes
-        except Exception:
-            return 64
-    if isinstance(value, pa.Scalar):
-        return _arrow_scalar_bytes(value)
-    try:
-        nbytes = _positive_int(getattr(value, "nbytes", None))
-        if nbytes is not None:
-            return nbytes
-    except Exception:
-        pass
-    return 64
-
-
-def _shallow_tail_bytes(item: object) -> int:
-    """One-level estimate of a sequence's tail element when fallback sizing hits `max_nodes`."""
-    lb = _leaf_bytes(item)
-    if lb is not None:
-        return lb
-    if isinstance(item, dict):
-        return 64 + sum((_leaf_bytes(v) or 64) for v in itertools.islice(item.values(), 32))
-    if isinstance(item, (list, tuple)):
-        return 32 + sum((_leaf_bytes(x) or 64) for x in itertools.islice(item, 32))
-    return 64
-
-
-def _fallback_bytes(value: object, max_nodes: int = _FALLBACK_MAX_NODES) -> int:
-    """Cycle-safe, alias-aware, conservative fallback byte estimate used for unprobed declared
-    `append()` rows or when Arrow conversion fails (normal probed/dynamic rows use Arrow's exact
-    `.nbytes`). Active ancestors break cycles cleanly; completed containers memoize so shared
-    DAG aliases multiply per occurrence; containers hitting `max_nodes` extrapolate remaining
-    entries conservatively (including checking a sequence's tail element)."""
-    leaf = _leaf_bytes(value)
-    if leaf is not None:
-        return leaf
-    if max_nodes <= 0:
-        return 64
-
-    memo: dict[int, int] = {}
-    keepalive: dict[int, object] = {}  # prevent id() reuse for temporary containers
-    active: set[int] = set()
-    nodes = 0
-
-    def walk(obj: object) -> int:
-        nonlocal nodes
-        lb = _leaf_bytes(obj)
-        if lb is not None:
-            return lb
-        cid = id(obj)
-        if cid in memo:
-            return memo[cid]
-        if cid in active:
-            return 0
-        if nodes >= max_nodes:
-            return _shallow_tail_bytes(obj)
-        keepalive[cid] = obj
-        active.add(cid)
-        try:
-            if isinstance(obj, (dict, pa.StructScalar)):
-                total = 64
-                seen_n = 0
-                entries_b = 0
-                n_total = len(obj) if isinstance(obj, dict) else len(obj.type)
-                children: list[object] = []
-                # Score direct mapping leaves before descending into child containers so wide
-                # sibling lists cannot starve a later blob field on the same mapping.
-                for k, v in obj.items():
-                    if nodes >= max_nodes:
-                        rem = max(0, n_total - seen_n)
-                        per = max(64, entries_b // seen_n) if seen_n else 64
-                        total += rem * per
-                        break
-                    nodes += 1
-                    seen_n += 1
-                    kb = _str_bytes(k) if type(k) is str else (_leaf_bytes(k) or 64)
-                    vb = _leaf_bytes(v)
-                    if vb is not None:
-                        eb = kb + vb
-                        total += eb
-                        entries_b += eb
-                    else:
-                        total += kb
-                        entries_b += kb + 64
-                        children.append(v)
-                for child in children:
-                    total += walk(child)
-                memo[cid] = total
-                return total
-            if isinstance(obj, (list, tuple)):
-                total = 32
-                seen_n = 0
-                items_b = 0
-                n_total = len(obj)
-                for item in obj:
-                    if nodes >= max_nodes:
-                        rem = max(0, n_total - seen_n)
-                        per = max(8, items_b // seen_n) if seen_n else 64
-                        tail_b = _shallow_tail_bytes(obj[-1])
-                        total += tail_b + max(0, rem - 1) * per if tail_b > per else rem * per
-                        break
-                    nodes += 1
-                    seen_n += 1
-                    ib = walk(item)
-                    total += ib
-                    items_b += ib
-                memo[cid] = total
-                return total
-            return 64
-        finally:
-            active.discard(cid)
-
-    try:
-        return max(1, walk(value))
-    finally:
-        # Clear captured references so the recursive closure's frame cycle cannot retain large
-        # records until cyclic GC runs.
-        keepalive.clear()
-
-
-def _safe_fallback_bytes(value: object) -> int:
-    """Failure-safe wrapper around `_fallback_bytes`: sizing must never abort `append()`."""
-    try:
-        return _fallback_bytes(value)
-    except Exception:
-        return 64
-
-
 def _parquet_bytes(table: pa.Table) -> bytes:
     """Serialize `table` to zstd-compressed Parquet bytes in memory."""
     buf = pa.BufferOutputStream()
     pq.write_table(table, buf, compression="zstd")
     return buf.getvalue().to_pybytes()
+
+
+def _parquet_roundtrip_schema(schema: pa.Schema) -> pa.Schema:
+    """Round-trip a 0-row table through Parquet to obtain the exact on-disk footer schema."""
+    try:
+        raw = _parquet_bytes(schema.empty_table())
+        return pq.ParquetFile(pa.BufferReader(raw), pre_buffer=False).schema_arrow
+    except (pa.ArrowException, NotImplementedError, TypeError, ValueError) as e:
+        raise ValueError(f"ParquetSink: cannot serialize schema to Parquet: {e}") from e
+
+
+def _format_schema_summary(schema: pa.Schema) -> str:
+    cols = ", ".join(f"{f.name}: {f.type}" + ("" if f.nullable else " not null") for f in schema)
+    hf_meta = (schema.metadata or {}).get(b"huggingface")
+    if hf_meta is not None:
+        return f"({cols}) [huggingface={hf_meta.decode('utf-8', 'replace')}]"
+    return f"({cols})"
+
+
+def _check_part_schema(part_path: str, part_schema: pa.Schema, expected: pa.Schema) -> None:
+    """Verify an existing Parquet part's footer matches `expected` (types, nullability, and
+    `b"huggingface"` metadata)."""
+    same_types = part_schema.equals(expected, check_metadata=False)
+    part_hf = (part_schema.metadata or {}).get(b"huggingface")
+    exp_hf = (expected.metadata or {}).get(b"huggingface")
+    if same_types and part_hf == exp_hf:
+        return
+    raise _SchemaMismatchError(
+        f"ParquetSink: schema mismatch in existing part {part_path}: "
+        f"on-disk {_format_schema_summary(part_schema)} != "
+        f"declared {_format_schema_summary(expected)}; "
+        "use the same schema to resume, or write to a new output directory"
+    )
 
 
 def _is_string_type(dtype: pa.DataType) -> bool:
@@ -491,8 +424,14 @@ def _validate_part_table(table: pa.Table) -> None:
         raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
 
 
-def _read_part_ids_from_pf(pf: pq.ParquetFile) -> set[str]:
-    """Read validated `id` values synchronously from an open `ParquetFile`."""
+def _read_part_ids_from_pf(
+    pf: pq.ParquetFile,
+    *,
+    path: str = "",
+    expected_schema: pa.Schema | None = None,
+) -> set[str]:
+    """Read validated `id` values synchronously from an open `ParquetFile`, optionally checking
+    the footer schema against `expected_schema` on the same open handle."""
     schema = pf.schema_arrow
     names = schema.names
     if len(set(names)) != len(names):
@@ -512,12 +451,23 @@ def _read_part_ids_from_pf(pf: pq.ParquetFile) -> set[str]:
         if not isinstance(id_, str) or not id_:
             raise pa.ArrowInvalid(f"invalid id value {id_!r}")
         done.add(id_)
+    if expected_schema is not None:
+        _check_part_schema(path, schema, expected_schema)
     return done
 
 
-def _read_part_ids_from_file(f) -> set[str]:
+def _read_part_ids_from_file(
+    f,
+    *,
+    path: str = "",
+    expected_schema: pa.Schema | None = None,
+) -> set[str]:
     """Read validated `id` values synchronously from a `part-*.parquet` file handle."""
-    return _read_part_ids_from_pf(pq.ParquetFile(f, pre_buffer=False))
+    return _read_part_ids_from_pf(
+        pq.ParquetFile(f, pre_buffer=False),
+        path=path,
+        expected_schema=expected_schema,
+    )
 
 
 def _read_file_with_retry(
@@ -532,17 +482,23 @@ def _read_file_with_retry(
     open_fn: Callable[[str], Any] | None = None,
 ):
     """Open `path` and run `reader(file)`. Demonstrably corrupt bytes (`corrupt_errors`) warn
-    and return None immediately. Legacy layout errors and resource errors always propagate.
-    Transient operational errors retry up to `attempts`; when exhausted (or non-retryable like
-    PermissionError), either raise (`propagate_io=True` for authoritative files) or warn and
-    return None (`propagate_io=False` for best-effort schema seeding)."""
+    and return None immediately. Legacy layout, schema mismatch, and resource errors always
+    propagate. Transient operational errors retry up to `attempts`; when exhausted (or
+    non-retryable like PermissionError), either raise (`propagate_io=True` for authoritative
+    files) or warn and return None."""
     prefix = f"{log_prefix}: " if log_prefix else ""
     opener = (lambda p: fs.open(p, "rb")) if open_fn is None else open_fn
     for i in range(attempts):
         try:
             with opener(path) as f:
                 return reader(f)
-        except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled, _LegacyLayoutError):
+        except (
+            MemoryError,
+            pa.ArrowMemoryError,
+            pa.ArrowCancelled,
+            _LegacyLayoutError,
+            _SchemaMismatchError,
+        ):
             raise
         except corrupt_errors as e:
             log.warning(f"{prefix}skipping unreadable {path}: {e}")
@@ -668,7 +624,6 @@ class _PendingFlush:
     part_name: str | None
     part_bytes: bytes | None
     error_chunks: list[_ErrorChunk]
-    pinned_schema: pa.Schema | None
     label: str
     part_written: bool = False
 
@@ -710,39 +665,36 @@ def _encode_error_chunks(
     return chunks
 
 
-# what a value that cannot be stored raises: Python's conversion errors, and Arrow's own (an
-# ArrowNotImplementedError, e.g. for a uuid.UUID, is a RuntimeError, not a TypeError)
-UNSTORABLE = (TypeError, ValueError, OverflowError, pa.ArrowException)
-
-
 class ParquetSink:
-    """Append success-only Parquet parts and JSONL error sidecars to a local directory or
-    fsspec URI.
+    """Append fixed-schema success-only Parquet parts and JSONL error sidecars to a local
+    directory or fsspec URI.
 
-    This is pump()'s default sink for paths and URIs. `part-*.parquet` stores successes only
-    (`id` + user fields, no `error` column); failures are written to
-    `__saturate/errors/err-*.jsonl` (zero error files on clean runs; read them with
-    `read_errors()`). By default, types are fixed as fields appear. A declared `schema` accepts
-    a `pyarrow.Schema` or any object exposing `.arrow_schema` (such as `datasets.Features`,
-    preserving Arrow metadata), must include string `id`, must NOT include `error`, and allows
-    non-nullable user fields. Flushes are triggered inside `append()` by `flush_every` rows
-    (default 1000), `flush_bytes` estimated buffered payload bytes (default 128 MiB, a soft
-    per-part threshold checked after each append, not a process RAM bound; `None` disables), or
-    the oldest buffered row reaching `flush_interval_s` (`None` uses the local/remote default
-    interval of 10 s / 60 s; `0` disables age-based flushing consistently in both `append()` and
-    the writer — use `flush_every=1` for per-row durability). The writer also enforces the age
-    trigger with no new arrivals.
+    `part-*.parquet` stores successes only (`id` + declared payload fields, no `error` column);
+    failures are written to `__saturate/errors/err-*.jsonl` (zero error files on clean runs;
+    read them with `read_errors()`).
+
+    `schema` is required and accepts:
+    - dict shorthand: `{"text": str, "score": float, "tags": pa.list_(pa.string())}` (payload
+      columns only; saturate adds non-nullable string `id` automatically)
+    - `pyarrow.Schema` or any object exposing `.arrow_schema` (e.g. `datasets.Features`,
+      preserving `b"huggingface"` metadata); `id` may be omitted or declared as string.
+
+    Flushes are triggered inside `append()` by `flush_every` rows (default 1000), `flush_bytes`
+    buffered Arrow payload bytes (default 128 MiB; `None` disables), or the oldest buffered row
+    reaching `flush_interval_s` (`None` uses 10 s locally / 60 s remotely; `0` disables age
+    flushing).
     """
 
     def __init__(
         self,
-        out_uri: str | Path,
+        outdir: str | Path,
+        schema: SchemaInput,
         flush_every: int | None = None,
-        schema: pa.Schema | ArrowSchemaLike | None = None,
-        read_workers: int = 16,
+        *,
+        flush_bytes: int | None = DEFAULT_FLUSH_BYTES,
         flush_interval_s: float | None = None,
         create: bool = True,
-        flush_bytes: int | None = DEFAULT_FLUSH_BYTES,
+        read_workers: int = 16,
     ):
         """`create=False` opens the output for reading only: no repo, bucket or directory is
         created, and a missing output reads as empty (resume checks, existing_ids())."""
@@ -753,11 +705,12 @@ class ParquetSink:
         checked_interval = settings.native(
             "ParquetSink", _FLUSH_INTERVAL_SETTING, flush_interval_s, allow_zero_underflow=False
         )
-        declared = _resolve_schema(schema)
+        resolved = _resolve_schema(schema)
+        parquet_schema = _parquet_roundtrip_schema(resolved)
 
         import fsspec
 
-        self.fs, self.root = fsspec.url_to_fs(os.fspath(out_uri))
+        self.fs, self.root = fsspec.url_to_fs(os.fspath(outdir))
         proto = getattr(self.fs, "protocol", ())  # fsspec: a str or a tuple of aliases — match exactly
         protos = set(proto) if isinstance(proto, (tuple, list)) else {proto}
         local = _is_local_fs(self.fs)
@@ -779,28 +732,20 @@ class ParquetSink:
         )
         self.read_workers = read_workers  # resume read concurrency; 1 = sequential
         self.error_only_ids: set[str] = set()
-        self._buf: list[dict[str, Any]] = []
+        self._schema: pa.Schema = resolved
+        self._parquet_schema: pa.Schema = parquet_schema
+        self._payload_order: tuple[str, ...] = tuple(n for n in resolved.names if n != "id")
+        self._has_non_nullable: bool = has_non_nullable(pa.schema([f for f in resolved if f.name != "id"]))
+        self._has_temporal: bool = any(has_temporal_leaf(f.type) for f in resolved)
+        self._has_dictionary: bool = any(has_dictionary_leaf(f.type) for f in resolved)
+        self._schema_checked: bool = False
+        self._buf: list[pa.RecordBatch | tuple[str, str]] = []
         self._buf_weights: list[int] = []  # per-row byte weights parallel to _buf
         self._buf_bytes: int = 0
         self._buf_since: float | None = None  # monotonic time of the oldest buffered row
-        self._extra_since: float | None = None  # oldest row appended after an in-flight failed flush
         self._pending: _PendingFlush | None = None  # stable pending flush for idempotent retries
-        self._declared: pa.Schema | None = declared
-        self._has_non_nullable: bool = has_non_nullable(declared) if declared is not None else False
-        # dynamic mode: pinned at first sight, extended by new columns and new nested fields
-        self._schema: pa.Schema | None = None
-        self._pinned: dict[str, pa.DataType] = {}  # name -> pinned type (empty until pinned)
-        self._fits: dict[tuple[pa.DataType, pa.DataType], pa.DataType | None] = {}  # (val, pin) -> fit()
-        if declared is not None:
-            self._pin(declared)
-        self._seeded = declared is not None  # dynamic mode reads its pin back from existing parts
-        self.rows_demoted = 0  # rows flush turned into error records (type conflicts, cumulative)
         self._seq = 0  # per-sink flush counter: sorted(names) == write order on ms collisions
         self._telemetry_names: dict[int, str] = {}  # shard rank -> this run's telemetry file
-        self._buf_schema: pa.Schema | None = None  # types of the rows buffered so far (dynamic mode)
-        self._parts: list[str] | None = None  # part listing from existing_ids(), reused by the seed
-        self._probe_cache: tuple[dict, dict[str, Any], pa.Schema | None, int] | None = None
-        # (record, payload_snapshot, dynamic_schema, nbytes)
         # periodic telemetry cadence in controller ticks (~2 s each): about a minute locally;
         # on a remote store every rewrite is a commit, so about five minutes there
         self.telemetry_every_ticks = 30 if local else 150
@@ -827,283 +772,119 @@ class ParquetSink:
             except Exception:
                 pass  # HfFileSystem: directories are implicit beyond the repo itself
 
-    def _read_parquet(self, path: str, reader, attempts: int = 3, *, propagate_io: bool = False):
-        return _read_file_with_retry(
-            self.fs,
-            path,
-            reader,
-            _PARQUET_CORRUPT_ERRORS,
-            attempts=attempts,
-            propagate_io=propagate_io,
-            open_fn=lambda p: _open_part_read(self.fs, p, local=self._local),
-        )
-
     def existing_ids(self, retry_errors: bool = False) -> set[str]:
-        """Exact resume scan: reads `id` projections directly from `part-*.parquet` and reads
-        `__saturate/errors/err-*.jsonl` independently (including when there are zero Parquet
-        parts). Corrupt parts and corrupt JSONL files are warned and skipped; exhausted
-        operational I/O failures and legacy pre-0.5 layouts raise. Returns all recorded ids,
-        or just successful ids with `retry_errors=True`. Either way, `error_only_ids` holds
-        the ids with errors but no success."""
-        done, error_only, valid_parts = _scan_existing(
-            self.fs, self.root, local=self._local, read_workers=self.read_workers
+        """Exact resume scan: reads `id` projections directly from `part-*.parquet` (verifying
+        each valid part's footer schema against this sink's declared schema on the same open
+        handle) and reads `__saturate/errors/err-*.jsonl` independently. Corrupt parts and
+        corrupt JSONL files are warned and skipped; schema mismatches, legacy pre-0.5 layouts,
+        and exhausted operational I/O failures raise."""
+        self._schema_checked = False
+        done, error_only = _scan_existing(
+            self.fs,
+            self.root,
+            local=self._local,
+            read_workers=self.read_workers,
+            expected_schema=self._parquet_schema,
         )
-        self._parts = valid_parts  # exclude corrupt parts rejected during resume from schema seeding
-        if self._declared is None and not self._seeded:
-            self._seed_schema()  # now, before any request is in flight, not at the first probe
-        self.error_only_ids = error_only  # skipped unless retry_errors: resume says how many
+        self._schema_checked = True
+        self.error_only_ids = error_only
         return done if retry_errors else done | error_only
 
-    def _pin(self, schema: pa.Schema) -> pa.Schema:
-        """Pins the typed part of `schema` (`without_untyped`): an untyped column or nested field
-        never pins, so its first typed value is free to set it. Dynamic mode normalizes inherited
-        fields to nullable so resuming a declared non-nullable output dynamically never fails on
-        absent fields."""
-        if self._declared is None:
-            schema = without_untyped_schema(schema, force_nullable=True)
-        self._schema = schema
-        self._pinned = {f.name: f.type for f in schema if not is_untyped(f.type)}
-        self._fits = {}  # the cached verdicts were for the old pin
-        return schema
-
-    @staticmethod
-    def _validate_seed_schema(schema: pa.Schema) -> pa.Schema:
-        """Validate required footer columns before seeding a dynamic pin; reject legacy `error`."""
-        names = schema.names
-        if len(set(names)) != len(names):
-            raise pa.ArrowInvalid("duplicate column names in Parquet part")
-        if "id" not in names:
-            raise pa.ArrowInvalid("missing required 'id' column")
-        id_type = schema.field("id").type
-        if not _is_string_type(id_type):
-            raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
-        if "error" in names:
-            raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
-        return schema
-
-    def _seed_schema(self) -> None:
-        """Dynamic mode, once per sink, before the first probe/flush: read the pin back from
-        the newest valid existing part, so a resumed run keeps the on-disk types. When
-        `existing_ids()` has not already validated the part listing, validate the candidate
-        part's ID projection on the same open handle so malformed parts never poison the pin."""
-        validate_ids = self._parts is None
+    def _check_existing_schema(self) -> None:
+        """Verify existing on-disk part footers match `self._parquet_schema` once before the first
+        write when `existing_ids()` was not called first (footer-only; 0 ID rows read)."""
         try:
-            parts = self._parts if self._parts is not None else _list_parts(self.fs, self.root)
-        except Exception as e:
-            log.warning(f"could not list existing parts, starting unpinned: {e}")
-            self._seeded = True
+            parts = _list_parts(self.fs, self.root)
+        except FileNotFoundError:
+            self._schema_checked = True
             return
+        _check_no_legacy_layout(self.fs, self.root)
 
-        def _read_seed(f) -> pa.Schema:
-            pf = pq.ParquetFile(f, pre_buffer=False)
-            schema = self._validate_seed_schema(pf.schema_arrow.remove_metadata())
-            if validate_ids:
-                _read_part_ids_from_pf(pf)
-            return schema
+        def _open_part(path: str):
+            return _open_part_read(self.fs, path, local=self._local)
 
-        for path in reversed(parts):  # newest first; a crash-truncated or malformed part is skipped
-            schema = self._read_parquet(path, _read_seed)
-            if schema is not None:
-                self._pin(schema)
-                self._seeded = True
-                return
-            log.warning(f"could not read the schema of {path}, trying an older part")
-        if parts:
-            log.warning("no existing part has a readable schema, starting unpinned")
-        self._seeded = True
+        def _check_footer(f, path: str) -> bool:
+            schema = pq.ParquetFile(f, pre_buffer=False).schema_arrow
+            names = schema.names
+            if len(set(names)) != len(names):
+                raise pa.ArrowInvalid("duplicate column names in Parquet part")
+            if "id" not in names or not _is_string_type(schema.field("id").type):
+                raise pa.ArrowInvalid("missing or non-string 'id' column")
+            if "error" in names:
+                raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
+            _check_part_schema(path, schema, self._parquet_schema)
+            return True
 
-    def _effective_pinned(self) -> dict[str, pa.DataType]:
-        """Active column pins, including an already-serialized `_pending` flush's schema so rows
-        probed after a failed flush cannot widen types frozen into `_pending`'s Parquet bytes."""
-        if self._pending is not None and self._pending.pinned_schema is not None:
-            return {f.name: f.type for f in self._pending.pinned_schema}
-        return self._pinned
+        for _path, _ in _parallel_map(
+            parts,
+            lambda p: _read_file_with_retry(
+                self.fs,
+                p,
+                lambda f, _p=p: _check_footer(f, _p),
+                _PARQUET_CORRUPT_ERRORS,
+                propagate_io=True,
+                log_prefix="schema-check",
+                open_fn=_open_part,
+            ),
+            workers=self.read_workers,
+        ):
+            pass
+        self._schema_checked = True
 
-    def _build_declared_table(
-        self,
-        records: list[dict[str, Any]],
-        *,
-        from_probe: bool = False,
-    ) -> pa.Table:
-        """Build and validate a PyArrow table against `self._declared`."""
-        assert self._declared is not None
-        extra: set[str] = set()
-        for r in records:
-            extra.update(outside_declared(r, self._declared))
+    def _validate_and_size(self, record: dict[str, Any]) -> tuple[pa.RecordBatch, int]:
+        """Validate a success record against `self._schema` and materialize an immutable 1-row
+        Arrow `RecordBatch` plus its Arrow byte size so buffered rows are detached from caller
+        mutations and normalized before flush."""
+        id_ = record["id"]
+        payload = _success_payload(record)
+        missing = [name for name in self._payload_order if name not in payload]
+        if missing:
+            raise ValueError(
+                f"ParquetSink: record {id_!r} is missing declared field(s): {missing} "
+                "(explicit None is allowed for nullable fields)"
+            )
+        extra = outside_declared(payload, self._schema)
         if extra:
-            suffix = "declare them or omit them from parse()" if from_probe else "declare them or omit them"
-            raise ValueError(f"fields outside the declared schema: {sorted(extra)}; {suffix}")
-        table = pa.Table.from_pylist(
-            [{n: r.get(n) for n in self._declared.names} for r in records],
-            schema=self._declared,
-        )
+            raise ValueError(
+                f"ParquetSink: fields outside the declared schema: {extra}; declare them or omit them"
+            )
+        check_python_types(payload, self._schema)
+        try:
+            table = pa.Table.from_pylist([payload], schema=self._schema)
+        except (pa.ArrowException, NotImplementedError) as e:
+            raise ValueError(str(e)) from e
         if self._has_non_nullable:
             check_non_nullable(table)
-        check_python_materializable(table)
-        return table
-
-    def _conform_type(
-        self, name: str, value_type: pa.DataType, pinned: dict[str, pa.DataType] | None = None
-    ) -> pa.DataType | None:
-        """The type that values of type `value_type` in column `name` are cast to before they are
-        stored; None when `value_type` already is the pinned type."""
-        pinned_type = (self._pinned if pinned is None else pinned)[name]
-        if value_type == pinned_type:
-            return None
-        check_storable(name, value_type)
-        key = (value_type, pinned_type)
-        if key not in self._fits:
-            self._fits[key] = fit(value_type, pinned_type)
-        stored_type = self._fits[key]
-        if stored_type is None:
-            hint = (
-                (
-                    "; a nested field's type is fixed by its first typed value: declare it with "
-                    "schema=, or store this object as a JSON string"
-                )
-                if is_nested(pinned_type)
-                else ""
-            )
-            raise TypeError(f"{name}: {value_type} does not fit the pinned type {pinned_type}{hint}")
-        return stored_type
-
-    def _conform(self, table: pa.Table) -> pa.Table:
-        """Cast the columns the table shares with the pin to the types they are stored as;
-        raise TypeError/ValueError when a column does not fit its pin (or the cast refuses,
-        e.g. an int64 beyond 2**53 into a double column). The pin is not changed."""
-        for i, field in enumerate(table.schema):
-            if field.name in self._pinned:
-                stored_type = self._conform_type(field.name, field.type)
-                if stored_type is not None:
-                    stored = table.column(i).cast(stored_type)
-                    table = table.set_column(i, pa.field(field.name, stored_type), stored)
-            else:
-                check_storable(field.name, field.type)
-        return table
+        if self._has_temporal:
+            check_python_materializable(table)
+        return table.to_batches()[0], max(1, table.nbytes)
 
     def probe(self, record: dict) -> None:
-        """Raise (TypeError/ValueError/OverflowError) if this record cannot serialize into
-        THIS sink's schema — drain turns that into a durable error record before buffering,
-        with the row's tokens still counted. probe is the early check that keeps stats exact.
-        Without a declared schema, flush() is the guarantee: a row it cannot store becomes an
-        error record there too. With one, flush() raises for a row that was appended without
-        this check."""
-        self._probe_cache = None  # clear any previous probe cache even if this probe raises
+        """Raise (TypeError/ValueError/OverflowError) if `record` cannot serialize into this
+        sink's declared schema."""
         _, err = _validate_record_keys(record)
         if err is not None:
             return
-        payload = _success_payload(record)
-        try:
-            if self._declared is None:
-                if not self._seeded:
-                    self._seed_schema()
-                row = pa.array([payload])  # one serialisation: types + exact Arrow .nbytes
-                stored = self._stored_types(row)
-                self._widen_buffer(stored)
-                self._probe_cache = (record, dict(payload), stored, max(1, row.nbytes))
-                return
-            probed = self._build_declared_table([payload], from_probe=True)
-            self._probe_cache = (record, dict(payload), None, max(1, probed.nbytes))
-        except (pa.ArrowException, NotImplementedError) as e:
-            raise ValueError(str(e)) from e
-
-    def _stored_types(self, row: pa.StructArray) -> pa.Schema:
-        """The types one row (`row`, a struct array of length 1) is stored as, as flush would
-        conform it. Only reads the pin, so a rejected row leaves no trace on it."""
-        pinned = self._effective_pinned()
-        fields = []
-        for i, field in enumerate(row.type):
-            if field.name in pinned and not pa.types.is_null(field.type):
-                stored_type = self._conform_type(field.name, field.type, pinned)
-                if stored_type is not None:
-                    casted = row.field(i).cast(stored_type)
-                    check_temporal_array(field.name, casted)
-                    fields.append(pa.field(field.name, stored_type))
-                    continue
-            check_storable(field.name, field.type)
-            check_temporal_array(field.name, row.field(i))
-            typed = without_untyped(field.type)
-            if typed is not None:
-                fields.append(pa.field(field.name, typed))
-        return pa.schema(fields)
-
-    def _widen_buffer(self, stored: pa.Schema) -> pa.Schema:
-        """The buffer's types widened by one more row's; raises (ArrowTypeError) on a clash."""
-        if self._buf_schema is None:
-            return stored
-        return pa.unify_schemas([self._buf_schema, stored], promote_options="permissive")
-
-    def _recompute_buf_schema(self) -> None:
-        """Recompute `_buf_schema` from surviving success rows in `_buf` (dynamic mode)."""
-        if self._declared is not None:
-            self._buf_schema = None
-            return
-        buf_schema: pa.Schema | None = None
-        for rec in self._buf:
-            if rec.get("error") is not None:
-                continue
-            try:
-                stored = self._stored_types(pa.array([rec]))
-                buf_schema = (
-                    stored
-                    if buf_schema is None
-                    else pa.unify_schemas([buf_schema, stored], promote_options="permissive")
-                )
-            except UNSTORABLE:
-                pass
-        self._buf_schema = buf_schema
+        self._validate_and_size(record)
 
     def append(self, record: dict) -> None:
+        if self._pending is not None:
+            raise RuntimeError(
+                "ParquetSink has an unacknowledged failed flush; "
+                "call flush() to retry before appending more rows"
+            )
         id_, err = _validate_record_keys(record)
-        cached = self._probe_cache
-        self._probe_cache = None
         track_bytes = self.flush_bytes is not None
-        est = 0
         if err is not None:
             capped = cap_error(err)
-            stored_rec: dict[str, Any] = {"id": id_, "error": capped}
-            if track_bytes:
-                est = _safe_error_record_bytes(id_, capped)
+            stored: pa.RecordBatch | tuple[str, str] = (id_, capped)
+            est = _safe_error_record_bytes(id_, capped) if track_bytes else 0
         else:
-            stored_rec = _success_payload(record)
-            hit = (
-                cached is not None
-                and cached[0] is record
-                and len(stored_rec) == len(cached[1])
-                and all(k in cached[1] and stored_rec[k] is cached[1][k] for k in stored_rec)
-            )
-            if self._declared is None:
-                if hit:
-                    assert cached is not None and cached[2] is not None
-                    try:
-                        self._buf_schema = self._widen_buffer(cached[2])
-                    except UNSTORABLE:
-                        pass
-                    if track_bytes:
-                        est = cached[3]
-                else:
-                    row: pa.StructArray | None = None
-                    try:
-                        row = pa.array([stored_rec])
-                        self._buf_schema = self._widen_buffer(self._stored_types(row))
-                    except UNSTORABLE:
-                        pass  # direct append of a row that does not fit: flush demotes it to error sidecar
-                    if track_bytes:
-                        est = max(1, row.nbytes) if row is not None else _safe_fallback_bytes(stored_rec)
-            elif track_bytes:
-                # Unprobed declared append uses _safe_fallback_bytes rather than building a throwaway
-                # Arrow table (avoids double-converting stateful objects and scores undeclared keys).
-                est = cached[3] if hit and cached is not None else _safe_fallback_bytes(stored_rec)
-        now = time.monotonic()
+            stored, nbytes = self._validate_and_size(record)
+            est = nbytes if track_bytes else 0
         if not self._buf:
-            self._buf_since = now
-        elif (
-            self._pending is not None
-            and self._extra_since is None
-            and len(self._buf) == self._pending.row_count
-        ):
-            self._extra_since = now
-        self._buf.append(stored_rec)
+            self._buf_since = time.monotonic()
+        self._buf.append(stored)
         self._buf_weights.append(est)
         self._buf_bytes += est
         if self._flush_due():
@@ -1114,8 +895,8 @@ class ParquetSink:
         return self._buf_since
 
     def _flush_due(self) -> bool:
-        """Enough rows buffered, enough estimated bytes buffered, or the oldest buffered row
-        older than the flush interval (`flush_interval_s <= 0` disables age-based flushing)."""
+        """Enough rows buffered, enough buffered Arrow bytes, or the oldest buffered row older
+        than the flush interval (`flush_interval_s <= 0` disables age-based flushing)."""
         if len(self._buf) >= self.flush_every:
             return True
         if self.flush_bytes is not None and self._buf_bytes >= self.flush_bytes:
@@ -1125,89 +906,47 @@ class ParquetSink:
         return time.monotonic() - self._buf_since >= self.flush_interval_s
 
     def flush(self) -> None:
-        while self._pending is not None or self._buf:
-            if self._pending is None:
-                self._pending = self._prepare_flush()
-                self._buf_schema = None
-                self._probe_cache = None
-            self._write_pending(self._pending)
-            self._commit_pending()
+        if self._pending is None and not self._buf:
+            return
+        if not self._schema_checked:
+            self._check_existing_schema()
+        if self._pending is None:
+            self._pending = self._prepare_flush()
+        self._write_pending(self._pending)
+        self._commit_pending()
 
     def _prepare_flush(self) -> _PendingFlush:
-        """Partition `_buf` before Arrow construction, salvage only candidate successes, and
-        materialize an immutable `_PendingFlush` with stable filenames."""
-        success_indices: list[int] = []
-        successes: list[dict[str, Any]] = []
-        errors_by_idx: list[tuple[int, str, str]] = []
-        for idx, rec in enumerate(self._buf):
-            err = rec.get("error")
-            if err is not None:
-                errors_by_idx.append((idx, rec["id"], cap_error(err)))
+        """Partition `_buf` into immutable Arrow batches and error tuples, and materialize an
+        immutable `_PendingFlush` with stable filenames."""
+        good_batches: list[pa.RecordBatch] = []
+        errors: list[tuple[str, str]] = []
+        for item in self._buf:
+            if isinstance(item, pa.RecordBatch):
+                good_batches.append(item)
             else:
-                success_indices.append(idx)
-                successes.append(rec)
+                errors.append(item)
 
-        table: pa.Table | None = None
-        pinned_schema: pa.Schema | None = None
-        if successes:
-            if self._declared is not None:
-                table = self._build_declared_table(successes)
-            else:
-                if not self._seeded:
-                    self._seed_schema()
-                try:
-                    table = self._conform(self._batch(successes))
-                    check_python_materializable(table)
-                except UNSTORABLE:
-                    table, demoted = self._salvage(successes, success_indices)
-                    if demoted:
-                        for buf_idx, rid, err_msg in demoted:
-                            self._buf[buf_idx] = {"id": rid, "error": err_msg}
-                            errors_by_idx.append((buf_idx, rid, err_msg))
-                            if self.flush_bytes is not None:
-                                new_w = _safe_error_record_bytes(rid, err_msg)
-                                self._buf_bytes += new_w - self._buf_weights[buf_idx]
-                                self._buf_weights[buf_idx] = new_w
-                        self.rows_demoted += len(demoted)
-                        log.warning(
-                            f"{len(demoted)} of {len(successes)} rows do not fit the pinned schema: "
-                            "written to error sidecar"
-                        )
-                if table is not None:
-                    table = self._drop_untyped(table)
-                    # compute the next pin without mutating self._schema yet: a failed write must
-                    # not leave unlanded columns pinned on the sink
-                    schema = without_untyped_schema(
-                        table.schema
-                        if self._schema is None
-                        else pa.unify_schemas([self._schema, table.schema]),
-                        force_nullable=True,
-                    )
-                    # every part carries the FULL pinned schema — absent or all-null columns become
-                    # typed all-null arrays (#12)
-                    for f in schema:
-                        if f.name not in table.schema.names:
-                            table = table.append_column(f, pa.nulls(len(table), type=f.type))
-                    table = cast_columns(table.select(schema.names), schema).cast(schema)
-                    validate_parquet_schema(table.schema, exc_type=ValueError)
-                    check_python_materializable(table)
-                    pinned_schema = schema
-
+        part_name: str | None = None
+        part_bytes: bytes | None = None
         ms = int(time.time() * 1000)
         seq = self._seq
         self._seq += 1
         uid = uuid.uuid4().hex[:8]
 
-        part_name: str | None = None
-        part_bytes: bytes | None = None
-        if table is not None and len(table) > 0:
-            if "error" in table.column_names or table.column_names.count("id") != 1:
-                raise ValueError(f"invalid success table columns: {table.column_names}")
+        if good_batches:
+            if self._has_dictionary and len(good_batches) > 1:
+                # PyArrow's ParquetWriter / combine_chunks fails (ArrowIndexError / segfault)
+                # when unifying multi-chunk tables with nested dictionary columns under nullable
+                # structs; rebuilding from the already-normalized 1-row batches produces a single
+                # unified dictionary chunk cleanly.
+                table = pa.Table.from_pylist(
+                    [batch.to_pylist()[0] for batch in good_batches], schema=self._schema
+                )
+            else:
+                table = pa.Table.from_batches(good_batches, schema=self._schema)
             part_name = f"part-{ms}-{seq:06d}-{uid}.parquet"
             part_bytes = _parquet_bytes(table)
 
-        errors_by_idx.sort(key=lambda item: item[0])
-        errors = [(rid, err_msg) for _, rid, err_msg in errors_by_idx]
         error_chunks = _encode_error_chunks(errors, ms, seq, uid) if errors else []
         label = part_name or (error_chunks[0].name if error_chunks else f"flush-{seq:06d}")
         return _PendingFlush(
@@ -1215,7 +954,6 @@ class ParquetSink:
             part_name=part_name,
             part_bytes=part_bytes,
             error_chunks=error_chunks,
-            pinned_schema=pinned_schema,
             label=label,
         )
 
@@ -1223,23 +961,12 @@ class ParquetSink:
         """Advance sink state once all authoritative components of `_pending` are durable."""
         pending = self._pending
         assert pending is not None
-        if pending.pinned_schema is not None:
-            self._pin(pending.pinned_schema)
         self.rows_written += pending.row_count
-        del self._buf[: pending.row_count]
-        del self._buf_weights[: pending.row_count]
+        self._buf.clear()
+        self._buf_weights.clear()
+        self._buf_bytes = 0
+        self._buf_since = None
         self._pending = None
-        self._probe_cache = None
-        if not self._buf:
-            self._buf_bytes = 0
-            self._buf_since = None
-            self._extra_since = None
-            self._buf_schema = None
-        else:
-            self._buf_since = self._extra_since if self._extra_since is not None else time.monotonic()
-            self._extra_since = None
-            self._buf_bytes = sum(self._buf_weights) if self.flush_bytes is not None else 0
-            self._recompute_buf_schema()
 
     def _write_pending(self, pending: _PendingFlush) -> None:
         """Publish all remaining components of `pending` under their stable keys."""
@@ -1407,10 +1134,8 @@ class ParquetSink:
                 except Exception as inv_err:
                     log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
             raise
-        # huggingface_hub silently skips CommitOperationAdd entries matched by repo .gitignore
-        # while still returning normally from create_commit(), and CommitOperationAdd normalizes
-        # path_in_repo (e.g. stripping leading "./"), so associate each op's ignore flag back to
-        # the original unnormalized `items` key rather than comparing op.path_in_repo directly.
+        # Map `op._should_ignore` back through the original `items` keys (not `op.path_in_repo`,
+        # which huggingface_hub may normalize) because create_commit silently skips gitignored ops.
         ignored_keys = {
             key
             for (_payload, key), op in zip(items, ops, strict=True)
@@ -1484,90 +1209,6 @@ class ParquetSink:
                 log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {path}: {e}")
                 time.sleep(2**i)
 
-    def _drop_untyped(self, table: pa.Table) -> pa.Table:
-        """`table` with its untyped columns and untyped nested fields removed: a user column
-        with no pinned type whose values are all null (or empty lists) is dropped, and struct
-        fields only ever seen as None are cast out of their column (`without_untyped`)."""
-        for field in list(table.schema):
-            typed = without_untyped(field.type)
-            if typed is None:
-                if field.name not in self._pinned:  # a pinned column is materialized by the caller
-                    table = table.drop_columns([field.name])
-            elif typed != field.type:
-                i = table.schema.get_field_index(field.name)
-                table = table.set_column(i, pa.field(field.name, typed), table.column(i).cast(typed))
-        return table
-
-    @staticmethod
-    def _batch(rows: list[dict]) -> pa.Table:
-        seen = dict.fromkeys(k for r in rows for k in r)  # union in first-seen order; id first
-        keys = ["id", *(k for k in seen if k != "id")] if "id" in seen else list(seen)
-        return pa.Table.from_pylist([{k: r.get(k) for k in keys} for r in rows])
-
-    def _salvage(
-        self, successes: list[dict[str, Any]], buf_indices: list[int]
-    ) -> tuple[pa.Table | None, list[tuple[int, str, str]]]:
-        """Per-row fallback over candidate successes only when the batch does not build or conform
-        as a whole. Demoted rows are returned separately for the error sidecar and never enter
-        Arrow; if every candidate row is demoted, returns `(None, demoted)`."""
-        running = self._schema
-        conformed: list[pa.Table | None] = []
-        demoted: list[tuple[int, str, str]] = []
-        for rec, buf_idx in zip(successes, buf_indices, strict=True):
-            try:
-                t = self._drop_untyped(self._conform(pa.Table.from_pylist([rec])))
-                check_python_materializable(t)
-                running = (
-                    t.schema
-                    if running is None
-                    else pa.unify_schemas([running, t.schema], promote_options="permissive")
-                )
-            except UNSTORABLE as e:
-                demoted.append((buf_idx, rec["id"], cap_error(f"parse output not storable: {e}")))
-                t = None
-            conformed.append(t)
-        tables, cast_demoted = self._cast_to_shared_types(conformed, successes, buf_indices)
-        demoted.extend(cast_demoted)
-        surviving = [t for t in tables if t is not None]
-        if not surviving:
-            return None, demoted
-        return pa.concat_tables(surviving, promote_options="permissive"), demoted
-
-    def _cast_to_shared_types(
-        self,
-        conformed: list[pa.Table | None],
-        successes: list[dict[str, Any]],
-        buf_indices: list[int],
-    ) -> tuple[list[pa.Table | None], list[tuple[int, str, str]]]:
-        """Cast surviving candidate rows to the types they share, re-computing shared types after
-        each value-level demotion so a demoted row never shapes the part or pin."""
-        kept = list(conformed)
-        demoted: list[tuple[int, str, str]] = []
-        while True:
-            schemas = [t.schema for t in kept if t is not None]
-            if not schemas:
-                return kept, demoted
-            shared = pa.unify_schemas(schemas, promote_options="permissive")
-            cast: list[pa.Table | None] = []
-            dropped = False
-            for i, t in enumerate(kept):
-                if t is None:
-                    cast.append(None)
-                    continue
-                try:
-                    casted = cast_columns(t, shared)
-                    check_python_materializable(casted)
-                    cast.append(casted)
-                except UNSTORABLE as e:
-                    demoted.append(
-                        (buf_indices[i], successes[i]["id"], cap_error(f"parse output not storable: {e}"))
-                    )
-                    kept[i] = None
-                    dropped = True
-                    break  # the shared types may change without this row: work them out again
-            if not dropped:
-                return cast, demoted
-
     def begin_run(self, shard: Shard) -> None:
         """A new run on this shard: refuses reuse while unpublished buffered/pending rows remain
         from an earlier failed flush (preventing duplicate admission after resume scan), and
@@ -1615,12 +1256,14 @@ class ParquetSink:
 def as_sink(
     output: str | Path | Sink,
     flush_every: int | None = None,
-    schema: pa.Schema | ArrowSchemaLike | None = None,
+    schema: SchemaInput | None = None,
 ) -> Sink:
-    """A string or Path is a ParquetSink (the CONTRACT); anything with
+    """A string or Path is a ParquetSink (requires `schema=`); anything with
     existing_ids/append/flush passes through."""
     if isinstance(output, (str, Path)):
-        return ParquetSink(str(output), flush_every, schema=schema)
+        if schema is None:
+            raise ValueError(_MISSING_SCHEMA_MSG)
+        return ParquetSink(str(output), schema, flush_every)
     if schema is not None:  # a declared schema is never silently ignored
         raise ValueError("schema= applies to ParquetSink outputs; pass it to your sink directly")
     return output
@@ -1643,13 +1286,14 @@ def _scan_existing(
     *,
     local: bool,
     read_workers: int = 16,
-) -> tuple[set[str], set[str], list[str]]:
+    expected_schema: pa.Schema | None = None,
+) -> tuple[set[str], set[str]]:
     """Scan `part-*.parquet` directly (footer + `id` column only) and `__saturate/errors/err-*.jsonl`.
-    Returns `(done_ids, error_only_ids, valid_parts)`. Missing `root` returns empty sets."""
+    Returns `(done_ids, error_only_ids)`. Missing `root` returns empty sets."""
     try:
         parts = _list_parts(fs, root)
     except FileNotFoundError:
-        return set(), set(), []
+        return set(), set()
     _check_no_legacy_layout(fs, root)
     if len(parts) > 1000:
         log.info(
@@ -1661,13 +1305,12 @@ def _scan_existing(
         return _open_part_read(fs, path, local=local)
 
     done: set[str] = set()
-    valid_parts: list[str] = []
-    for path, part_ids in _parallel_map(
+    for _path, part_ids in _parallel_map(
         parts,
         lambda p: _read_file_with_retry(
             fs,
             p,
-            _read_part_ids_from_file,
+            lambda f: _read_part_ids_from_file(f, path=p, expected_schema=expected_schema),
             _PARQUET_CORRUPT_ERRORS,
             propagate_io=True,
             log_prefix="resume",
@@ -1676,7 +1319,6 @@ def _scan_existing(
         workers=read_workers,
     ):
         if part_ids is not None:
-            valid_parts.append(path)
             done |= part_ids
 
     error_files = _list_error_files(fs, root)
@@ -1701,7 +1343,7 @@ def _scan_existing(
         if err_ids is not None:
             failed |= err_ids
 
-    return done, failed - done, valid_parts
+    return done, failed - done
 
 
 def _read_existing_id_sets(out_uri: str | Path, *, read_workers: int = 16) -> tuple[set[str], set[str]]:
@@ -1709,8 +1351,7 @@ def _read_existing_id_sets(out_uri: str | Path, *, read_workers: int = 16) -> tu
     import fsspec
 
     fs, root = fsspec.url_to_fs(os.fspath(out_uri))
-    done, error_only, _ = _scan_existing(fs, root, local=_is_local_fs(fs), read_workers=read_workers)
-    return done, error_only
+    return _scan_existing(fs, root, local=_is_local_fs(fs), read_workers=read_workers)
 
 
 def read_existing_ids(out_uri: str | Path, *, retry_errors: bool = False, read_workers: int = 16) -> set[str]:

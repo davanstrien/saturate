@@ -28,6 +28,7 @@ def call(output, endpoint="http://127.0.0.1:9/v1", rows=1, **settings):
         lambda row, body: {"ok": True},
         endpoint=endpoint,
         output=str(output),
+        schema={"ok": bool},
         window=Fixed(2),
         **settings,
     )

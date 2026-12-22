@@ -22,7 +22,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Itera
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 from saturate import _logs, settings
 from saturate._protocol import Resumable as Resumable
@@ -64,23 +64,13 @@ if TYPE_CHECKING:
         ParquetSink as ParquetSink,
     )
     from saturate.sink import (
-        SchemaInput as _SchemaInput,
-    )
-    from saturate.sink import (
-        as_sink as as_sink,
-    )
-    from saturate.sink import (
         read_errors as read_errors,
     )
     from saturate.sink import (
         read_output as read_output,
     )
 
-    _SchemaArg: TypeAlias = _SchemaInput
-else:
-    _SchemaArg = Any
-
-_LAZY_SINK_EXPORTS = frozenset({"ArrowSchemaLike", "ParquetSink", "as_sink", "read_errors", "read_output"})
+_LAZY_SINK_EXPORTS = frozenset({"ArrowSchemaLike", "ParquetSink", "read_errors", "read_output"})
 
 if not TYPE_CHECKING:
 
@@ -196,20 +186,18 @@ def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:
 
 
 PUMP_SETTINGS = (
-    Setting("flush_every", whole=True, low=0, optional=True),  # 0: a part per row
     Setting("prepare_workers", whole=True, low=0),  # threads; 0 runs to_request on the loop
     Setting("fail_fast", whole=True),  # 0 or less disables the check
+    Setting("backlog", whole=True, low=1, optional=True),  # max rows in flight + queued for writer
 )
 
 
-def _check_pump_settings(
-    flush_every, read_timeout, retry_budget_s, prepare_workers, fail_fast, timeouts
-) -> dict:
+def _check_pump_settings(read_timeout, retry_budget_s, prepare_workers, fail_fast, backlog, timeouts) -> dict:
     """Refuse a pump() setting outside its range before the run starts, with the setting's name,
     the range and the value given. Negative counts and durations, fractional counts and infinite
     timeouts (an infinite HTTP timeout fails every request: 0 or None means no timer) are
     refused even where a run would have gone on. Returns the numbers as Python ints and floats."""
-    numbers_given = dict(flush_every=flush_every, prepare_workers=prepare_workers, fail_fast=fail_fast)
+    numbers_given = dict(prepare_workers=prepare_workers, fail_fast=fail_fast, backlog=backlog)
     settings.check("pump()", PUMP_SETTINGS, numbers_given)
     read_timeout, retry_budget_s = settings.check_durations("pump()", read_timeout, retry_budget_s)
     timeouts = settings.check_timeouts("pump()", timeouts)
@@ -220,6 +208,24 @@ def _check_pump_settings(
         for setting in PUMP_SETTINGS
     }
     return native | dict(read_timeout=read_timeout, retry_budget_s=retry_budget_s, timeouts=timeouts)
+
+
+def _check_sink(output: Any) -> Sink:
+    missing = [m for m in ("existing_ids", "append", "flush") if not callable(getattr(output, m, None))]
+    if not missing:
+        return output
+    if isinstance(output, (str, os.PathLike)):
+        path = os.fspath(output)
+        raise TypeError(
+            f"pump(output=...) requires an explicit sink in saturate 0.5+ (got {output!r}). "
+            f"Pass output=ParquetSink({path!r}, schema={{...}}), "
+            f"output=FileSink({path!r}, ext='.txt', key='text'), or a custom Sink."
+        )
+    raise TypeError(
+        f"pump(output=...) requires a Sink implementing existing_ids, append, and flush "
+        f"(missing {', '.join(missing)} on {type(output).__name__}). "
+        "Pass ParquetSink(out, schema={...}), FileSink(out, ext='.txt', key='text'), or a custom Sink."
+    )
 
 
 def _run(main: Coroutine[Any, Any, Stats]) -> Stats:
@@ -307,20 +313,19 @@ def pump(
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
     parse: ParseFn,
     endpoint: str,
-    output: str | Path | Sink,
+    output: Sink,
     window: Fixed | Auto | None = None,
     shard: tuple[int, int] = (0, 1),
-    flush_every: int | None = None,
+    *,
     read_timeout: float | None = 1800.0,
     route: str = "/chat/completions",
     headers: Mapping[str, str] | None = None,
     retry_errors: bool = False,
     id_key: str | None = None,
     id_fn: Callable[[dict[str, Any]], object] | None = None,
-    *,
-    schema: _SchemaArg | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
+    backlog: int | None = None,
     retry_budget_s: float | None = None,
     timeouts: Mapping[str, float | Decimal | Fraction | None] | None = None,
     proxy: str | bool | None = None,
@@ -342,7 +347,8 @@ def pump(
         (decoded body, case-insensitive headers, status_code). Return just your fields; pump
         supplies `id` (and reserves `id` and `error` for the sink protocol).
     endpoint: base URL of the OpenAI-compatible server, e.g. "http://host:8000/v1".
-    output: output directory or URI (local, hf://, s3://...) or a sink object.
+    output: an explicit `Sink` — e.g. `ParquetSink(out, schema={...})`, `FileSink(out, ext=..., key=...)`,
+        or any custom object implementing `existing_ids`, `append`, and `flush`.
     window: Auto (default) adapts concurrency to the engine; Fixed(n) pins it.
     shard: (rank, world) for a fan-out over `world` Jobs into one output. The run processes only
         the rows whose id belongs to shard `rank` — `shard_of(id, world) == rank`, a hash of the
@@ -354,14 +360,6 @@ def pump(
         differently from pump() leaves the run nothing to process. Input you split yourself
         must be split by `shard_of` (or `shard_select`); split any other way, pass no `shard`
         and give each Job its own output.
-    flush_every: rows buffered before a parquet part is written. None (default) = 1000 rows,
-        or sooner once estimated buffered payload bytes reach ParquetSink's soft part trigger
-        (128 MiB by default, checked after each append, allowing single-row overshoot) or the
-        oldest buffered row is 10 s old (60 s for a remote output, hf://, s3://..., where each
-        write is slow), whichever comes first: a row's output appears within that long, and a
-        crash loses at most the sink's unflushed buffer plus any rows still queued in the
-        writer/pipeline, which a resume re-requests. To tune or disable the byte trigger, pass
-        `output=ParquetSink(..., flush_bytes=...)`.
     read_timeout: seconds to wait for the next part of a response (long generations are
         legitimate). 0 or None: no read limit; None needs an explicit retry_budget_s.
     retry_budget_s: active-work budget for one row's attempts, retries and backoff included.
@@ -393,17 +391,6 @@ def pump(
     id_key: row field to use as the row id (default: content hash of the row).
     id_fn: callable row -> id, an alternative to id_key. Ids are converted to strings;
         None and the empty string are rejected at runtime.
-    schema: fixed Parquet schema (required when `output` is a path or URI; for a ParquetSink,
-        pass it at construction). Accepts dict shorthand (`{"text": str, "score": float}` with
-        `str`/`int`/`float`/`bool`/`bytes`/`pa.DataType`), a `pyarrow.Schema`, or any object
-        exposing `.arrow_schema` (such as `datasets.Features`, preserving Arrow metadata).
-        `id` is added automatically as column 0 (and must be omitted from dict shorthand;
-        optional string `id` is tolerated in explicit `pa.Schema`/`Features`). Do not include
-        an `error` column (`part-*.parquet` holds successes only and failures live in
-        `__saturate/errors/*.jsonl`). For example:
-
-            schema = {"text": str}
-
     prepare_workers: threads running `to_request` ahead of admission (0 = on the event loop).
         Use it when `to_request` does real work per row (image decode, PDF render, tokenising):
         on the loop that work serialises the whole pump and idles the engine — the run-end
@@ -418,6 +405,9 @@ def pump(
         so a fixed re-run retries them. 0 or less disables the check. Off when
         `retry_errors=True`: that input is mostly rows that already failed, and some rows fail
         for good.
+    backlog: maximum rows in flight plus queued for the writer (downstream of `order=`).
+        None (default) scales with the window + 2048. Lowering it bounds memory for large
+        row payloads (e.g. images, audio, PDFs) and also scales down the reader's read-ahead.
 
     A setting outside its range (read_timeout=-1, prepare_workers=2.5, ...) raises ValueError
     before the run starts, naming the setting and the range it needs.
@@ -426,12 +416,17 @@ def pump(
     (a notebook cell, an async function) it raises RuntimeError; call it there as
     `await asyncio.to_thread(pump, ...)`.
     """
+    sink = _check_sink(output)
     checked = _check_pump_settings(
-        flush_every, read_timeout, retry_budget_s, prepare_workers, fail_fast, timeouts
+        read_timeout, retry_budget_s, prepare_workers, fail_fast, backlog, timeouts
     )
-    flush_every, read_timeout = checked["flush_every"], checked["read_timeout"]
+    read_timeout = checked["read_timeout"]
     retry_budget_s, timeouts = checked["retry_budget_s"], checked["timeouts"]
-    prepare_workers, fail_fast = checked["prepare_workers"], checked["fail_fast"]
+    prepare_workers, fail_fast, backlog = (
+        checked["prepare_workers"],
+        checked["fail_fast"],
+        checked["backlog"],
+    )
     _check_window(window, "pump()")
     if order is not None and not callable(order):
         raise ValueError(f"pump() requires order to be callable or None, got {order!r}")
@@ -445,19 +440,18 @@ def pump(
             to_request,
             parse,
             endpoint,
-            output,
+            sink,
             window,
             shard,
-            flush_every,
             read_timeout,
             route,
             headers,
             retry_errors,
             id_key,
             id_fn,
-            schema,
             prepare_workers,
             fail_fast,
+            backlog,
             retry_budget_s,
             timeouts,
             proxy,
@@ -549,19 +543,18 @@ async def _pump(
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
     parse: ParseFn,
     endpoint: str,
-    output: str | Path | Sink,
+    sink: Sink,
     window: Fixed | Auto | None,
     shard: tuple[int, int],
-    flush_every: int | None,
     read_timeout: float | None,
     route: str,
     extra_headers: Mapping[str, str] | None,
     retry_errors: bool,
     id_key: str | None,
     id_fn: Callable[[dict[str, Any]], object] | None,
-    schema: _SchemaArg | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
+    backlog: int | None = None,
     retry_budget_s: float | None = None,
     timeouts: Mapping[str, float | None] | None = None,
     proxy: str | bool | None = None,
@@ -570,14 +563,6 @@ async def _pump(
     | None = None,
 ) -> Stats:
     stats = Stats()
-    as_sink_fn = globals().get("as_sink")
-    if as_sink_fn is None and (isinstance(output, (str, Path)) or schema is not None):
-        from saturate.sink import as_sink as as_sink_fn
-    if as_sink_fn is not None:
-        sink: Sink = as_sink_fn(output, flush_every, schema=schema)
-    else:
-        assert not isinstance(output, (str, Path))
-        sink = output
     agent = agent_mode()
     hdrs = {"User-Agent": USER_AGENT + (" (agent)" if agent else ""), **(extra_headers or {})}
     t0 = time.monotonic()
@@ -613,6 +598,7 @@ async def _pump(
             parse,
             route=route,
             prepare_workers=prepare_workers,
+            backlog=backlog,
             _keep_row=False,
         ) as results:
             await drain(

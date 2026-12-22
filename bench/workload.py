@@ -33,7 +33,7 @@ import uuid
 import fsspec
 from fsspec.implementations.memory import MemoryFileSystem
 
-from saturate import Auto, Fixed, pump
+from saturate import Auto, Fixed, ParquetSink, pump
 
 
 class SlowMemoryFileSystem(MemoryFileSystem):
@@ -200,10 +200,12 @@ def main() -> None:
         make_parse(args.parse_ms, args.kind),
         route="/embeddings" if args.kind == "embeddings" else "/chat/completions",
         endpoint=args.endpoint,
-        output=out_uri,
-        schema={"dim": int} if args.kind == "embeddings" else {"reply": str},
+        output=ParquetSink(
+            out_uri,
+            schema={"dim": int} if args.kind == "embeddings" else {"reply": str},
+            flush_every=args.flush_every,
+        ),
         window=window,
-        flush_every=args.flush_every,
         prepare_workers=args.prepare_workers,
         fail_fast=0,
     )

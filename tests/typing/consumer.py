@@ -59,15 +59,21 @@ _ = sink_drain
 _ = not_a_real_export
 _rejected: ValueError = RowRejected("bad row")
 out = Path("out")
+carrier: ArrowSchemaLike = FeaturesLike()
+sink = ParquetSink(out, schema=carrier, create=False, flush_bytes=64 * 1024 * 1024)
+assert_type(sink.error_only_ids, set[str])
+assert_type(sink.flush_bytes, int | None)
+ParquetSink(out, {"text": str}, create=False, flush_bytes=None)
 typed_rows: list[InputRow] = [{"text": "hello"}]
 stats = pump(
     typed_rows,
     lambda row: {"model": "m", "text": row["text"]},
     parse_typed,
     "url",
-    out,
+    sink,
     headers=MappingProxyType({"Authorization": "Bearer test"}),
     timeouts=MappingProxyType({"connect": Decimal("5"), "write": Fraction(5), "pool": None}),
+    backlog=4,
 )
 assert_type(stats, Stats)
 assert_type(stats.rows_processed, int)
@@ -76,13 +82,9 @@ read_output(out)
 assert_type(read_errors(out), Iterator[tuple[str, str]])
 assert_type(read_errors(out, unresolved_only=False), Iterator[tuple[str, str]])
 
-carrier: ArrowSchemaLike = FeaturesLike()
-sink = ParquetSink(out, schema=carrier, create=False, flush_bytes=64 * 1024 * 1024)
-assert_type(sink.error_only_ids, set[str])
-assert_type(sink.flush_bytes, int | None)
-ParquetSink(out, {"text": str}, create=False, flush_bytes=None)
-pump([], lambda row: row, lambda body: body, "url", out, schema=carrier)
-pump([], lambda row: row, lambda body: body, "url", out, schema={"text": str})
+pump([], lambda row: row, lambda body: body, "url", out)  # type: ignore[arg-type]
+pump([], lambda row: row, lambda body: body, "url", "out")  # type: ignore[arg-type]
+pump([], lambda row: row, lambda body: body, "url", sink, backlog="4")  # type: ignore[arg-type]
 ParquetSink(out, {"text": str}, create=False, flush_bytes="128m")  # type: ignore[arg-type]
 ParquetSink(out, create=False)  # type: ignore[call-arg]
 bad_carrier: ArrowSchemaLike = object()  # type: ignore[assignment]
@@ -120,16 +122,16 @@ def reorder_iterable(
     return reversed(list(rows))
 
 
-pump([], lambda row: row, lambda body: body, "url", out, order=reorder_iterator)
-pump([], lambda row: row, lambda body: body, "url", out, order=reorder_iterable)
-pump([], lambda row: row, lambda body: body, "url", out, order=123)  # type: ignore[arg-type]
+pump([], lambda row: row, lambda body: body, "url", sink, order=reorder_iterator)
+pump([], lambda row: row, lambda body: body, "url", sink, order=reorder_iterable)
+pump([], lambda row: row, lambda body: body, "url", sink, order=123)  # type: ignore[arg-type]
 Engine("model", env={"FOO": "1", "BAR": None})
 bad_env: dict[str, int] = {"FOO": 123}
 Engine("model", env=bad_env)  # type: ignore[arg-type]
 bucket_rows("*.png", ids=lambda path: path, skip=frozenset({"a.png"}))
 pump([], lambda row: req_j, lambda row, body: body, "url", FileSink(Path("files")))
 pump([], lambda row: row, lambda body: body, "url", 42)  # type: ignore[arg-type]
-pump([1], lambda row: row, lambda body: body, "url", out)  # type: ignore[list-item]
+pump([1], lambda row: row, lambda body: body, "url", sink)  # type: ignore[list-item]
 stream([(1, 1)])  # type: ignore[list-item]
 Request("oops", "/chat/completions", json={})  # type: ignore[arg-type]
 Request("json", "/chat/completions", json={}, response="xml")  # type: ignore[arg-type]

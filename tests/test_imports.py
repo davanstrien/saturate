@@ -31,15 +31,42 @@ def test_top_level_and_non_parquet_exports_stay_io_free():
 
 def test_lazy_parquet_exports_resolve_to_sink_objects():
     _run_cold(
-        "from saturate import ArrowSchemaLike, ParquetSink, as_sink, existing_ids, read_errors, read_output; "
-        "import saturate.sink as s; "
+        "from saturate import ArrowSchemaLike, ParquetSink, existing_ids, read_errors, read_output; "
+        "import saturate, saturate.sink as s; "
         "assert ParquetSink is s.ParquetSink; "
         "assert read_output is s.read_output; "
         "assert read_errors is s.read_errors; "
         "assert ArrowSchemaLike is s.ArrowSchemaLike; "
-        "assert as_sink is s.as_sink; "
+        "assert not hasattr(saturate, 'as_sink'); "
+        "assert not hasattr(s, 'as_sink'); "
         "assert callable(existing_ids)"
     )
+
+
+def test_pump_with_file_sink_runs_cold_without_pyarrow_or_fsspec(tmp_path):
+    from stub_server import StubServer
+
+    out = tmp_path / "files"
+    with StubServer() as stub:
+        _run_cold(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from saturate import FileSink, Fixed, pump\n"
+            f"out = Path({str(out)!r})\n"
+            "stats = pump(\n"
+            "    [{'id': 'a', 'text': 'hi'}, {'id': 'b', 'text': 'bye'}],\n"
+            "    lambda row: {'messages': [{'role': 'user', 'content': row['text']}]},\n"
+            "    lambda row, body: {'reply': body['choices'][0]['message']['content']},\n"
+            f"    endpoint={stub.endpoint!r},\n"
+            "    output=FileSink(out, ext='.txt', key='reply'),\n"
+            "    window=Fixed(2),\n"
+            "    id_key='id',\n"
+            ")\n"
+            "assert (stats.rows_processed, stats.rows_failed) == (2, 0)\n"
+            "loaded = {'pyarrow', 'fsspec', 'datasets'} & sys.modules.keys()\n"
+            "assert not loaded, f'unexpectedly imported: {sorted(loaded)}'\n"
+        )
+    assert sorted(p.name for p in out.iterdir()) == ["a.txt", "b.txt"]
 
 
 def test_unknown_top_level_attribute_raises_attribute_error():

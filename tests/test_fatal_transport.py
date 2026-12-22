@@ -8,7 +8,7 @@ from typing import Any, cast
 import pytest
 from stub_server import StubLimiter
 
-from saturate import AdaptiveClient, FatalTransportError, ParquetSink
+from saturate import AdaptiveClient, FatalTransportError, ParquetSink, Response
 from saturate.pipeline import through
 from saturate.sink import drain
 from saturate.transport import Breaker
@@ -33,13 +33,13 @@ def test_fatal_aborts_run_without_error_rows(tmp_path):
     class _FatalClient:
         limiter = StubLimiter()
 
-        async def post(self, request, route="/chat/completions", on_admit=None):
+        async def send(self, request, route="/chat/completions", on_admit=None):
             raise FatalTransportError("circuit breaker gave up")
 
     sink = ParquetSink(str(tmp_path), {"p": int}, flush_every=5)
 
     async def go():
-        client = cast(AdaptiveClient, _FatalClient())  # a stand-in with the `limiter` and `post` through uses
+        client = cast(AdaptiveClient, _FatalClient())  # a stand-in with the `limiter` and `send` through uses
         async with through(
             client, iter([(str(i), {"n": i}) for i in range(20)]), lambda r: {"p": r["n"]}, lambda r, b: b
         ) as results:
@@ -55,13 +55,13 @@ def test_nondict_parse_is_error_row(tmp_path):
     class _OkClient:
         limiter = StubLimiter()
 
-        async def post(self, request, route="/chat/completions", on_admit=None):
-            return {"usage": {}}, None
+        async def send(self, request, route="/chat/completions", on_admit=None):
+            return Response(body={"usage": {}}, headers={}, status_code=200), None
 
     sink = ParquetSink(str(tmp_path), {"v": str}, flush_every=1)
 
     async def go():
-        client = cast(AdaptiveClient, _OkClient())  # a stand-in with the `limiter` and `post` through uses
+        client = cast(AdaptiveClient, _OkClient())  # a stand-in with the `limiter` and `send` through uses
         async with through(client, iter([("a", {})]), lambda r: {}, lambda r, b: cast(Any, None)) as results:
             return await drain(results, sink)
 

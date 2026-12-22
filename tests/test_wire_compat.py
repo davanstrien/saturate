@@ -787,62 +787,10 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
         asyncio.run(check_client())
 
 
-# --- Legacy post()-only subclasses, ResponseParser rejection, and Done.row dropping -----------
+# --- send() client contract and Done.row dropping -------------------------------------------
 
 
-def test_legacy_post_subclass_works_and_rejects_response_parser(tmp_path):
-    class PostOnlySubclass(AdaptiveClient):
-        def __init__(self) -> None:
-            super().__init__("http://localhost:9", window=Fixed(1))
-            self.calls = 0
-
-        async def post(self, request, route="/chat/completions", on_admit=None):
-            if on_admit is not None:
-                on_admit()
-            self.calls += 1
-            return {"val": self.calls, "usage": {"prompt_tokens": 3, "completion_tokens": 4}}, None
-
-    async def go():
-        sub = PostOnlySubclass()
-        async with sub as client:
-            # Legacy parse works through overridden post()
-            async with through(
-                client, [("r1", {"x": 1})], lambda r: r, lambda row, body: {"v": body["val"]}
-            ) as results:
-                items = [d async for d in results]
-            assert len(items) == 1 and items[0].out == {"v": 1} and items[0].row == {"x": 1}
-            assert sub.calls == 1
-
-            # ResponseParser explicitly refused instead of fabricating HTTP 200
-            with pytest.raises(TypeError, match="ResponseParser requires a client implementing send"):
-                async with through(
-                    client,
-                    [("r2", {"x": 2})],
-                    lambda r: r,
-                    ResponseParser(lambda row, resp: {"s": resp.status_code}),
-                ):
-                    pass
-
-            # Instance-level send override on a post-overriding subclass takes precedence.
-            async def custom_send(request, route="/chat/completions", on_admit=None):
-                if on_admit is not None:
-                    on_admit()
-                return Response({"ok": True}, {"X-Tag": "from-send"}, 201), None
-
-            client.send = custom_send
-            async with through(
-                client,
-                [("r3", {"x": 3})],
-                lambda r: r,
-                ResponseParser(lambda row, resp: {"s": resp.status_code, "tag": resp.headers["x-tag"]}),
-            ) as results:
-                items3 = [d async for d in results]
-            assert len(items3) == 1 and items3[0].out == {"s": 201, "tag": "from-send"}
-
-    asyncio.run(go())
-
-
-def test_duck_typed_post_only_client_rejects_response_parser():
+def test_through_rejects_post_only_client_without_send():
     class DuckPostOnly:
         limiter = StubLimiter()
 
@@ -850,37 +798,60 @@ def test_duck_typed_post_only_client_rejects_response_parser():
             return {"ok": True}, None
 
     async def go():
-        with pytest.raises(TypeError, match="ResponseParser requires"):
-            async with through(
-                cast(AdaptiveClient, DuckPostOnly()),
-                [("r1", {})],
-                lambda r: r,
-                ResponseParser(lambda row, resp: {}),
-            ):
-                pass
+        for parser in (
+            lambda row, body: {"ok": True},
+            ResponseParser(lambda row, resp: {"s": resp.status_code}),
+        ):
+            with pytest.raises(TypeError, match=r"through\(\) requires a client implementing send"):
+                async with through(cast(AdaptiveClient, DuckPostOnly()), [("r1", {})], lambda r: r, parser):
+                    pass
 
     asyncio.run(go())
 
 
-def test_instance_monkeypatched_post_is_honored_and_rejects_response_parser(monkeypatch):
+def test_send_override_works_for_body_and_response_parsers(monkeypatch):
+    class SendSubclass(AdaptiveClient):
+        def __init__(self) -> None:
+            super().__init__("http://localhost:9", window=Fixed(1))
+            self.calls = 0
+
+        async def send(self, request, route="/chat/completions", on_admit=None):
+            if on_admit is not None:
+                on_admit()
+            self.calls += 1
+            body = {"val": self.calls, "usage": {"prompt_tokens": 3, "completion_tokens": 4}}
+            return Response(body, {"X-Tag": "from-send"}, 201), None
+
     async def go():
-        async with AdaptiveClient("http://localhost:9", window=Fixed(1)) as client:
-
-            async def fake_post(request, route="/chat/completions", on_admit=None):
-                if on_admit is not None:
-                    on_admit()
-                return None, None  # valid JSON null through legacy post()
-
-            monkeypatch.setattr(client, "post", fake_post)
+        sub = SendSubclass()
+        async with sub as client:
             async with through(
-                client, [("r1", {"x": 1})], lambda r: r, lambda row, body: {"was_none": body is None}
+                client, [("r1", {"x": 1})], lambda r: r, lambda row, body: {"v": body["val"]}
             ) as results:
                 items = [d async for d in results]
-            assert len(items) == 1 and items[0].error is None and items[0].out == {"was_none": True}
+            assert len(items) == 1 and items[0].out == {"v": 1} and items[0].row == {"x": 1}
+            assert sub.calls == 1
 
-            with pytest.raises(TypeError, match="ResponseParser requires"):
-                async with through(client, [("r2", {})], lambda r: r, ResponseParser(lambda row, resp: {})):
-                    pass
+            async with through(
+                client,
+                [("r2", {"x": 2})],
+                lambda r: r,
+                ResponseParser(lambda row, resp: {"s": resp.status_code, "tag": resp.headers["x-tag"]}),
+            ) as results:
+                items2 = [d async for d in results]
+            assert len(items2) == 1 and items2[0].out == {"s": 201, "tag": "from-send"}
+
+            async def null_send(request, route="/chat/completions", on_admit=None):
+                if on_admit is not None:
+                    on_admit()
+                return Response(None, {}, 200), None
+
+            monkeypatch.setattr(client, "send", null_send)
+            async with through(
+                client, [("r3", {"x": 3})], lambda r: r, lambda body: {"was_none": body is None}
+            ) as results:
+                items3 = [d async for d in results]
+            assert len(items3) == 1 and items3[0].error is None and items3[0].out == {"was_none": True}
 
     asyncio.run(go())
 

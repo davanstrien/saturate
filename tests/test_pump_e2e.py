@@ -17,16 +17,20 @@ from stub_server import StubServer
 import saturate.core
 import saturate.transport
 from saturate import (
+    AdaptiveClient,
     Auto,
     FatalTransportError,
     Fixed,
     ParquetSink,
+    RowRejected,
     RowsLostError,
     Stats,
+    drain,
     existing_ids,
     pump,
     read_errors,
     read_output,
+    through,
 )
 from saturate.source import content_id
 from saturate.telemetry import Tick, tick_record
@@ -510,7 +514,7 @@ def test_non_callable_order_raises_before_creating_output(tmp_path):
             to_request,
             parse,
             endpoint="http://127.0.0.1:9",
-            output=str(out),
+            output=ParquetSink(out, PARSE_SCHEMA, create=False),
             order=123,  # ty: ignore[invalid-argument-type]
         )
     assert not out.exists()
@@ -1270,9 +1274,10 @@ def test_shard_processes_only_its_own_rows(stub, tmp_path):
 
 
 def test_invalid_shard_raises(tmp_path):
+    sink = ParquetSink(tmp_path, PARSE_SCHEMA, create=False)
     for bad in [(4, 4), (-1, 2), (0, 0)]:
         with pytest.raises(ValueError, match="shard"):
-            pump(rows(1), to_request, parse, endpoint="http://127.0.0.1:9", output=str(tmp_path), shard=bad)
+            pump(rows(1), to_request, parse, endpoint="http://127.0.0.1:9", output=sink, shard=bad)
 
 
 def test_input_split_by_shard_select_runs_every_row_of_the_shard(stub, tmp_path):
@@ -1320,3 +1325,220 @@ def test_auto_widens_on_requests_slower_than_max_samples_ticks(stub, tmp_path, m
     ticks = read_ticks(tmp_path)
     assert any(t["reason"] == "trial:up" for t in ticks), [t["reason"] for t in ticks]
     assert max(t["limit"] for t in ticks) > 6
+
+
+def test_backlog_bounds_inflight_plus_writer_and_scales_read_ahead(stub):
+    """pump(backlog=4) bounds combined in-flight + queued-at-writer rows even when window > backlog,
+    scales _Reader's read-ahead down to <= backlog, and releases permits immediately after writer
+    acceptance or rejection."""
+    in_writer = threading.Event()
+    release_writer = threading.Event()
+    source_read = 0
+
+    def counting_rows():
+        nonlocal source_read
+        for i in range(20):
+            source_read += 1
+            yield {"id": f"r{i}", "text": f"row {i}"}
+
+    class BlockingSink:
+        def __init__(self) -> None:
+            self.records: list[dict] = []
+            self._blocked_once = False
+
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
+        def append(self, record: dict) -> None:
+            if not self._blocked_once:
+                self._blocked_once = True
+                in_writer.set()
+                assert release_writer.wait(5.0)
+            if record.get("error") is None and record["id"] == "r5":
+                raise RowRejected("bad row 5")
+            self.records.append(record)
+
+        def flush(self) -> None:
+            pass
+
+    sink = BlockingSink()
+    result: list[Stats] = []
+    err: list[BaseException] = []
+
+    def run_pump() -> None:
+        try:
+            result.append(
+                pump(
+                    counting_rows(),
+                    to_request,
+                    parse,
+                    endpoint=stub.endpoint,
+                    output=sink,
+                    window=Fixed(16),
+                    backlog=4,
+                    id_key="id",
+                    fail_fast=0,
+                )
+            )
+        except BaseException as exc:  # pragma: no cover
+            err.append(exc)
+
+    t = threading.Thread(target=run_pump)
+    t.start()
+    try:
+        assert in_writer.wait(5.0)
+        time.sleep(0.15)  # let pipeline fill backlog=4 + scaled read_ahead=4
+        assert stub.requests <= 4, f"expected <= 4 requests while writer blocked, got {stub.requests}"
+        assert source_read <= 8, f"expected <= 8 rows read (backlog 4 + read_ahead 4), got {source_read}"
+    finally:
+        release_writer.set()
+        t.join(10.0)
+    assert not err, err
+    assert (result[0].rows_processed, result[0].rows_failed) == (19, 1)
+    assert stub.requests == 20
+    assert len(sink.records) == 20
+
+
+def test_backlog_smaller_than_order_window_completes_without_deadlock(stub, tmp_path):
+    """order= runs upstream of _Reader and backlog=, so sort_window(window=32) completes cleanly
+    with backlog=4 (4 < 32) and zero deadlock."""
+
+    def sort_window(window: int):
+        def _order(stream):
+            while batch := list(itertools.islice(stream, window)):
+                batch.sort(key=lambda item: item[1]["text"], reverse=True)
+                yield from batch
+
+        return _order
+
+    data = [{"id": f"r{i:03d}", "text": f"row {i:03d}"} for i in range(80)]
+    stats = pump(
+        data,
+        to_request,
+        parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(4),
+        backlog=4,
+        id_key="id",
+        order=sort_window(32),
+    )
+    assert (stats.rows_processed, stats.rows_failed) == (80, 0)
+    assert len(dict(read_output(tmp_path))) == 80
+
+
+def test_backlog_with_fail_fast_releases_held_failure_permits(stub, tmp_path):
+    """With fail_fast=32 and backlog=4, held failures (both HTTP and RowRejected) release their
+    backlog permits immediately after shrinking to compact diagnostics, so row 5+ keep flowing."""
+    stub.status_for = lambda req: 400 if req["messages"][0]["content"] in ("row 0", "row 1", "row 2") else 200
+
+    def parse_with_schema_rejects(row, body):
+        if row["text"] in ("row 3", "row 4", "row 5"):
+            return {"reply": 12345}  # wrong type for str -> RowRejected
+        return parse(row, body)
+
+    data = [{"id": f"r{i}", "text": f"row {i}"} for i in range(16)]
+    stats = pump(
+        data,
+        to_request,
+        parse_with_schema_rejects,
+        endpoint=stub.endpoint,
+        output=ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(4),
+        backlog=4,
+        fail_fast=32,
+        id_key="id",
+    )
+    assert (stats.rows_processed, stats.rows_failed) == (10, 6)
+    assert len(dict(read_errors(tmp_path))) == 6
+
+
+def test_backlog_permits_conserved_across_normal_error_fail_fast_and_cancel(stub):
+    """Shared backlog permits between through() and drain() never leak or double-release."""
+
+    class OkSink:
+        def __init__(self, *, fail_at: int | None = None, delay_s: float = 0.0) -> None:
+            self.count = 0
+            self.fail_at = fail_at
+            self.delay_s = delay_s
+
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
+        def append(self, record: dict) -> None:
+            if self.delay_s:
+                time.sleep(self.delay_s)
+            self.count += 1
+            if self.fail_at is not None and self.count == self.fail_at:
+                raise OSError("disk full")
+
+        def flush(self) -> None:
+            pass
+
+    async def check_normal():
+        async with AdaptiveClient(stub.endpoint, window=Fixed(4)) as client:
+            async with through(
+                client,
+                [(f"r{i}", {"text": f"row {i}"}) for i in range(12)],
+                to_request,
+                parse,
+                backlog=4,
+            ) as results:
+                await drain(results, OkSink())
+                assert results._run.backlog.value == 4
+
+    async def check_sink_error():
+        async with AdaptiveClient(stub.endpoint, window=Fixed(4)) as client:
+            with pytest.raises(OSError, match="disk full"):
+                async with through(
+                    client,
+                    [(f"r{i}", {"text": f"row {i}"}) for i in range(12)],
+                    to_request,
+                    parse,
+                    backlog=4,
+                ) as results:
+                    try:
+                        await drain(results, OkSink(fail_at=2))
+                    finally:
+                        assert results._run.backlog.value <= 4
+
+    async def check_fail_fast():
+        old = stub.status_for
+        stub.status_for = lambda _req: 400
+        try:
+            async with AdaptiveClient(stub.endpoint, window=Fixed(4)) as client:
+                with pytest.raises(FatalTransportError):
+                    async with through(
+                        client,
+                        [(f"r{i}", {"text": f"row {i}"}) for i in range(12)],
+                        to_request,
+                        parse,
+                        backlog=4,
+                    ) as results:
+                        try:
+                            await drain(results, OkSink(), fail_fast=3)
+                        finally:
+                            assert results._run.backlog.value <= 4
+        finally:
+            stub.status_for = old
+
+    async def check_cancel():
+        async with AdaptiveClient(stub.endpoint, window=Fixed(4)) as client:
+            async with through(
+                client,
+                [(f"r{i}", {"text": f"row {i}"}) for i in range(20)],
+                to_request,
+                parse,
+                backlog=4,
+            ) as results:
+                task = asyncio.create_task(drain(results, OkSink(delay_s=0.05)))
+                await asyncio.sleep(0.08)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert results._run.backlog.value <= 4
+
+    asyncio.run(check_normal())
+    asyncio.run(check_sink_error())
+    asyncio.run(check_fail_fast())
+    asyncio.run(check_cancel())

@@ -247,10 +247,9 @@ def test_error_counts_covers_http_client_probe_and_flush_demotion(stub, tmp_path
         to_request=to_request,
         parse=parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, schema),
         window=Fixed(4),
         fail_fast=0,
-        schema=schema,
         id_key="id",
     )
 

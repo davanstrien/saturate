@@ -2029,7 +2029,7 @@ def test_remote_resume_opens_parts_with_cache_type_none(
     monkeypatch.setattr(
         fsspec,
         "url_to_fs",
-        lambda uri: (RemoteSpyFS(real_url_to_fs(out)[0]), real_url_to_fs(out)[1]),
+        lambda uri: (RemoteSpyFS(real_url_to_fs(str(out))[0]), real_url_to_fs(str(out))[1]),
     )
     assert read_existing_ids("s3://bucket/out", read_workers=1) == {"a", "b"}
     assert dict(read_errors("s3://bucket/out")) == {"b": "http 500"}
@@ -2054,7 +2054,7 @@ def test_remote_resume_opens_parts_with_cache_type_none(
     monkeypatch.setattr(
         fsspec,
         "url_to_fs",
-        lambda uri: (MinimalRemoteFS(real_url_to_fs(out)[0]), real_url_to_fs(out)[1]),
+        lambda uri: (MinimalRemoteFS(real_url_to_fs(str(out))[0]), real_url_to_fs(str(out))[1]),
     )
     assert read_existing_ids("mock://bucket/out", read_workers=1) == {"a", "b"}
 

@@ -32,9 +32,10 @@ from ._store import (
     _open_store_fs,
     _PendingFlush,
     _safe_error_record_bytes,
-    _scan_jsonl_existing,
-    _success_payload,
-    _validate_record_keys,
+    _scan_error_ids,
+    _scan_jsonl_success_ids,
+    _validate_id,
+    _validate_row_args,
     _write_file,
     _write_marker,
     _write_pending,
@@ -94,7 +95,6 @@ class JsonlSink:
             else (LOCAL_FLUSH_INTERVAL_S if self._local else REMOTE_FLUSH_INTERVAL_S)
         )
         self.read_workers: int = read_workers
-        self.error_only_ids: set[str] = set()
         self._format_checked: bool = False
         self._has_written_success: bool = False
         self._buf: list[bytes | tuple[str, str]] = []
@@ -106,25 +106,31 @@ class JsonlSink:
         self.telemetry_every_ticks: int = 30 if self._local else 150
         self.rows_written: int = 0
 
-    def existing_ids(self, retry_errors: bool = False) -> set[str]:
-        """Exact resume scan over `part-*.jsonl` and `__saturate/errors/err-*.jsonl`.
-        Corrupt parts and corrupt error files are warned and skipped; mixed Parquet+JSONL dirs,
-        legacy `_manifest/` dirs, and exhausted operational I/O failures raise."""
+    def success_ids(self) -> set[str]:
+        """Scan `part-*.jsonl` ONLY (validating `_manifest/` and mixed `.parquet`).
+        Corrupt parts are warned and skipped; mixed Parquet+JSONL dirs, legacy `_manifest/`
+        dirs, and exhausted operational I/O failures raise."""
         self._format_checked = False
-        done, error_only = _scan_jsonl_existing(
+        done = _scan_jsonl_success_ids(
             self.fs,
             self.root,
             read_workers=self.read_workers,
         )
         self._format_checked = True
-        self.error_only_ids = error_only
-        if not retry_errors:
-            done |= error_only
         return done
+
+    def error_ids(self) -> set[str]:
+        """Scan `__saturate/errors/err-*.jsonl` directly and return all recorded failure IDs."""
+        return _scan_error_ids(
+            self.fs,
+            self.root,
+            read_workers=self.read_workers,
+            sink_name="JsonlSink",
+        )
 
     def _check_existing_format(self) -> None:
         """Verify once before the first write that `self.root` has no legacy `_manifest/` or
-        `part-*.parquet` files when `existing_ids()` was not called first."""
+        `part-*.parquet` files when `success_ids()` was not called first."""
         try:
             _list_jsonl_parts(self.fs, self.root)
         except FileNotFoundError:
@@ -134,38 +140,44 @@ class JsonlSink:
         _check_no_other_format(self.fs, self.root, ".parquet", "JsonlSink")
         self._format_checked = True
 
-    def append(self, record: dict[str, Any]) -> None:
+    def append(self, id: str, row: dict[str, Any], /) -> None:
         if self._pending is not None:
             raise RuntimeError(
                 "JsonlSink has an unacknowledged failed flush; "
                 "call flush() to retry before appending more rows"
             )
-        if not isinstance(record, dict):
-            raise RowRejected(f"JsonlSink: record must be a dict, got {type(record).__name__}")
-        err = record.get("error")
-        if err is not None and not isinstance(err, str):
-            raise RowRejected(f"JsonlSink: record error must be str or None, got {type(err).__name__}")
-        track_bytes = self.flush_bytes is not None
-        if err is not None:
-            id_, _ = _validate_record_keys(record, sink_name="JsonlSink")
-            capped = cap_error(err)
-            stored: bytes | tuple[str, str] = (id_, capped)
-            est = _safe_error_record_bytes(id_, capped) if track_bytes else 0
-        else:
-            try:
-                _validate_record_keys(record, sink_name="JsonlSink")
-                payload = _success_payload(record)
-                _check_json_keys(payload)
-                line = (json.dumps(payload, allow_nan=False, ensure_ascii=False) + "\n").encode("utf-8")
-            except MemoryError:
-                raise
-            except (ValueError, TypeError, RecursionError) as e:
-                raise RowRejected(f"JsonlSink: {e}") from e
-            stored = line
-            est = len(line) if track_bytes else 0
+        try:
+            valid_id, valid_row = _validate_row_args(id, row, sink_name="JsonlSink")
+            _check_json_keys(valid_row)
+            record = {"id": valid_id, **valid_row}
+            line = (json.dumps(record, allow_nan=False, ensure_ascii=False) + "\n").encode("utf-8")
+        except MemoryError:
+            raise
+        except (ValueError, TypeError, RecursionError) as e:
+            msg = str(e)
+            raise RowRejected(msg if msg.startswith("JsonlSink:") else f"JsonlSink: {msg}") from e
+        est = len(line) if self.flush_bytes is not None else 0
         if not self._buf:
             self._buf_since = time.monotonic()
-        self._buf.append(stored)
+        self._buf.append(line)
+        self._buf_bytes += est
+        if self._flush_due():
+            self.flush()
+
+    def append_error(self, id: str, error: str, /) -> None:
+        if self._pending is not None:
+            raise RuntimeError(
+                "JsonlSink has an unacknowledged failed flush; "
+                "call flush() to retry before appending more rows"
+            )
+        valid_id = _validate_id(id, sink_name="JsonlSink")
+        if not isinstance(error, str):
+            raise TypeError(f"JsonlSink: error must be str, got {type(error).__name__}")
+        capped = cap_error(error)
+        est = _safe_error_record_bytes(valid_id, capped) if self.flush_bytes is not None else 0
+        if not self._buf:
+            self._buf_since = time.monotonic()
+        self._buf.append((valid_id, capped))
         self._buf_bytes += est
         if self._flush_due():
             self.flush()

@@ -13,6 +13,7 @@ from saturate import (
     ArrowSchemaLike,
     Done,
     Engine,
+    ErrorSink,
     Failure,
     FileSink,
     JsonlSink,
@@ -20,8 +21,10 @@ from saturate import (
     Request,
     Response,
     ResponseParser,
+    Resumable,
     RowRejected,
     Rows,
+    Sink,
     Stats,
     bucket_rows,
     dataset_rows,
@@ -64,14 +67,33 @@ _rejected: ValueError = RowRejected("bad row")
 out = Path("out")
 carrier: ArrowSchemaLike = FeaturesLike()
 sink = ParquetSink(out, schema=carrier, create=False, flush_bytes=64 * 1024 * 1024)
-assert_type(sink.error_only_ids, set[str])
+_sink_proto: Sink = sink
+_err_proto: ErrorSink = sink
+_resumable_proto: Resumable = sink
+assert_type(sink.success_ids(), set[str])
+assert_type(sink.error_ids(), set[str])
 assert_type(sink.flush_bytes, int | None)
+sink.append("r1", {"text": "hi"})
+sink.append_error("r2", "boom")
+sink.close()
 ParquetSink(out, {"text": str}, create=False, flush_bytes=None)
 jsonl_sink = JsonlSink(out, flush_every=100, flush_bytes=64 * 1024 * 1024, create=False)
-assert_type(jsonl_sink.error_only_ids, set[str])
+_jsonl_sink_proto: Sink = jsonl_sink
+_jsonl_err_proto: ErrorSink = jsonl_sink
+assert_type(jsonl_sink.success_ids(), set[str])
+assert_type(jsonl_sink.error_ids(), set[str])
 assert_type(jsonl_sink.flush_bytes, int | None)
+jsonl_sink.append("r1", {"text": "hi"})
+jsonl_sink.append_error("r2", "boom")
+jsonl_sink.close()
+file_sink = FileSink(Path("files"))
+_file_sink_proto: Sink = file_sink
+assert_type(file_sink.success_ids(), set[str])
+file_sink.append("r1", {"text": "hi"})
 JsonlSink(out, create=False, flush_bytes=None)
 JsonlSink(out, create=False, flush_bytes="128m")  # type: ignore[arg-type]
+iter_rows = Rows.from_iterable([("a", {"text": "hello"})])
+assert_type(iter_rows, Rows)
 typed_rows: list[InputRow] = [{"text": "hello"}]
 stats = pump(
     typed_rows,

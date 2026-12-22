@@ -1,6 +1,6 @@
 """FileSink: one local file per successful row ({outdir}/{id}{ext}).
 
-The filesystem is the manifest: existing_ids() lists landed non-dot regular files
+The filesystem is the manifest: success_ids() lists landed non-dot regular files
 ending with `ext`. Failed rows leave no file and retry on the next run. Values
 must be `str` (encoded UTF-8) or `bytes` / `bytearray` / `memoryview` (written raw).
 """
@@ -30,7 +30,7 @@ def _has_control_chars(text: str) -> bool:
 
 
 class FileSink:
-    """One file per successful row: `{outdir}/{id}{ext}` <- `record[key]`.
+    """One file per successful row: `{outdir}/{id}{ext}` <- `row[key]`.
 
     Writes `str` values as UTF-8 and `bytes` / `bytearray` / `memoryview` values as
     raw bytes (binary mode, atomic temp-and-replace). Other types are rejected rather
@@ -38,7 +38,9 @@ class FileSink:
     manifest; failed rows leave no file and retry on the next run.
     """
 
-    retry_hint: str = "Failed rows leave no file. Fix the cause, then re-run the same command to retry them."
+    retry_hint: str = (
+        "Failed rows leave no file (see error counts/warnings above); fix the cause and re-run to retry them."
+    )
 
     def __init__(self, outdir: str | Path, ext: str = ".txt", key: str = "text"):
         if key in ("id", "error"):
@@ -61,8 +63,8 @@ class FileSink:
         if "://" in str(outdir):  # Path() would quietly make a local "hf:/..." directory
             raise ValueError(
                 f"FileSink writes to a local directory, not {outdir!r}: pass "
-                f"ParquetSink({str(outdir)!r}, schema={{...}}) to pump(output=...), "
-                "or write locally and upload"
+                f"ParquetSink({str(outdir)!r}, schema={{...}}) or JsonlSink({str(outdir)!r}) "
+                "to pump(output=...), or write locally and upload"
             )
         self.dir = Path(outdir)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -85,7 +87,7 @@ class FileSink:
         except FileNotFoundError:
             return False
 
-    def existing_ids(self, retry_errors: bool = False) -> set[str]:
+    def success_ids(self) -> set[str]:
         if not self.dir.is_dir():
             return set()
         return {
@@ -94,10 +96,11 @@ class FileSink:
             if p.is_file() and not p.name.startswith(".") and p.name.endswith(self.ext) and p.name != self.ext
         }
 
-    def _validate(self, record: dict[str, Any]) -> tuple[str, bytes | None, str | None]:
-        """Validate record without copying binary buffers; returns encoded UTF-8 bytes for `str`
-        so append() does not encode strings twice within the same call."""
-        id_ = str(record["id"])
+    def _validate(self, id_: str, row: dict[str, Any]) -> tuple[str, bytes | None, str | None]:
+        """Validate `(id, row)` without copying binary buffers; returns encoded UTF-8 bytes for
+        `str` so append() does not encode strings twice within the same call."""
+        if not isinstance(id_, str):
+            return str(id_), None, f"id {id_!r} is not a safe filename"
         if not id_ or id_ != Path(id_).name or "\\" in id_ or id_.startswith(".") or _has_control_chars(id_):
             return id_, None, f"id {id_!r} is not a safe filename"
         try:
@@ -120,9 +123,11 @@ class FileSink:
                 f"id {id_!r} collides with an existing filename on this filesystem "
                 "(case or Unicode normalization); use lowercase ASCII or digest ids",
             )
-        if self.key not in record or record[self.key] is None:
+        if not isinstance(row, dict):
+            return id_, None, f"row must be a dict, got {type(row).__name__}"
+        if self.key not in row or row[self.key] is None:
             return id_, None, f"parse returned no {self.key!r} value (FileSink(key={self.key!r}))"
-        val = record[self.key]
+        val = row[self.key]
         if isinstance(val, str):
             try:
                 encoded = val.encode("utf-8")
@@ -152,17 +157,15 @@ class FileSink:
         assert isinstance(val, memoryview)
         return val.tobytes()
 
-    def append(self, record: dict[str, Any]) -> None:
-        if record.get("error") is not None:
-            return
-        id_, encoded, reason = self._validate(record)
+    def append(self, id: str, row: dict[str, Any], /) -> None:
+        id_, encoded, reason = self._validate(id, row)
         if reason is not None:
             self._rejected += 1
             if self._rejected <= LOGGED_REJECTIONS:
-                log.warning(f"FileSink: row {record['id']!r} not written: {reason}; it runs again next run")
+                log.warning(f"FileSink: row {id!r} not written: {reason}; it runs again next run")
             raise RowRejected(f"FileSink: {reason}")
-        data = encoded if encoded is not None else self._to_bytes(record[self.key])
-        # dot-prefix + .tmp never match existing_ids; uuid keeps concurrent duplicate-id writers
+        data = encoded if encoded is not None else self._to_bytes(row[self.key])
+        # dot-prefix + .tmp never match success_ids; uuid keeps concurrent duplicate-id writers
         # from colliding on the temp name, and os.replace is atomic on the same filesystem.
         tmp = self.dir / f".{id_}.{uuid.uuid4().hex[:6]}{self.ext}.tmp"
         try:

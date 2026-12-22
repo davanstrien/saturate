@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+from abc import abstractmethod
 from collections.abc import Callable
+from collections.abc import Set as AbstractSet
 from typing import Any, Protocol
 
 MAX_ERROR_BYTES = 8 * 1024  # 8 KiB UTF-8 cap per diagnostic string
@@ -21,7 +23,7 @@ class _SchemaMismatchError(ValueError):
 
 
 class RowRejected(ValueError):
-    """Raised by `sink.append(record)` before mutating sink state when a single row cannot be
+    """Raised by `sink.append(id, row)` before mutating sink state when a single row cannot be
     stored (e.g. schema/type mismatch, invalid filename ID, alias collision). `drain()` records
     the row as a per-row schema error instead of aborting the run."""
 
@@ -49,34 +51,41 @@ def cap_error(error: str, max_bytes: int = MAX_ERROR_BYTES) -> str:
     return raw[:keep].decode("utf-8", "surrogatepass") + marker
 
 
-def error_row(id_, exc: BaseException) -> dict:
-    """The record a row that cannot be stored leaves behind (CONTRACT §4)."""
-    return {"id": str(id_), "error": cap_error(f"parse output not storable: {exc}")}
-
-
 class Resumable(Protocol):
-    """An output that can say which row ids it already holds: what a resume needs."""
+    """An output that can report durable completed success IDs."""
 
-    def existing_ids(self, retry_errors: bool = False) -> set[str]: ...
+    @abstractmethod
+    def success_ids(self) -> AbstractSet[str]: ...
 
 
 class Sink(Resumable, Protocol):
-    """What a run needs from an output: the ids it holds, and somewhere to put a record. Anything
-    with these three methods is a sink. Raise `RowRejected` from `append()` before mutating sink
-    state to reject one unstorable row as a per-row schema error; any other exception aborts the
-    run. The optional extras (buffered_since, begin_run, write_telemetry, write_stats,
-    write_marker, error_only_ids and two settings) are read in one place,
-    saturate.sink.sink_hooks()."""
+    """Minimal 3-method output sink. `append(id, row)` receives ONLY clean success payloads
+    (no `"id"` or `"error"` keys) and may raise `RowRejected` before mutating state.
+    Any other exception aborts the run. Optional paired durable errors live on `ErrorSink`;
+    other optional lifecycle/telemetry hooks are read in one place via `sink_hooks()`."""
 
-    def append(self, record: dict[str, Any], /) -> None: ...
+    @abstractmethod
+    def append(self, id: str, row: dict[str, Any], /) -> None: ...
 
+    @abstractmethod
     def flush(self) -> None: ...
+
+
+class ErrorSink(Protocol):
+    """Optional paired durable-error capability. Implement BOTH `error_ids()` and
+    `append_error(id, error)`, or NEITHER (fail-closed in `pump()`)."""
+
+    @abstractmethod
+    def error_ids(self) -> AbstractSet[str]: ...
+
+    @abstractmethod
+    def append_error(self, id: str, error: str, /) -> None: ...
 
 
 @dataclasses.dataclass(frozen=True)
 class SinkHooks:
     """The optional parts of the sink contract, read in one place. A hook the sink does not
-    have is None (or a zero/empty reader for counters)."""
+    have is None."""
 
     flush_interval_s: float | None  # flush buffered rows once the oldest has waited this long
     begin_run: Callable[[Shard], None] | None  # a run on this shard starts
@@ -85,16 +94,19 @@ class SinkHooks:
     write_marker: Callable[[Shard], None] | None  # the shard is complete
     telemetry_every_ticks: int
     buffered_since: Callable[[], float | None] | None = None  # oldest buffered row's monotonic time
-    error_only_ids: Callable[[], set[str]] = lambda: set()  # error-only ids from last existing_ids()
+    append_error: Callable[[str, str], None] | None = None  # optional ErrorSink.append_error
+    error_ids: Callable[[], AbstractSet[str]] | None = None  # optional ErrorSink.error_ids
     retry_hint: str | None = None  # sink-specific advice appended to RETRY-ERRORS hints
 
 
 def sink_hooks(sink: Resumable) -> SinkHooks:
-    """Collect the optional lifecycle, accounting, and telemetry hooks exposed by a `Sink`."""
+    """Collect the optional lifecycle, durable-error, and telemetry hooks exposed by a `Sink`."""
     interval = getattr(sink, "flush_interval_s", None)
     raw_ticks = getattr(sink, "telemetry_every_ticks", 30)
     ticks = raw_ticks if isinstance(raw_ticks, int) and not isinstance(raw_ticks, bool) else 30
     raw_hint = getattr(sink, "retry_hint", None)
+    raw_append_error = getattr(sink, "append_error", None)
+    raw_error_ids = getattr(sink, "error_ids", None)
     return SinkHooks(
         flush_interval_s=interval if interval and interval > 0 else None,  # 0: no timer
         begin_run=getattr(sink, "begin_run", None),
@@ -103,6 +115,7 @@ def sink_hooks(sink: Resumable) -> SinkHooks:
         write_marker=getattr(sink, "write_marker", None),
         telemetry_every_ticks=max(1, ticks),
         buffered_since=getattr(sink, "buffered_since", None),
-        error_only_ids=lambda: getattr(sink, "error_only_ids", set()),
+        append_error=raw_append_error if callable(raw_append_error) else None,
+        error_ids=raw_error_ids if callable(raw_error_ids) else None,
         retry_hint=raw_hint if isinstance(raw_hint, str) else None,
     )

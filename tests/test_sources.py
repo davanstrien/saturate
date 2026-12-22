@@ -792,8 +792,8 @@ def test_skip_done_accepts_path_and_preserves_pathlike_resumable_precedence(tmp_
 
     out = tmp_path / "done_out"
     sink = ParquetSink(out, {"v": int}, flush_every=1)
-    sink.append({"id": "r1", "v": 1})
-    sink.append({"id": "r_err", "error": "http 422"})
+    sink.append("r1", {"v": 1})
+    sink.append_error("r_err", "http 422")
     rows = [("r1", {"x": 1}), ("r_err", {"x": 2}), ("r2", {"x": 3})]
 
     st = Stats()
@@ -807,12 +807,12 @@ def test_skip_done_accepts_path_and_preserves_pathlike_resumable_precedence(tmp_
     ]
     assert (st_retry.rows_done_prior, st_retry.rows_errored_prior) == (1, 0)
 
-    # A custom sink implementing BOTH existing_ids() and __fspath__() must use its own existing_ids().
+    # A custom sink implementing BOTH success_ids() and __fspath__() must use its own success_ids().
     class HybridSink:
         def __fspath__(self) -> str:
             return str(out)  # ParquetSink at `out` only has r1/r_err, not r2!
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return {"r2"}
 
     assert list(skip_done(rows, HybridSink())) == [("r1", {"x": 1}), ("r_err", {"x": 2})]

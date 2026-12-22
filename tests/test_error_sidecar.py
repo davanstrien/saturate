@@ -10,7 +10,7 @@ import fnmatch
 import time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -58,17 +58,17 @@ def test_read_output_conditional_raise_matrix(tmp_path, monkeypatch, caplog):
     # (a) Healthy 0.5 parts + error sidecar agree with existing_ids(retry_errors=True).
     mix = tmp_path / "healthy_mix"
     s = ParquetSink(mix, {"v": int}, flush_every=1)
-    s.append({"id": "a", "v": 1})
-    s.append({"id": "b", "error": "fail first"})
-    s.append({"id": "b", "v": 2})
-    s.append({"id": "c", "v": 3})
+    s.append("a", {"v": 1})
+    s.append_error("b", "fail first")
+    s.append("b", {"v": 2})
+    s.append("c", {"v": 3})
     assert dict(read_output(mix)) == {"a": {"v": 1}, "b": {"v": 2}, "c": {"v": 3}}
     assert set(dict(read_output(mix))) == existing_ids(mix, retry_errors=True)
 
     # (b) Payload decode failure while part ID projection IS readable -> RAISE.
     proj = tmp_path / "proj_readable"
     sink = ParquetSink(proj, {"v": int}, flush_every=1)
-    sink.append({"id": "ok1", "v": 10})
+    sink.append("ok1", {"v": 10})
     real_read_table = sink_mod._read_table
 
     def boom_full(f, columns=None):
@@ -85,7 +85,7 @@ def test_read_output_conditional_raise_matrix(tmp_path, monkeypatch, caplog):
 
     # (c) Truncated part with NO readable projection -> WARN & SKIP.
     uncov = tmp_path / "uncovered_corrupt"
-    ParquetSink(uncov, {"v": int}, flush_every=1).append({"id": "good", "v": 1})
+    ParquetSink(uncov, {"v": int}, flush_every=1).append("good", {"v": 1})
     (uncov / "part-9999999999999-000000-deadbeef.parquet").write_bytes(b"not parquet")
     caplog.clear()
     assert dict(read_output(uncov)) == {"good": {"v": 1}}
@@ -101,7 +101,7 @@ def test_read_output_conditional_raise_matrix(tmp_path, monkeypatch, caplog):
 
     # (e) Ambiguous I/O failure on full read OR durability probe -> RAISE (never skip).
     io_err = tmp_path / "io_err"
-    ParquetSink(io_err, {"v": int}, flush_every=1).append({"id": "a", "v": 1})
+    ParquetSink(io_err, {"v": int}, flush_every=1).append("a", {"v": 1})
 
     import fsspec
 
@@ -147,9 +147,9 @@ def test_read_errors_unresolved_historical_and_legacy(tmp_path, caplog):
     # All-error output (zero Parquet parts).
     all_err = tmp_path / "all_err"
     s0 = ParquetSink(all_err, {"text": str}, flush_every=2)
-    s0.append({"id": "e1", "error": "http 400: first"})
-    s0.append({"id": "e2", "error": ""})  # empty string is a real error
-    s0.append({"id": "e1", "error": "http 500: second"})
+    s0.append_error("e1", "http 400: first")
+    s0.append_error("e2", "")  # empty string is a real error
+    s0.append_error("e1", "http 500: second")
     s0.flush()
     assert list(all_err.glob("part-*.parquet")) == []
     assert existing_ids(all_err) == {"e1", "e2"}
@@ -162,7 +162,7 @@ def test_read_errors_unresolved_historical_and_legacy(tmp_path, caplog):
     ]
 
     # Heal e1 -> omitted from default read_errors(), kept in read_errors(unresolved_only=False).
-    s0.append({"id": "e1", "text": "healed"})
+    s0.append("e1", {"text": "healed"})
     s0.flush()
     assert dict(read_output(all_err)) == {"e1": {"text": "healed"}}
     assert dict(read_errors(all_err)) == {"e2": ""}
@@ -236,10 +236,10 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
         real_write(path, data, attempts=attempts)
 
     monkeypatch.setattr(sink, "_write", fail_on_first_err)
-    sink.append({"id": "ok-1", "v": 1})
-    sink.append({"id": "err-0", "error": "z" * 40})
-    sink.append({"id": "err-1", "error": "x" * 60})
-    sink.append({"id": "err-2", "error": "y" * 60})
+    sink.append("ok-1", {"v": 1})
+    sink.append_error("err-0", "z" * 40)
+    sink.append_error("err-1", "x" * 60)
+    sink.append_error("err-2", "y" * 60)
 
     with pytest.raises(OSError, match="transient error-file failure"):
         sink.flush()
@@ -253,7 +253,7 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
 
     # Appending while _pending is unresolved must raise RuntimeError without mutating _buf.
     with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
-        sink.append({"id": "ok-later", "v": 2})
+        sink.append("ok-later", {"v": 2})
 
     # Retry flush: part MUST NOT be written again; err chunk 0 retried under EXACT SAME name.
     calls.clear()
@@ -264,13 +264,13 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
     assert not any(c.endswith(part_before) for c in calls)
     assert calls[0] == err_name_attempted
     assert len(list((out_a / ERRORS_DIR).glob("err-*.jsonl"))) >= 2
-    assert sink.existing_ids(retry_errors=True) == {"ok-1"}
+    assert sink.success_ids() == {"ok-1"}
     assert set(dict(read_errors(out_a))) == {"err-0", "err-1", "err-2"}
 
     # Once _pending is resolved, subsequent appends work normally.
-    sink.append({"id": "ok-later", "v": 2})
+    sink.append("ok-later", {"v": 2})
     sink.flush()
-    assert sink.existing_ids(retry_errors=True) == {"ok-1", "ok-later"}
+    assert sink.success_ids() == {"ok-1", "ok-later"}
 
     # Case B: fail on err chunk 1 AFTER part AND err chunk 0 landed -> retry writes ONLY chunk 1.
     out_b = tmp_path / "fail_err1"
@@ -288,9 +288,9 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
         real_write_b(path, data, attempts=attempts)
 
     monkeypatch.setattr(sink_b, "_write", fail_on_second_err)
-    sink_b.append({"id": "ok", "v": 1})
-    sink_b.append({"id": "e1", "error": "a" * 60})
-    sink_b.append({"id": "e2", "error": "b" * 60})
+    sink_b.append("ok", {"v": 1})
+    sink_b.append_error("e1", "a" * 60)
+    sink_b.append_error("e2", "b" * 60)
     with pytest.raises(OSError, match="chunk 1 failed"):
         sink_b.flush()
     assert len(list((out_b / ERRORS_DIR).glob("err-*.jsonl"))) == 1
@@ -347,7 +347,7 @@ def test_deterministic_non_retryable_write_errors_fail_fast(tmp_path, monkeypatc
 
     monkeypatch.setattr(sink.fs, "open", enospc_open)
     with pytest.raises(OSError) as exc:
-        sink.append({"id": "r1", "v": 1})
+        sink.append("r1", {"v": 1})
     assert exc.value.errno == errno.ENOSPC
     assert opens == 1 and sleeps == []
 
@@ -380,7 +380,7 @@ def test_hf_deterministic_413_and_all_error_mixed_flush_idempotency(monkeypatch)
     monkeypatch.setattr(ds_sink.fs, "glob", lambda *a, **k: [])
     monkeypatch.setattr(ds_sink.fs, "invalidate_cache", lambda path=None: None)
     with pytest.raises(Http413Error):
-        ds_sink.append({"id": "r1", "error": "boom"})
+        ds_sink.append_error("r1", "boom")
     assert commits == 1 and sleeps == []
 
     # 2. Mixed + all-error HF Dataset commits and HF Bucket batch cleanup/retry reuse exact keys.
@@ -401,15 +401,15 @@ def test_hf_deterministic_413_and_all_error_mixed_flush_idempotency(monkeypatch)
     ds_mixed = ParquetSink("hf://datasets/owner/ds/data", {"v": int}, flush_every=2)
     monkeypatch.setattr(ds_mixed.fs, "glob", lambda *a, **k: [])
     monkeypatch.setattr(ds_mixed.fs, "invalidate_cache", lambda path=None: None)
-    ds_mixed.append({"id": "ok1", "v": 1})
-    ds_mixed.append({"id": "err1", "error": "http 400"})
+    ds_mixed.append("ok1", {"v": 1})
+    ds_mixed.append_error("err1", "http 400")
     assert len(ds_ops) == 2 and ds_ops[0] == ds_ops[1] and len(ds_ops[0]) == 2
     assert ds_ops[0][1].startswith(f"data/{ERRORS_DIR}/err-")
 
     # All-error HF Dataset commit has ONLY the error JSONL op (zero Parquet part).
     ds_ops.clear()
-    ds_mixed.append({"id": "err2", "error": "http 500"})
-    ds_mixed.append({"id": "err3", "error": "http 422"})
+    ds_mixed.append_error("err2", "http 500")
+    ds_mixed.append_error("err3", "http 422")
     assert len(ds_ops) == 1 and len(ds_ops[0]) == 1 and ds_ops[0][0].startswith(f"data/{ERRORS_DIR}/err-")
 
     # HF Bucket persistent failure deletes [err, part], keeps _pending, and retry uses exact keys.
@@ -433,9 +433,9 @@ def test_hf_deterministic_413_and_all_error_mixed_flush_idempotency(monkeypatch)
     b_sink = ParquetSink("hf://buckets/owner/buck/out", {"v": int}, flush_every=2)
     monkeypatch.setattr(b_sink.fs, "glob", lambda *a, **k: [])
     monkeypatch.setattr(b_sink.fs, "invalidate_cache", lambda path=None: None)
-    b_sink.append({"id": "ok1", "v": 1})
+    b_sink.append("ok1", {"v": 1})
     with pytest.raises(OSError, match="bucket 503"):
-        b_sink.append({"id": "err1", "error": "http 400"})
+        b_sink.append_error("err1", "http 400")
     assert len(b_adds) == 4 and len(set(map(tuple, b_adds))) == 1
     part_k, err_k = b_adds[0]
     assert b_deletes == [[err_k, part_k]]
@@ -514,7 +514,7 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
     out_enc = tmp_path / "encoding"
     long_id = "id-" + ("k" * (MAX_ERROR_BYTES + 500))
     sink_enc = ParquetSink(out_enc, {"v": str}, flush_every=10)
-    sink_enc.append({"id": long_id, "error": "surr:\ud800\x00\n\r\t🚀"})
+    sink_enc.append_error(long_id, "surr:\ud800\x00\n\r\t🚀")
     sink_enc.flush()
     (err_file,) = list((out_enc / ERRORS_DIR).glob("err-*.jsonl"))
     raw = err_file.read_bytes()
@@ -523,7 +523,7 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
 
     # (d) Clean flush writes ZERO error files (errors dir not even created).
     out_clean = tmp_path / "clean"
-    ParquetSink(out_clean, {"v": int}, flush_every=1).append({"id": "ok", "v": 1})
+    ParquetSink(out_clean, {"v": int}, flush_every=1).append("ok", {"v": 1})
     assert not (out_clean / ERRORS_DIR).exists()
 
     # (e) Chunk splitting counts actual encoded ASCII bytes (Unicode expands under ensure_ascii=True).
@@ -532,9 +532,9 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
     sink_split = ParquetSink(out_split, {"v": str}, flush_every=100)
     for i in range(6):
         # Each "€" is 3 UTF-8 bytes but 6 ASCII bytes ("\u20ac") in JSON!
-        sink_split.append({"id": f"u{i}", "error": "€" * 15})
+        sink_split.append_error(f"u{i}", "€" * 15)
     # Plus one single oversized error line exceeding 200 bytes -> gets its own intact 1-line chunk.
-    sink_split.append({"id": "huge-single", "error": "X" * 300})
+    sink_split.append_error("huge-single", "X" * 300)
     sink_split.flush()
     chunks = sorted((out_split / ERRORS_DIR).glob("err-*.jsonl"))
     assert len(chunks) >= 4
@@ -576,7 +576,7 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
     for i in range(1001):
         (many_dir / f"err-{i:05d}-000000-aaaaaaaa-0000-n1-b{len(line)}.jsonl").write_bytes(line)
     caplog.clear()
-    assert ParquetSink(out_many, {"v": str}, create=False).existing_ids() == {"x"}
+    assert ParquetSink(out_many, {"v": str}, create=False).error_ids() == {"x"}
     assert "resume: reading 1001 error files" in caplog.text
 
 
@@ -617,9 +617,9 @@ def test_flush_interval_s_zero_and_validation(tmp_path, monkeypatch):
     assert sink.flush_interval_s == 0.0
     assert sink_hooks(sink).flush_interval_s is None
 
-    sink.append({"id": "r1", "v": 1})
+    sink.append("r1", {"v": 1})
     clock[0] += 10_000.0  # far past any age threshold
-    sink.append({"id": "r2", "v": 2})
+    sink.append("r2", {"v": 2})
     assert list(out.glob("part-*.parquet")) == []  # no age-based flush!
     assert sink.rows_written == 0
     sink.flush()
@@ -723,33 +723,33 @@ def test_hf_fake_caching_filesystem_invalidation(monkeypatch):
         unrelated_dir = "datasets/other/input/data"
         fake_fs.dircache[unrelated_dir] = [f"{unrelated_dir}/part-0.parquet"]
         # Prime caches for root and errors/ when empty.
-        assert sink.existing_ids() == set()
+        assert sink.success_ids() == set() and sink.error_ids() == set()
         assert sink.root in fake_fs.dircache
         assert f"{sink.root}/{ERRORS_DIR}" in fake_fs.dircache
 
         # 1. Mixed flush -> must invalidate parts AND errors!
-        sink.append({"id": "ok-1", "v": 1})
-        sink.append({"id": "err-1", "error": "http 400"})
+        sink.append("ok-1", {"v": 1})
+        sink.append_error("err-1", "http 400")
         assert not any("/manifest/" in k for k in fake_fs.files)
         assert unrelated_dir in fake_fs.dircache  # unrelated cache preserved!
-        assert sink.existing_ids() == {"ok-1", "err-1"}
-        assert sink.existing_ids(retry_errors=True) == {"ok-1"}
+        assert sink.success_ids() | sink.error_ids() == {"ok-1", "err-1"}
+        assert sink.success_ids() == {"ok-1"}
         assert dict(read_output(uri)) == {"ok-1": {"v": 1}}
         assert dict(read_errors(uri)) == {"err-1": "http 400"}
 
         # 2. All-error flush -> must invalidate errors/ cache even with no part!
-        sink.append({"id": "err-2", "error": "http 500"})
-        sink.append({"id": "err-3", "error": "http 422"})
+        sink.append_error("err-2", "http 500")
+        sink.append_error("err-3", "http 422")
         assert unrelated_dir in fake_fs.dircache
-        assert sink.existing_ids() == {"ok-1", "err-1", "err-2", "err-3"}
+        assert sink.success_ids() | sink.error_ids() == {"ok-1", "err-1", "err-2", "err-3"}
         assert set(dict(read_errors(uri))) == {"err-1", "err-2", "err-3"}
 
         # 3. Clean flush healing err-1 -> must invalidate parts!
-        sink.append({"id": "err-1", "v": 2})
-        sink.append({"id": "ok-2", "v": 3})
+        sink.append("err-1", {"v": 2})
+        sink.append("ok-2", {"v": 3})
         assert not any("/manifest/" in k for k in fake_fs.files)
         assert unrelated_dir in fake_fs.dircache
-        assert sink.existing_ids(retry_errors=True) == {"ok-1", "err-1", "ok-2"}
+        assert sink.success_ids() == {"ok-1", "err-1", "ok-2"}
         assert dict(read_output(uri)) == {"ok-1": {"v": 1}, "err-1": {"v": 2}, "ok-2": {"v": 3}}
         assert set(dict(read_errors(uri))) == {"err-2", "err-3"}
 
@@ -779,10 +779,10 @@ def test_100k_rows_10k_errors_crash_fuzz_and_load_dataset(tmp_path):
         rid = f"r{i:06d}"
         is_err = (i < 90_000 and i % 10 == 0) or i >= 99_000
         if is_err:
-            sink.append({"id": rid, "error": f"http 400: failed row {i}"})
+            sink.append_error(rid, f"http 400: failed row {i}")
             expected_err.add(rid)
         else:
-            sink.append({"id": rid, "n": i})
+            sink.append(rid, {"n": i})
             expected_ok.add(rid)
     sink.flush()
 
@@ -795,10 +795,10 @@ def test_100k_rows_10k_errors_crash_fuzz_and_load_dataset(tmp_path):
     healed = {f"r{i:06d}" for i in range(0, 10_000, 10)}
     assert len(healed) == 1_000
     resumed = ParquetSink(out, {"n": int}, flush_every=500, read_workers=16)
-    assert resumed.existing_ids(retry_errors=True) == expected_ok
-    assert resumed.error_only_ids == expected_err
+    assert resumed.success_ids() == expected_ok
+    assert resumed.error_ids() - expected_ok == expected_err
     for rid in sorted(healed):
-        resumed.append({"id": rid, "n": -1})
+        resumed.append(rid, {"n": -1})
     resumed.flush()
 
     final_ok = expected_ok | healed  # 91,000
@@ -814,20 +814,21 @@ def test_100k_rows_10k_errors_crash_fuzz_and_load_dataset(tmp_path):
         b'{"id":"ghost-2","error":"no-lf"}'
     )
 
-    # Cold parallel vs sequential existing_ids() must agree identically.
+    # Cold parallel vs sequential success_ids()/error_ids() must agree identically.
     t0 = time.monotonic()
     cold16 = ParquetSink(out, {"n": int}, create=False, read_workers=16)
-    all_16 = cold16.existing_ids(retry_errors=False)
-    ok_16 = cold16.existing_ids(retry_errors=True)
+    ok_16 = cold16.success_ids()
+    err_16 = cold16.error_ids()
+    all_16 = ok_16 | err_16
     elapsed_s = time.monotonic() - t0
     assert elapsed_s < 30.0  # sanity bound on 100k local scan
     assert all_16 == final_ok | final_unresolved
     assert ok_16 == final_ok
-    assert cold16.error_only_ids == final_unresolved
+    assert err_16 - ok_16 == final_unresolved
 
     cold1 = ParquetSink(out, {"n": int}, create=False, read_workers=1)
-    assert cold1.existing_ids(retry_errors=False) == all_16
-    assert cold1.existing_ids(retry_errors=True) == ok_16
+    assert cold1.success_ids() | cold1.error_ids() == all_16
+    assert cold1.success_ids() == ok_16
 
     # read_output() and read_errors() exact identities.
     out_rows = dict(read_output(out))
@@ -870,7 +871,7 @@ def test_read_output_corrupt_part_is_atomic_and_never_pollutes_best(tmp_path, ca
     assert dict(read_output(solo)) == {}
 
     overlap = tmp_path / "overlap"
-    ParquetSink(overlap, {"v": int}, flush_every=1).append({"id": "valid", "v": 1})
+    ParquetSink(overlap, {"v": int}, flush_every=1).append("valid", {"v": 1})
     pq.write_table(
         pa.Table.from_arrays(
             [pa.array(["valid", None], type=pa.string()), pa.array([999, 2])], names=["id", "v"]
@@ -913,8 +914,8 @@ def test_hf_bucket_cache_invalidation_failure_never_deletes_acknowledged_upload(
         sink.fs, "invalidate_cache", lambda path=None: (_ for _ in ()).throw(OSError("cache broke"))
     )
     caplog.clear()
-    sink.append({"id": "ok1", "v": 1})
-    sink.append({"id": "err1", "error": "http 400"})
+    sink.append("ok1", {"v": 1})
+    sink.append_error("err1", "http 400")
     assert len(adds) == 1 and deletes == []
     assert sink.rows_written == 2 and sink._pending is None
     assert "cache invalidation after bucket flush failed (non-fatal)" in caplog.text
@@ -926,9 +927,9 @@ def test_hf_bucket_cache_invalidation_failure_never_deletes_acknowledged_upload(
     adds.clear()
     deletes.clear()
     monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: (_ for _ in ()).throw(StopNow()))
-    sink.append({"id": "ok2", "v": 2})
+    sink.append("ok2", {"v": 2})
     with pytest.raises(StopNow):
-        sink.append({"id": "err2", "error": "http 500"})
+        sink.append_error("err2", "http 500")
     assert len(adds) == 1 and deletes == []
     assert sink._pending is not None and sink._pending.part_written is True
 
@@ -941,8 +942,8 @@ def test_resume_and_readers_propagate_ambiguous_io_and_resource_errors(tmp_path,
 
     out = tmp_path / "perm"
     sink = ParquetSink(out, {"v": int}, flush_every=10)
-    sink.append({"id": "ok1", "v": 1})
-    sink.append({"id": "err1", "error": "http 400"})
+    sink.append("ok1", {"v": 1})
+    sink.append_error("err1", "http 400")
     sink.flush()
 
     real_url_to_fs = fsspec.url_to_fs
@@ -960,17 +961,17 @@ def test_resume_and_readers_propagate_ambiguous_io_and_resource_errors(tmp_path,
                 raise PermissionError(errno.EACCES, "denied", path)
             return self._inner.open(path, mode)
 
-    # PermissionError on error JSONL raises in existing_ids() and read_errors().
+    # PermissionError on error JSONL raises in error_ids() and read_errors().
     ro_err = ParquetSink(out, {"v": int}, create=False, read_workers=1)
     ro_err.fs = DenySubstrFS(ro_err.fs, f"/{ERRORS_DIR}/")
     with pytest.raises(PermissionError):
-        ro_err.existing_ids()
+        ro_err.error_ids()
 
-    # PermissionError on uncovered part raises in existing_ids() and read_errors().
+    # PermissionError on uncovered part raises in success_ids() and read_errors().
     ro_part = ParquetSink(out, {"v": int}, create=False, read_workers=1)
     ro_part.fs = DenySubstrFS(ro_part.fs, "part-")
     with pytest.raises(PermissionError):
-        ro_part.existing_ids()
+        ro_part.success_ids()
 
     monkeypatch.setattr(
         fsspec,
@@ -995,7 +996,7 @@ def test_resume_and_readers_propagate_ambiguous_io_and_resource_errors(tmp_path,
             lambda *a, _e=exc_cls, **k: (_ for _ in ()).throw(_e("oom")),
         )
         with pytest.raises(exc_cls):
-            ParquetSink(out, {"v": int}, create=False, read_workers=1).existing_ids()
+            ParquetSink(out, {"v": int}, create=False, read_workers=1).success_ids()
         monkeypatch.undo()
 
 
@@ -1006,8 +1007,8 @@ def test_non_string_record_keys_cannot_reintroduce_inline_error_column(tmp_path)
 
     sink = ParquetSink(tmp_path / "direct", {"v": int}, flush_every=1)
     for bad_key in (b"error", b"id", 123, None):
-        with pytest.raises(RowRejected, match="record keys must be str"):
-            sink.append({"id": "x", bad_key: "val"})
+        with pytest.raises(RowRejected, match="row keys must be str"):
+            sink.append("x", cast(Any, {bad_key: "val"}))
     assert list((tmp_path / "direct").glob("part-*.parquet")) == []
 
     # Under drain(), parse() returning {b"error": "failure"} becomes a durable error sidecar record.
@@ -1075,9 +1076,9 @@ def test_parallel_map_bounded_window_and_historical_streaming(tmp_path, monkeypa
     out = tmp_path / "hist_stream"
     sink = ParquetSink(out, {"v": int}, flush_every=1)
     for i in range(5):
-        sink.append({"id": f"ok-{i}", "v": i})
+        sink.append(f"ok-{i}", {"v": i})
     for i in range(40):
-        sink.append({"id": f"e-{i:03d}", "error": f"err-{i}"})
+        sink.append_error(f"e-{i:03d}", f"err-{i}")
 
     real_url_to_fs = fsspec.url_to_fs
     opened_parts: list[str] = []
@@ -1128,8 +1129,8 @@ def test_directory_permission_errors_and_operational_valueerror_propagate(tmp_pa
 
     out = tmp_path / "dir_perm"
     sink = ParquetSink(out, {"v": int}, flush_every=1)
-    sink.append({"id": "ok1", "v": 1})
-    sink.append({"id": "err1", "error": "http 400"})
+    sink.append("ok1", {"v": 1})
+    sink.append_error("err1", "http 400")
 
     # (a) Real OS directory chmod 0o000 on __saturate/errors/ (non-root POSIX).
     err_dir = out / ERRORS_DIR
@@ -1137,7 +1138,7 @@ def test_directory_permission_errors_and_operational_valueerror_propagate(tmp_pa
         os.chmod(err_dir, 0o000)
         try:
             with pytest.raises(PermissionError):
-                ParquetSink(out, {"v": int}, create=False, read_workers=1).existing_ids()
+                ParquetSink(out, {"v": int}, create=False, read_workers=1).error_ids()
             with pytest.raises(PermissionError):
                 list(read_errors(out))
         finally:
@@ -1163,7 +1164,7 @@ def test_directory_permission_errors_and_operational_valueerror_propagate(tmp_pa
     ro = ParquetSink(out, {"v": int}, create=False, read_workers=1)
     ro.fs = StrictDenyGlobFS(ro.fs)
     with pytest.raises(PermissionError, match="cannot list errors dir"):
-        ro.existing_ids()
+        ro.error_ids()
 
     monkeypatch.setattr(
         fsspec,
@@ -1209,7 +1210,7 @@ def test_directory_permission_errors_and_operational_valueerror_propagate(tmp_pa
         ro_op = ParquetSink(out, {"v": int}, create=False, read_workers=1)
         ro_op.fs = OperationalValueErrorFS(ro_op.fs, stage)
         with pytest.raises(ValueError, match="closed file"):
-            ro_op.existing_ids()
+            ro_op.error_ids()
         monkeypatch.setattr(
             fsspec,
             "url_to_fs",
@@ -1240,12 +1241,12 @@ def test_error_append_order_and_chronological_mixed_history(tmp_path):
     chronologically by filename timestamp."""
     out = tmp_path / "order"
     sink = ParquetSink(out, {"score": int}, flush_every=10)
-    sink.append({"id": "ok-1", "score": 1})
+    sink.append("ok-1", {"score": 1})
     sink.flush()
 
-    sink.append({"id": "e1", "error": "explicit-1"})
-    sink.append({"id": "e2", "error": "explicit-2"})
-    sink.append({"id": "e3", "error": "explicit-3"})
+    sink.append_error("e1", "explicit-1")
+    sink.append_error("e2", "explicit-2")
+    sink.append_error("e3", "explicit-3")
     sink.flush()
 
     hist = list(read_errors(out, unresolved_only=False))
@@ -1289,9 +1290,9 @@ def test_hf_dataset_commit_fails_when_gitignore_omits_authoritative_error_file(m
     monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
     monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: None)
 
-    sink.append({"id": "ok1", "v": 1})
+    sink.append("ok1", {"v": 1})
     with pytest.raises(RuntimeError, match=r"ignored authoritative saturate output file"):
-        sink.append({"id": "err1", "error": "http 422"})
+        sink.append_error("err1", "http 422")
     # Failed fast (no 4x retry loop), pending preserved, rows_written NOT advanced!
     assert len(committed_batches) == 1 and len(committed_batches[0]) == 2
     assert sink._pending is not None and sink.rows_written == 0
@@ -1324,9 +1325,9 @@ def test_hf_dataset_commit_fails_when_gitignore_omits_authoritative_error_file(m
     sink_dot = ParquetSink("hf://datasets/owner/ds/./data", {"v": int}, flush_every=2)
     monkeypatch.setattr(sink_dot.fs, "glob", lambda *a, **k: [])
     monkeypatch.setattr(sink_dot.fs, "invalidate_cache", lambda path=None: None)
-    sink_dot.append({"id": "ok1", "v": 1})
+    sink_dot.append("ok1", {"v": 1})
     with pytest.raises(RuntimeError, match=r"ignored authoritative saturate output file"):
-        sink_dot.append({"id": "err1", "error": "http 422"})
+        sink_dot.append_error("err1", "http 422")
     assert sink_dot._pending is not None and sink_dot.rows_written == 0
     assert sink_dot._pending.part_written is True
     assert all(not c.written for c in sink_dot._pending.error_chunks)
@@ -1441,7 +1442,7 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
                 PartialHandle(real_open(path, mode, **kw)) if "w" in mode else real_open(path, mode, **kw)
             ),
         )
-        sink_p.append({"id": "p1", "error": "partial-write-handled"})
+        sink_p.append_error("p1", "partial-write-handled")
     assert dict(read_errors(out_partial)) == {"p1": "partial-write-handled"}
 
     # (b) Stalled short writer (writes 5 bytes then returns 0, OR writes 5 bytes then returns None)
@@ -1484,7 +1485,7 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
             mp.setattr(sink_s.fs, "open", wrapped_open)
             mp.setattr(time, "sleep", lambda _s: None)
             with pytest.raises(OSError, match="short write"):
-                sink_s.append({"id": "s1", "error": "must-not-truncate"})
+                sink_s.append_error("s1", "must-not-truncate")
             assert sink_s._pending is not None and not sink_s._pending.error_chunks[0].written
             expected_name = sink_s._pending.error_chunks[0].name
             assert seen_paths and all(not Path(p).exists() for p in seen_paths)  # hidden .tmp files removed!
@@ -1536,7 +1537,7 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
         mp.setattr(sink_r.fs, "rm", tracking_rm)
         mp.setattr(time, "sleep", lambda _s: None)
         with pytest.raises(OSError, match="short write"):
-            sink_r.append({"id": "r1", "error": "remote-short"})
+            sink_r.append_error("r1", "remote-short")
         assert sink_r._pending is not None and not sink_r._pending.error_chunks[0].written
         rem_key = f"{sink_r.root}/{ERRORS_DIR}/{sink_r._pending.error_chunks[0].name}"
         assert removed_remote and all(p == rem_key for p in removed_remote)
@@ -1642,13 +1643,13 @@ def test_hf_cache_invalidation_non_fatal_on_revision_and_retried_after_ack_inter
         return sink
 
     sink_ok = _make_rev_sink(fail_write=False)
-    sink_ok.append({"id": "rev1", "v": 1})
+    sink_ok.append("rev1", {"v": 1})
     assert sink_ok._pending is None and sink_ok.rows_written == 1  # committed despite invalidation error!
 
     sink_err = _make_rev_sink(fail_write=True)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     with pytest.raises(OSError, match="disk full"):  # original write error NOT masked by cache failure!
-        sink_err.append({"id": "rev2", "v": 2})
+        sink_err.append("rev2", {"v": 2})
 
     # (2) KeyboardInterrupt during cache invalidation after acknowledged bucket upload:
     # subsequent flush() skips re-uploading (0 extra batch_bucket_files calls) AND retries invalidation!
@@ -1676,7 +1677,7 @@ def test_hf_cache_invalidation_non_fatal_on_revision_and_retried_after_ack_inter
 
     monkeypatch.setattr(sink_b.fs, "invalidate_cache", flaky_inv)
     with pytest.raises(KeyboardInterrupt):
-        sink_b.append({"id": "b1", "v": 1})
+        sink_b.append("b1", {"v": 1})
     assert len(uploads) == 1 and len(inv_calls) == 1
     assert sink_b._pending is not None and sink_b._pending.part_written
 
@@ -1764,12 +1765,12 @@ def test_live_checks_written_counts_sidecar_errors_and_healed_rows(tmp_path: Pat
 
     out = tmp_path / "live_out"
     sink = ParquetSink(out, {"reply": str}, flush_every=10)
-    sink.append({"id": "r0", "reply": "hello"})
-    sink.append({"id": "r1", "reply": ""})
-    sink.append({"id": "r2", "error": "http 422: bad"})
+    sink.append("r0", {"reply": "hello"})
+    sink.append("r1", {"reply": ""})
+    sink.append_error("r2", "http 422: bad")
     sink.flush()
     # Heal r2 in a second flush: historical error attempt remains counted by unresolved_only=False.
-    sink.append({"id": "r2", "reply": "fixed"})
+    sink.append("r2", {"reply": "fixed"})
     sink.flush()
 
     got = live_checks.written(str(out))
@@ -1787,9 +1788,9 @@ def test_zero_manifests_written_local_and_hf(tmp_path: Path, monkeypatch: pytest
 
     local_out = tmp_path / "local"
     sink = ParquetSink(local_out, {"v": int}, flush_every=2)
-    sink.append({"id": "ok1", "v": 1})
-    sink.append({"id": "err1", "error": "http 400"})
-    sink.append({"id": "ok2", "v": 2})
+    sink.append("ok1", {"v": 1})
+    sink.append_error("err1", "http 400")
+    sink.append("ok2", {"v": 2})
     sink.flush()
     assert len(list(local_out.glob("part-*.parquet"))) == 2
     assert not (local_out / "__saturate" / "manifest").exists()
@@ -1819,8 +1820,8 @@ def test_zero_manifests_written_local_and_hf(tmp_path: Path, monkeypatch: pytest
         hf_sink = ParquetSink(uri, {"v": int}, flush_every=2)
         monkeypatch.setattr(hf_sink.fs, "glob", lambda *a, **k: [])
         monkeypatch.setattr(hf_sink.fs, "invalidate_cache", lambda path=None: None)
-        hf_sink.append({"id": "ok1", "v": 1})
-        hf_sink.append({"id": "err1", "error": "http 400"})
+        hf_sink.append("ok1", {"v": 1})
+        hf_sink.append_error("err1", "http 400")
         assert len(sink_keys) == 2
         assert any(k.startswith("out/part-") and k.endswith(".parquet") for k in sink_keys)
         assert any(k.startswith(f"out/{ERRORS_DIR}/err-") and k.endswith(".jsonl") for k in sink_keys)
@@ -1836,8 +1837,8 @@ def test_remote_resume_opens_parts_with_cache_type_none(
 
     out = tmp_path / "parts"
     s = ParquetSink(out, {"v": int}, flush_every=1)
-    s.append({"id": "a", "v": 1})
-    s.append({"id": "b", "error": "http 500"})
+    s.append("a", {"v": 1})
+    s.append_error("b", "http 500")
 
     # 1. Local read does NOT pass cache_type.
     local_kwargs: list[dict[str, Any]] = []
@@ -1850,7 +1851,7 @@ def test_remote_resume_opens_parts_with_cache_type_none(
         return real_local_open(path, mode, **kw)
 
     monkeypatch.setattr(local_sink.fs, "open", spy_local_open)
-    assert local_sink.existing_ids() == {"a", "b"}
+    assert local_sink.success_ids() | local_sink.error_ids() == {"a", "b"}
     assert local_kwargs and all("cache_type" not in kw for kw in local_kwargs)
 
     # 2. Remote read (protocol != 'file') passes cache_type='none' for part-*.parquet.
@@ -1910,7 +1911,7 @@ def test_legacy_underscore_manifest_dir_raises_value_error(tmp_path: Path) -> No
     for name, populate in (("with_file", True), ("empty_dir", False)):
         out = tmp_path / name
         s = ParquetSink(out, {"v": int}, flush_every=1)
-        s.append({"id": "a", "v": 1})
+        s.append("a", {"v": 1})
         mdir = out / "_manifest"
         mdir.mkdir()
         if populate:
@@ -1919,7 +1920,7 @@ def test_legacy_underscore_manifest_dir_raises_value_error(tmp_path: Path) -> No
         for fn in (
             lambda p=out: existing_ids(p),
             lambda p=out: read_existing_ids(p),
-            lambda p=out: ParquetSink(p, {"v": int}, create=False).existing_ids(),
+            lambda p=out: ParquetSink(p, {"v": int}, create=False).success_ids(),
             lambda p=out: list(read_output(p)),
             lambda p=out: list(read_errors(p)),
             lambda p=out: list(read_errors(p, unresolved_only=False)),
@@ -1946,11 +1947,11 @@ def test_legacy_inline_error_column_in_part_raises_value_error(tmp_path: Path) -
     for fn in (
         lambda: existing_ids(out),
         lambda: read_existing_ids(out),
-        lambda: ParquetSink(out, {"v": int}, create=False).existing_ids(),
+        lambda: ParquetSink(out, {"v": int}, create=False).success_ids(),
         lambda: list(read_output(out)),
         lambda: list(read_errors(out, unresolved_only=True)),
         lambda: list(read_errors(out, unresolved_only=False)),
-        lambda: ParquetSink(out, {"v": int}, flush_every=1).append({"id": "c", "v": 2}),
+        lambda: ParquetSink(out, {"v": int}, flush_every=1).append("c", {"v": 2}),
     ):
         with pytest.raises(ValueError, match=r"legacy pre-0\.5\.0 'error' column"):
             fn()
@@ -1983,8 +1984,8 @@ def test_leftover_041_saturate_manifest_dir_harmlessly_ignored(tmp_path: Path) -
     harmlessly ignored (never read and never causes an error, even if stale/corrupt)."""
     out = tmp_path / "from_041"
     s = ParquetSink(out, {"v": int}, flush_every=1)
-    s.append({"id": "ok1", "v": 10})
-    s.append({"id": "err1", "error": "http 422"})
+    s.append("ok1", {"v": 10})
+    s.append_error("err1", "http 422")
 
     leftover = out / "__saturate" / "manifest"
     leftover.mkdir(parents=True)
@@ -1994,9 +1995,24 @@ def test_leftover_041_saturate_manifest_dir_harmlessly_ignored(tmp_path: Path) -
     (leftover / "ids-part-9999999999999-000000-corrupt.parquet").write_bytes(b"corrupt")
 
     ro = ParquetSink(out, {"v": int}, create=False)
-    assert ro.existing_ids() == {"ok1", "err1"}
-    assert ro.existing_ids(retry_errors=True) == {"ok1"}
-    assert ro.error_only_ids == {"err1"}
+    assert ro.success_ids() == {"ok1"}
+    assert ro.error_ids() == {"err1"}
     assert read_existing_ids(out) == {"ok1", "err1"}
     assert dict(read_output(out)) == {"ok1": {"v": 10}}
     assert dict(read_errors(out)) == {"err1": "http 422"}
+
+
+def test_read_errors_skips_parquet_part_id_scan_when_zero_error_files(tmp_path: Path, monkeypatch) -> None:
+    """read_errors() on a clean 0-error Parquet directory checks at most 1 footer for legacy
+    compatibility and skips full part-ID projection scans across all parts."""
+    out = tmp_path / "clean_pq"
+    sink = ParquetSink(out, {"v": int}, flush_every=1)
+    for i in range(5):
+        sink.append(f"r{i}", {"v": i})
+
+    def _boom(*_a: Any, **_kw: Any) -> set[str]:
+        raise AssertionError("read_errors() should not scan Parquet part IDs when 0 error files exist")
+
+    monkeypatch.setattr(sink_mod, "_read_part_ids_from_file", _boom)
+    assert list(read_errors(out)) == []
+    assert list(read_errors(out, unresolved_only=False)) == []

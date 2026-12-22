@@ -275,8 +275,10 @@ def test_schema_with_inputs_immutability_and_validation(tmp_path):
         rows.schema_with(pa.schema([("error", pa.string())]))
     with pytest.raises(ValueError, match="duplicate field names"):
         rows.schema_with(pa.schema([("a", pa.string()), ("a", pa.int64())]))
-    with pytest.raises(TypeError, match="unsupported schema type"):
+    with pytest.raises(TypeError, match=r"schema_with\(\): unsupported schema type"):
         rows.schema_with({"bad": dict})
+    with pytest.raises(ValueError, match=r"schema_with\(\):.*explicit Arrow dictionary type"):
+        rows.schema_with({"d": pa.dictionary(pa.int8(), pa.string())})
     bad_additions: Any = 123
     with pytest.raises(TypeError, match="additions must be"):
         rows.schema_with(bad_additions)
@@ -317,7 +319,7 @@ def test_hf_metadata_filtering_prevents_dropped_classlabel_resurrection(tmp_path
     # Round-trip through ParquetSink and reload via datasets.load_dataset("parquet", ...)
     out = tmp_path / "out"
     sink = ParquetSink(out, schema=out_schema, flush_every=1)
-    sink.append({"id": "r0", "text": "a", "label": 42})
+    sink.append("r0", {"text": "a", "label": 42})
     sink.flush()
     reloaded = hf_load_dataset("parquet", data_files=str(out / "part-*.parquet"), split="train")
     assert isinstance(reloaded, Dataset)
@@ -380,7 +382,7 @@ def test_dataset_rows_decode_false_preserves_pre_decode_image_and_audio_metadata
     for rid, row in rows:
         assert "id" not in row
         assert isinstance(row["img"], dict) and row["img"]["bytes"] == png_bytes
-        sink.append({"id": rid, **row, "caption": "red dot"})
+        sink.append(rid, {**row, "caption": "red dot"})
     sink.flush()
 
     reloaded = hf_load_dataset("parquet", data_files=str(out / "part-*.parquet"), split="train")
@@ -598,9 +600,9 @@ def test_bucket_rows_resume_pushdown_skips_before_fetch_and_scans_existing_ids_o
 
     out = tmp_path / "out"
     seed_sink = ParquetSink(out, {"text": str}, flush_every=1)
-    seed_sink.append({"id": "a.txt", "text": "done-a"})
-    seed_sink.append({"id": "b.txt", "text": "done-b"})
-    seed_sink.append({"id": "c.txt", "error": "http 422"})
+    seed_sink.append("a.txt", {"text": "done-a"})
+    seed_sink.append("b.txt", {"text": "done-b"})
+    seed_sink.append_error("c.txt", "http 422")
     seed_sink.flush()
 
     opened: list[str] = []
@@ -616,11 +618,16 @@ def test_bucket_rows_resume_pushdown_skips_before_fetch_and_scans_existing_ids_o
     class _CountingParquetSink(ParquetSink):
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
-            self.existing_calls = 0
+            self.success_calls = 0
+            self.error_calls = 0
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
-            self.existing_calls += 1
-            return super().existing_ids(retry_errors=retry_errors)
+        def success_ids(self) -> set[str]:
+            self.success_calls += 1
+            return super().success_ids()
+
+        def error_ids(self) -> set[str]:
+            self.error_calls += 1
+            return super().error_ids()
 
     with StubServer() as stub:
         # 1. Normal resume (retry_errors=False): skips a, b (ok) and c (error) before fetch;
@@ -636,12 +643,12 @@ def test_bucket_rows_resume_pushdown_skips_before_fetch_and_scans_existing_ids_o
             output=sink1,
             window=Fixed(2),
         )
-        assert sink1.existing_calls == 1
+        assert (sink1.success_calls, sink1.error_calls) == (1, 1)
         assert opened == ["d.txt"]  # ZERO bytes fetched for a.txt, b.txt, c.txt, e.txt!
         assert (st1.rows_total, st1.rows_done_prior, st1.rows_errored_prior) == (4, 3, 1)
         assert (st1.rows_processed, st1.rows_failed, st1.rows_unaccounted) == (1, 0, 0)
 
-        # 2. retry_errors=True: skips a, b, d before fetch; retries c and runs e.
+        # 2. retry_errors=True: skips a, b, d before fetch; retries c and runs e; skips error_ids()!
         opened.clear()
         sink2 = _CountingParquetSink(out, {"text": str})
         st2 = pump(
@@ -653,12 +660,12 @@ def test_bucket_rows_resume_pushdown_skips_before_fetch_and_scans_existing_ids_o
             window=Fixed(2),
             retry_errors=True,
         )
-        assert sink2.existing_calls == 1
+        assert (sink2.success_calls, sink2.error_calls) == (1, 0)
         assert sorted(opened) == ["c.txt", "e.txt"]
         assert (st2.rows_total, st2.rows_done_prior, st2.rows_errored_prior) == (5, 3, 0)
         assert (st2.rows_processed, st2.rows_failed, st2.rows_unaccounted) == (2, 0, 0)
 
-        # 3. parquet_rows and dataset_rows also call existing_ids() EXACTLY ONCE
+        # 3. parquet_rows and dataset_rows also call success_ids() EXACTLY ONCE
         pq_file = _write_parquet(tmp_path / "p.parquet", [{"id": "a.txt", "text": "x"}])
         sink3 = _CountingParquetSink(out, {"text": str})
         st3 = pump(
@@ -669,7 +676,7 @@ def test_bucket_rows_resume_pushdown_skips_before_fetch_and_scans_existing_ids_o
             output=sink3,
             window=Fixed(2),
         )
-        assert sink3.existing_calls == 1
+        assert (sink3.success_calls, sink3.error_calls) == (1, 1)
         assert (st3.rows_total, st3.rows_done_prior, st3.rows_processed) == (1, 1, 0)
 
 
@@ -787,19 +794,19 @@ def test_dataset_rows_lazy_schema_pre_decode_resume_skip_and_custom_sink_lifecyc
 
     monkeypatch.setattr(ds_mod, "load_dataset", lambda *a, **k: _FakeStreamingDS())
 
-    # 3. Custom sink asserting begin_run(shard) precedes keyword-only existing_ids(*, retry_errors=...).
+    # 3. Custom sink asserting begin_run(shard) precedes success_ids().
     events: list[str] = []
 
     class _LifecycleSink:
         def begin_run(self, shard):
             events.append(f"begin:{shard}")
 
-        def existing_ids(self, *, retry_errors: bool = False) -> set[str]:
-            events.append(f"existing:{retry_errors}")
+        def success_ids(self) -> set[str]:
+            events.append("success_ids")
             return {"r0"}
 
-        def append(self, record: dict[str, Any]) -> None:
-            events.append(f"append:{record['id']}")
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            events.append(f"append:{id}")
 
         def flush(self) -> None:
             pass
@@ -813,6 +820,188 @@ def test_dataset_rows_lazy_schema_pre_decode_resume_skip_and_custom_sink_lifecyc
             output=cast(Any, _LifecycleSink()),
             window=Fixed(1),
         )
-    assert events[:2] == ["begin:(0, 1)", "existing:False"]
+    assert events[:2] == ["begin:(0, 1)", "success_ids"]
     assert decoded_ids == ["r1"]
     assert (st.rows_total, st.rows_done_prior, st.rows_processed) == (2, 1, 1)
+
+
+def test_source_only_rows_shard_propagates_to_marker_and_stats(tmp_path: Path):
+    """P1 #1: passing shard=(1, 4) only on Rows (not on pump()) still writes shard-1.done and
+    stats-1.json recording rank=1, world=4."""
+    p = _write_parquet(tmp_path / "in.parquet", [{"id": f"r{i}", "text": f"t{i}"} for i in range(16)])
+    out = tmp_path / "out"
+    with StubServer() as stub:
+        pump(
+            parquet_rows(p, ids=("column", "id"), shard=(1, 4)),
+            lambda r: {"messages": [{"role": "user", "content": r["text"]}]},
+            lambda r, body: {"reply": body["choices"][0]["message"]["content"]},
+            endpoint=stub.endpoint,
+            output=ParquetSink(out, {"reply": str}),
+            window=Fixed(2),
+        )
+    completions = out / "__saturate" / "completions"
+    assert (completions / "shard-1.done").exists()
+    assert not (completions / "shard-0.done").exists()
+    stats_payload = json.loads((completions / "stats-1.json").read_text(encoding="utf-8"))
+    assert (stats_payload["rank"], stats_payload["world"]) == (1, 4)
+
+
+def test_parquet_rows_map_roundtrip_and_duplicate_key_error(tmp_path: Path):
+    """P1 #2: Stage-1 ParquetSink with pa.map_ -> parquet_rows -> schema_with -> Stage-2 ParquetSink
+    roundtrips cleanly as Python dicts; external duplicate-key maps raise loudly."""
+    stage1 = tmp_path / "stage1"
+    stage2 = tmp_path / "stage2"
+    map_type = pa.map_(pa.string(), pa.int64())
+
+    s1 = ParquetSink(stage1, schema={"counts": map_type, "text": str}, flush_every=1)
+    s1.append("r1", {"counts": {"a": 1, "b": 2}, "text": "hello"})
+    s1.append("r2", {"counts": {}, "text": "empty"})
+    s1.append("r3", {"counts": None, "text": "null"})
+    s1.close()
+
+    rows = parquet_rows(stage1, ids=("column", "id"))
+    stage2_schema = rows.schema_with({"summary": str})
+    with StubServer() as stub:
+        stats = pump(
+            rows,
+            lambda r: {"messages": [{"role": "user", "content": r["text"]}]},
+            lambda r, body: {**r, "summary": body["choices"][0]["message"]["content"]},
+            endpoint=stub.endpoint,
+            output=ParquetSink(stage2, schema=stage2_schema),
+            window=Fixed(2),
+        )
+    assert (stats.rows_processed, stats.rows_failed) == (3, 0)
+    got = dict(read_output(stage2))
+    assert got["r1"]["counts"] == [("a", 1), ("b", 2)] or got["r1"]["counts"] == {"a": 1, "b": 2}
+    assert dict(parquet_rows(stage2, ids=("column", "id")))["r1"]["counts"] == {"a": 1, "b": 2}
+    assert dict(parquet_rows(stage2, ids=("column", "id")))["r2"]["counts"] == {}
+    assert dict(parquet_rows(stage2, ids=("column", "id")))["r3"]["counts"] is None
+
+    # External Parquet file with duplicate map keys must raise loudly (never silently drop keys).
+    dup_file = tmp_path / "dup_map.parquet"
+    dup_arr = pa.array([[("k", 1), ("k", 2)]], type=map_type)
+    pq.write_table(pa.table({"counts": dup_arr}), dup_file)
+    with pytest.raises(KeyError, match="duplicate key"):
+        list(parquet_rows(dup_file))
+
+
+def test_strict_input_glob_propagates_permission_error_and_writes_no_marker(tmp_path: Path, monkeypatch):
+    """P1 #3: PermissionError during input globbing in parquet_rows() and bucket_rows() raises
+    loudly instead of silently returning 0 rows and writing a completion marker."""
+    import fsspec
+
+    real_url_to_fs = fsspec.core.url_to_fs
+
+    class _DenyGlobFS:
+        protocol = ("deny",)
+
+        def isdir(self, path: str) -> bool:
+            return False
+
+        def exists(self, path: str) -> bool:
+            return False
+
+        def glob(self, pattern: str, detail: bool = False, on_error: str = "omit", **kw: Any) -> Any:
+            if on_error == "raise":
+                raise PermissionError(f"cannot list {pattern}")
+            return {} if detail else []
+
+    monkeypatch.setattr(
+        fsspec.core,
+        "url_to_fs",
+        lambda url, *a, **kw: (
+            (_DenyGlobFS(), str(url).removeprefix("deny://"))
+            if str(url).startswith("deny://")
+            else real_url_to_fs(url, *a, **kw)
+        ),
+    )
+
+    out_pq = tmp_path / "out_pq"
+    with pytest.raises(PermissionError, match="cannot list"):
+        parquet_rows("deny:///secret/*.parquet")
+    assert not (out_pq / "__saturate" / "completions" / "shard-0.done").exists()
+
+    with pytest.raises(PermissionError, match="cannot list"):
+        bucket_rows("deny:///secret/*.png")
+
+
+def test_parquet_rows_rejects_empty_columns_with_content_ids(tmp_path: Path):
+    """parquet_rows(columns=[], ids='content') fails upfront instead of colliding on content_id({})."""
+    p = _write_parquet(tmp_path / "a.parquet", [{"text": "one"}, {"text": "two"}])
+    with pytest.raises(ValueError, match=r"ids='content'.*columns=\[\]"):
+        parquet_rows(p, columns=[], ids="content")
+
+
+@_needs_datasets
+def test_dataset_rows_unknown_columns_typo_surfaces_in_schema_with():
+    """Typo in dataset_rows(..., columns=['typo']).schema_with(...) names missing & available cols."""
+    ds = Dataset.from_dict({"text": ["a"], "score": [1]})
+    rows = dataset_rows(ds, columns=["txet"])
+    with pytest.raises(ValueError, match=r"column\(s\) \['txet'\] not found.*available: \['text', 'score'\]"):
+        rows.schema_with({"reply": str})
+
+
+def test_rows_from_iterable_public_constructor(tmp_path: Path):
+    """Rows.from_iterable wraps any (id, row) iterable with optional Arrow schema and shard pushdown."""
+    base_schema = pa.schema([("text", pa.string())])
+    items = [(f"id-{i}", {"text": f"hello-{i}"}) for i in range(8)]
+    rows = Rows.from_iterable(items, arrow_schema=base_schema)
+    assert isinstance(rows, Rows)
+    assert rows.arrow_schema == base_schema
+    out_schema = rows.schema_with({"reply": str})
+    assert out_schema.names == ["text", "reply"]
+
+    out = tmp_path / "from_iter_out"
+    with StubServer() as stub:
+        stats = pump(
+            rows,
+            lambda r: {"messages": [{"role": "user", "content": r["text"]}]},
+            lambda r, body: {"text": r["text"], "reply": body["choices"][0]["message"]["content"]},
+            endpoint=stub.endpoint,
+            output=ParquetSink(out, schema=out_schema),
+            window=Fixed(2),
+            shard=(0, 2),
+        )
+    expected_ids = {rid for rid, _ in items if shard_of(rid, 2) == 0}
+    assert stats.rows_processed == len(expected_ids)
+    assert set(dict(read_output(out))) == expected_ids
+
+
+def test_recursive_input_glob_propagates_nested_ls_permission_error(tmp_path: Path, monkeypatch):
+    """Real fsspec recursive `**/*.parquet` and `**/*.png` globs must propagate PermissionError
+    raised by a nested directory's `ls()` instead of silently omitting that subtree."""
+    from fsspec.implementations.local import LocalFileSystem
+
+    good_dir = tmp_path / "good"
+    secret_dir = tmp_path / "secret"
+    good_dir.mkdir()
+    secret_dir.mkdir()
+    _write_parquet(good_dir / "a.parquet", [{"text": "ok"}])
+    (good_dir / "a.png").write_bytes(b"png")
+
+    real_ls = LocalFileSystem.ls
+
+    def denying_ls(self, path, detail=True, **kwargs):
+        if str(path).rstrip("/").endswith("/secret"):
+            raise PermissionError(f"access denied: {path}")
+        return real_ls(self, path, detail=detail, **kwargs)
+
+    monkeypatch.setattr(LocalFileSystem, "ls", denying_ls)
+    with pytest.raises(PermissionError, match="access denied"):
+        parquet_rows(f"{tmp_path}/**/*.parquet")
+    with pytest.raises(PermissionError, match="access denied"):
+        bucket_rows(f"{tmp_path}/**/*.png")
+
+    # Trailing-slash globs (`*/`, `**/`) match directories only (never files), local & zip.
+    import zipfile
+
+    monkeypatch.undo()
+    (tmp_path / "top.txt").write_bytes(b"file")
+    assert list(bucket_rows(f"{tmp_path}/*/", read=False)) == []
+    assert list(bucket_rows(f"{tmp_path}/**/", read=False)) == []
+    zpath = tmp_path / "arc.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("a.txt", "alpha")
+        zf.writestr("sub/b.txt", "beta")
+    assert list(bucket_rows(f"zip://*/::{zpath}", read=False)) == []
+    assert list(bucket_rows(f"zip://**/::{zpath}", read=False)) == []

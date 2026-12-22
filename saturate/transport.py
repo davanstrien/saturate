@@ -14,6 +14,7 @@ import asyncio
 import codecs
 import contextlib
 import dataclasses
+import errno
 import logging
 import math
 import random
@@ -861,10 +862,16 @@ async def _send(
     revalidates `before_send` right before dispatch (so breaker/deadline/budget changes during
     multipart prep or task scheduling are caught before posting) and arms `asyncio.timeout` via
     `reschedule()`. Async cleanup is drained under a single cancel even on repeated cancellation."""
-    form_cm = (
-        open_multipart(req.data, req.files or {}) if req.kind == "multipart" else contextlib.nullcontext(None)
-    )
-    with form_cm as form:
+    with contextlib.ExitStack() as stack:
+        if req.kind == "multipart":
+            try:
+                form = stack.enter_context(open_multipart(req.data, req.files or {}))
+            except OSError as e:
+                if e.errno in (errno.EMFILE, errno.ENFILE):
+                    raise FatalTransportError(f"out of file descriptors opening multipart upload: {e}") from e
+                raise
+        else:
+            form = None
         loop = asyncio.get_running_loop()
         eff_cap: float | None = cap_s
         cm = asyncio.timeout(None)

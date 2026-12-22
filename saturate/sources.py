@@ -32,7 +32,7 @@ from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
-from saturate.source import check_shard, content_id, rolling_map, shard_of
+from saturate.source import _string_id, check_shard, content_id, rolling_map, shard_of
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -135,7 +135,11 @@ def _resolve_additions(
         from saturate.sink import _shorthand_arrow_type
 
         return [
-            pa_mod.field(_check_added_name(name), _shorthand_arrow_type(name, val), nullable=True)
+            pa_mod.field(
+                _check_added_name(name),
+                _shorthand_arrow_type(name, val, owner="schema_with()"),
+                nullable=True,
+            )
             for name, val in additions.items()
         ], None
 
@@ -162,6 +166,35 @@ class Rows:
         self._arrow_schema: pa.Schema | None = None if callable(arrow_schema) else arrow_schema
         self._schema_issue = schema_issue
         self._shard = shard
+
+    @classmethod
+    def from_iterable(
+        cls,
+        iterable: Iterable[tuple[object, Mapping[str, Any]]],
+        *,
+        arrow_schema: pa.Schema | Callable[[], pa.Schema | None] | None = None,
+    ) -> Rows:
+        """Wrap any iterable of `(id, row)` pairs as a `Rows` source with optional Arrow schema."""
+
+        def _factory(
+            eff_shard: tuple[int, int] | None,
+            _skip: AbstractSet[str] | None,
+            _on_skip: Callable[[str], None] | None,
+        ) -> Iterator[tuple[str, dict[str, Any]]]:
+            for item in iterable:
+                if not (isinstance(item, tuple) and len(item) == 2):
+                    raise TypeError(
+                        f"Rows.from_iterable() expects (id, dict) pairs, got {type(item).__name__}"
+                    )
+                raw_id, raw_row = item
+                if not isinstance(raw_row, Mapping):
+                    raise TypeError(f"row in (id, row) tuple must be dict, got {type(raw_row).__name__}")
+                rid = _string_id(raw_id)
+                if eff_shard is not None and shard_of(rid, eff_shard[1]) != eff_shard[0]:
+                    continue
+                yield rid, (raw_row if isinstance(raw_row, dict) else dict(raw_row))
+
+        return cls(_factory, arrow_schema=arrow_schema)
 
     def __iter__(self) -> Iterator[tuple[str, dict[str, Any]]]:
         return self._factory(self._shard, None, None)
@@ -232,7 +265,11 @@ class Rows:
             extra_metadata=add_meta,
             extra_cols=add_names,
         )
-        return pa.schema([*base, *add_fields], metadata=metadata)
+        result = pa.schema([*base, *add_fields], metadata=metadata)
+        from saturate.schema import validate_parquet_schema
+
+        validate_parquet_schema(result, exc_type=ValueError, prefix="schema_with(): ")
+        return result
 
 
 def _column_id_name(ids: Any) -> str | None:
@@ -564,23 +601,33 @@ def dataset_rows(
         pre_decode_features is not None
         and inspect.getattr_static(pre_decode_features, "arrow_schema", _NO_ATTR) is not _NO_ATTR
     ):
-        retained = (
-            payload_columns
+        missing_cols = (
+            [col for col in payload_columns if col not in pre_decode_features]
             if payload_columns is not None
-            else [k for k in pre_decode_features if not (consume_id and k == "id")]
+            else []
         )
-        if decode:
-            bad = [
-                col
-                for col in retained
-                if col in pre_decode_features and _has_decodable_feature(pre_decode_features[col])
-            ]
-            if bad:
-                schema_issue = (
-                    f"column(s) {bad} hold decoded media/Json values that cannot be written directly "
-                    "to Parquet; pass decode=False (for Image/Audio/Video/Pdf) or select only "
-                    "Parquet-compatible columns via columns=[...]"
-                )
+        if missing_cols:
+            schema_issue = (
+                f"column(s) {missing_cols} not found in dataset (available: {list(pre_decode_features)})"
+            )
+        else:
+            retained = (
+                payload_columns
+                if payload_columns is not None
+                else [k for k in pre_decode_features if not (consume_id and k == "id")]
+            )
+            if decode:
+                bad = [
+                    col
+                    for col in retained
+                    if col in pre_decode_features and _has_decodable_feature(pre_decode_features[col])
+                ]
+                if bad:
+                    schema_issue = (
+                        f"column(s) {bad} hold decoded media/Json values that cannot be written directly "
+                        "to Parquet; pass decode=False (for Image/Audio/Video/Pdf) or select only "
+                        "Parquet-compatible columns via columns=[...]"
+                    )
 
         def _features_schema() -> pa.Schema | None:
             return _restrict_payload_schema(pre_decode_features.arrow_schema, payload_columns, consume_id)
@@ -716,6 +763,74 @@ def _has_hidden_segment(path: str, base_prefix: str) -> bool:
     return any(seg.startswith((".", "__saturate")) for seg in rel.lstrip("/").split("/") if seg)
 
 
+def _strict_glob_detail(fs: Any, pattern: str) -> dict[str, dict[str, Any]]:
+    """Strict glob with `detail=True` that propagates listing errors at EVERY traversal depth.
+
+    fsspec's default `AbstractFileSystem.walk()` drops `on_error='raise'` when recursing into
+    subdirectories, silently omitting unreadable subtrees. For filesystems inheriting that
+    default `glob`/`find`/`walk` implementation, walk directories directly via `fs.ls()` so any
+    nested `PermissionError` or operational `OSError` raises loudly (a missing top-level root
+    still returns `{}` matching glob semantics)."""
+    import re
+
+    import fsspec
+    from fsspec.utils import glob_translate
+
+    afs = fsspec.AbstractFileSystem
+    if (
+        isinstance(fs, afs)
+        and type(fs).glob is afs.glob
+        and type(fs).find is afs.find
+        and type(fs).walk is afs.walk
+    ):
+        ends_with_sep = pattern.endswith("/") or (os.sep != "/" and pattern.endswith(os.sep))
+        stripped = fs._strip_protocol(pattern)
+        append_slash = ends_with_sep or stripped.endswith("/**") or stripped == "**"
+        magic = [stripped.find(ch) for ch in "*?[" if ch in stripped]
+        if not magic:
+            if fs.exists(stripped):
+                return {stripped: fs.info(stripped)}
+            return {}
+        min_idx = min(magic)
+        if "/" in stripped[:min_idx]:
+            cut = stripped[:min_idx].rindex("/")
+            root = stripped[: cut + 1]
+            tail = stripped[cut + 1 :]
+        else:
+            root = ""
+            tail = stripped
+        maxdepth = None if "**" in stripped else tail.count("/") + 1
+        allpaths: dict[str, dict[str, Any]] = {}
+        stack: list[tuple[str, int]] = [(root, 1)]
+        while stack:
+            cur, depth = stack.pop()
+            try:
+                entries = fs.ls(cur, detail=True)
+            except FileNotFoundError:
+                if depth == 1:
+                    return {}
+                continue
+            for info in entries:
+                name = info["name"].rstrip("/")
+                allpaths[name] = info
+                if info.get("type") == "directory" and name != cur.rstrip("/"):
+                    if maxdepth is None or depth < maxdepth:
+                        stack.append((name, depth + 1))
+        regex = re.compile(glob_translate(stripped + ("/" if ends_with_sep else "")))
+        return {
+            p: info
+            for p, info in sorted(allpaths.items())
+            if regex.match(p + "/" if append_slash and info.get("type") == "directory" else p)
+        }
+
+    try:
+        return fs.glob(pattern, detail=True, on_error="raise")
+    except TypeError as e:
+        if "on_error" not in str(e) and "unexpected keyword" not in str(e):
+            raise
+        return fs.glob(pattern, detail=True)
+
+
 def _parquet_schema_matches(first: pa.Schema, other: pa.Schema) -> bool:
     if not first.equals(other, check_metadata=False):
         return False
@@ -746,6 +861,11 @@ def parquet_rows(
         if columns is not None
         else None
     )
+    if ids == "content" and payload_columns == []:
+        raise ValueError(
+            "parquet_rows(): ids='content' cannot be used with columns=[] "
+            "(every row would collide on content_id({})); select at least one column or use ids='index'"
+        )
 
     import fsspec
     import pyarrow.parquet as pq
@@ -779,7 +899,7 @@ def parquet_rows(
         magic_idx = min(root.index(ch) for ch in "*?[" if ch in root)
         base_prefix = root[:magic_idx].rsplit("/", 1)[0] if "/" in root[:magic_idx] else ""
         try:
-            infos = fs.glob(root, detail=True)
+            infos = _strict_glob_detail(fs, root)
         except FileNotFoundError:
             infos = {}
         files = sorted(
@@ -862,7 +982,7 @@ def parquet_rows(
                             return
                         if batch.num_rows > rem:
                             batch = batch.slice(0, rem)
-                    for ex in batch.to_pylist():
+                    for ex in batch.to_pylist(maps_as_pydicts="strict"):
                         row = ex if (columns is None and not consume_id) else {k: ex[k] for k in out_cols}
                         rid = _row_id(ids, ex, row, global_idx, "row")
                         global_idx += 1
@@ -970,6 +1090,8 @@ def bucket_rows(
     # never a re-parse of the original URI. Globbing, IO and URI chaining are all
     # fsspec/HfFileSystem's.
     fs, glob_path = fsspec.core.url_to_fs(pattern)
+    if pattern.split("::", 1)[0].endswith("/") and not glob_path.endswith("/"):
+        glob_path += "/"
     proto = fs.protocol if isinstance(fs.protocol, tuple) else (fs.protocol,)
     is_local_fs = "file" in proto
     base_path = ""
@@ -988,7 +1110,10 @@ def bucket_rows(
         else:
             cleaned = root_path.rstrip("/")
             base_path = f"{cleaned}/" if cleaned else ("/" if root_path.startswith("/") else "")
-    infos = fs.glob(glob_path, detail=True)
+    try:
+        infos = _strict_glob_detail(fs, glob_path)
+    except FileNotFoundError:
+        infos = {}
     paths = sorted(p for p, i in infos.items() if i.get("type") != "directory")
 
     def _schema_fn() -> pa.Schema:

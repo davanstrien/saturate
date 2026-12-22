@@ -21,7 +21,8 @@ def test_top_level_and_non_parquet_exports_stay_io_free():
     _run_cold(
         "import sys; "
         "import saturate; "
-        "from saturate import FileSink, drain, skip_done, dataset_rows, bucket_rows; "
+        "from saturate import FileSink, RowRejected, drain, skip_done, dataset_rows, bucket_rows; "
+        "assert issubclass(RowRejected, ValueError); "
         "assert {'ParquetSink', 'read_output', 'read_errors', 'ArrowSchemaLike'} <= set(dir(saturate)); "
         "loaded = {'pyarrow', 'fsspec', 'datasets'} & sys.modules.keys(); "
         "assert not loaded, f'unexpectedly imported: {sorted(loaded)}'"

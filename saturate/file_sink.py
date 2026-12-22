@@ -13,12 +13,13 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from saturate._protocol import RowRejected
+
 if TYPE_CHECKING:
     from saturate._protocol import Shard
 
 log = logging.getLogger(__name__)
 
-FIRST_ROWS = 32  # this many rejected records before any accepted one stop the run
 LOGGED_REJECTIONS = 10
 _MAX_FILENAME_BYTES = 255  # POSIX NAME_MAX; checked against the longer temp filename
 _MIN_TEMP_OVERHEAD = len(".a.000000.tmp")  # minimum bytes besides `ext` (1-byte id + dot/uuid/.tmp)
@@ -62,12 +63,10 @@ class FileSink:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.ext, self.key = ext, key
         self.rows_written = 0
-        self._accepted = False  # a record has passed probe: rejections are now the data's
         self._rejected = 0
 
     def begin_run(self, shard: Shard) -> None:
-        """A new pump() run: the first-rows check starts again (a sink can serve several runs)."""
-        self._accepted = False
+        """Reset per-run rejection log cap when reusing a FileSink across runs."""
         self._rejected = 0
 
     def _has_alias_conflict(self, name: str, dst: Path) -> bool:
@@ -148,37 +147,15 @@ class FileSink:
         assert isinstance(val, memoryview)
         return val.tobytes()
 
-    def _reject(self, row_id: object, reason: str) -> None:
-        self._rejected += 1
-        if self._rejected <= LOGGED_REJECTIONS:
-            log.warning(f"FileSink: row {row_id!r} not written: {reason}; it runs again next run")
-        if not self._accepted and self._rejected >= FIRST_ROWS:
-            raise RuntimeError(
-                f"FileSink: the first {FIRST_ROWS} rows could not be written "
-                f"(the last: {reason}); check FileSink(key=...), row ids, and parse() return types"
-            )
-        raise ValueError(f"FileSink: {reason}")
-
-    def probe(self, record: dict[str, Any]) -> None:
-        """Raise ValueError if this record cannot become a file: its id is not a safe filename,
-        collides with an existing filename via case/Unicode aliasing, or its `key` field is
-        missing, None, or neither str (valid UTF-8) nor a readable bytes-like buffer. drain turns
-        that into an error row: no file is written, so the row runs again on the next run. The
-        first rejections are logged. When the first FIRST_ROWS records are all rejected, the sink
-        is misconfigured (a wrong `key=`, ids that are paths, wrong output type): probe raises
-        RuntimeError, which stops the run."""
-        _, _, reason = self._validate(record)
-        if reason is None:
-            self._accepted = True
-            return
-        self._reject(record["id"], reason)
-
     def append(self, record: dict[str, Any]) -> None:
         if record.get("error") is not None:
             return
         id_, encoded, reason = self._validate(record)
         if reason is not None:
-            self._reject(record["id"], reason)
+            self._rejected += 1
+            if self._rejected <= LOGGED_REJECTIONS:
+                log.warning(f"FileSink: row {record['id']!r} not written: {reason}; it runs again next run")
+            raise RowRejected(f"FileSink: {reason}")
         data = encoded if encoded is not None else self._to_bytes(record[self.key])
         # dot-prefix + .tmp never match existing_ids; uuid keeps concurrent duplicate-id writers
         # from colliding on the temp name, and os.replace is atomic on the same filesystem.
@@ -189,7 +166,6 @@ class FileSink:
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-        self._accepted = True
         self.rows_written += 1
 
     def flush(self) -> None:

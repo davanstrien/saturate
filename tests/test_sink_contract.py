@@ -15,7 +15,18 @@ from stub_server import StubServer
 import saturate
 import saturate.file_sink
 import saturate.sink
-from saturate import FileSink, Fixed, ParquetSink, Sink, pump, read_output, sink_hooks
+from saturate import (
+    FatalTransportError,
+    FileSink,
+    Fixed,
+    ParquetSink,
+    RowRejected,
+    Sink,
+    pump,
+    read_errors,
+    read_output,
+    sink_hooks,
+)
 
 
 class MinimalSink:
@@ -226,34 +237,90 @@ def test_skip_done_tolerates_none_telemetry_setting_on_resume_only_object():
     assert list(skip_done([("a", {}), ("b", {})], ResumeOnly())) == [("b", {})]
 
 
-@pytest.mark.parametrize("exc_cls", [ValueError, TypeError, OverflowError])
-def test_custom_probe_exception_contract(exc_cls: type[Exception]):
-    """Custom probe() ValueError/TypeError/OverflowError -> row error; other exceptions abort run."""
+@pytest.mark.parametrize(
+    "fatal_exc", [ValueError("plain value error"), RuntimeError("boom"), OSError("disk")]
+)
+def test_custom_sink_row_rejected_contract(fatal_exc: Exception):
+    """Custom Sink raising RowRejected in append() -> per-row schema error; any other exception
+    (including plain ValueError, RuntimeError, OSError) aborts drain()."""
     import asyncio
 
     from saturate import drain
     from saturate.core import Done
 
-    class RejectProbe(MinimalSink):
-        def probe(self, record: dict[str, Any]) -> None:
-            if record.get("text") == "bad":
-                raise exc_cls("bad row")
-            if record.get("text") == "fatal":
-                raise RuntimeError("misconfigured sink")
+    class RejectingSink(MinimalSink):
+        def append(self, record: dict[str, Any], /) -> None:
+            if record.get("error") is None:
+                if record.get("text") == "bad":
+                    raise RowRejected("bad row")
+                if record.get("text") == "fatal":
+                    raise fatal_exc
+            super().append(record)
 
     async def feed(items: list[Done]):
         for d in items:
             yield d
 
-    sink = RejectProbe()
+    sink = RejectingSink()
     stats = asyncio.run(
         drain(feed([Done("1", {}, {"text": "ok"}, None), Done("2", {}, {"text": "bad"}, None)]), sink)
     )
     assert (stats.rows_processed, stats.rows_failed) == (1, 1)
+    assert stats.error_counts == {"schema": 1}
     assert sink.existing_ids() == {"1"}
 
-    with pytest.raises(RuntimeError, match="misconfigured sink"):
+    with pytest.raises(type(fatal_exc), match=str(fatal_exc)):
         asyncio.run(drain(feed([Done("3", {}, {"text": "fatal"}, None)]), sink))
+
+
+def test_builtin_sinks_row_rejected_leaves_state_unchanged(tmp_path: pathlib.Path):
+    """ParquetSink and FileSink raise RowRejected without mutating buffers, counters, or disk."""
+    import asyncio
+
+    from saturate import drain
+    from saturate.core import Done
+
+    pq_dir = tmp_path / "pq"
+    pq_sink = ParquetSink(pq_dir, {"val": int}, flush_every=10)
+    with pytest.raises(RowRejected, match="int64"):
+        pq_sink.append({"id": "bad", "val": "not-an-int", "error": None})
+    assert pq_sink._buf == []
+    assert pq_sink._buf_bytes == 0
+    assert pq_sink._buf_since is None
+    assert pq_sink.rows_written == 0
+    assert list(pq_dir.glob("part-*.parquet")) == []
+
+    fs_dir = tmp_path / "fs"
+    fs_sink = FileSink(fs_dir, ext=".txt", key="text")
+    with pytest.raises(RowRejected, match="FileSink:"):
+        fs_sink.append({"id": "../escape", "text": "nope", "error": None})
+    assert fs_sink.rows_written == 0
+    assert list(fs_dir.iterdir()) == []
+
+    async def feed(items: list[Done]):
+        for d in items:
+            yield d
+
+    pq_stats = asyncio.run(
+        drain(
+            feed([Done("ok", {}, {"val": 7}, None), Done("bad", {}, {"val": "oops"}, None)]),
+            pq_sink,
+        )
+    )
+    assert (pq_stats.rows_processed, pq_stats.rows_failed) == (1, 1)
+    assert pq_stats.error_counts == {"schema": 1}
+    assert dict(read_output(pq_dir)) == {"ok": {"val": 7}}
+    assert set(dict(read_errors(pq_dir))) == {"bad"}
+
+    fs_stats = asyncio.run(
+        drain(
+            feed([Done("ok", {}, {"text": "hi"}, None), Done("../bad", {}, {"text": "no"}, None)]),
+            fs_sink,
+        )
+    )
+    assert (fs_stats.rows_processed, fs_stats.rows_failed) == (1, 1)
+    assert fs_stats.error_counts == {"schema": 1}
+    assert fs_sink.existing_ids() == {"ok"}
 
 
 def test_filesink_module_and_reexport():
@@ -290,14 +357,13 @@ def test_filesink_strictly_rejects_non_str_or_bytes_and_bad_utf8_and_control_ids
             return "# rendered"
 
     sink = FileSink(tmp_path / "out", ext=".txt", key="text")
-    sink.probe({"id": "seed", "text": "ok"})  # prevent FIRST_ROWS RuntimeError during rejection checks
 
     for bad_val in (123, 1.5, True, {"k": "v"}, ["a"], Rendered(), pa.scalar(b"abc"), "\ud800"):
-        with pytest.raises(ValueError, match="FileSink:"):
+        with pytest.raises(RowRejected, match="FileSink:"):
             sink.append({"id": "badval", "text": bad_val, "error": None})
 
     for bad_id in ("a\x00b", "a\nb", "a\rb", "a\x7fb", "a\\b", "\ud800x", "a" * 250):
-        with pytest.raises(ValueError, match="FileSink:"):
+        with pytest.raises(RowRejected, match="FileSink:"):
             sink.append({"id": bad_id, "text": "ok", "error": None})
 
     # Empty str and empty bytes are valid payloads.
@@ -308,37 +374,41 @@ def test_filesink_strictly_rejects_non_str_or_bytes_and_bad_utf8_and_control_ids
     assert sink.existing_ids() == {"empty_str", "empty_bytes"}
 
 
-def test_filesink_does_not_cache_stale_payload_on_mutated_record(tmp_path: pathlib.Path):
-    """Mutating a record dict between probe() and append() never writes stale data."""
+def test_filesink_rejects_invalid_record_without_mutating_state(tmp_path: pathlib.Path):
+    """FileSink.append() validates and writes in one pass without caching between calls."""
     sink = FileSink(tmp_path / "out", ext=".txt", key="text")
-    rec: dict[str, Any] = {"id": "a", "text": "old", "error": None}
-    sink.probe(rec)
     sink.append({"id": "err", "error": "http 400: nope"})
-    rec["id"] = "b"
-    rec["text"] = "new"
-    sink.append(rec)
+    sink.append({"id": "b", "text": "new", "error": None})
     assert sink.existing_ids() == {"b"}
     assert (tmp_path / "out" / "b.txt").read_text(encoding="utf-8") == "new"
-    assert not (tmp_path / "out" / "a.txt").exists()
 
-    # Mutating the value to an invalid type after probe() is still rejected on append().
-    rec2: dict[str, Any] = {"id": "c", "text": "ok", "error": None}
-    sink.probe(rec2)
-    rec2["text"] = 12345
-    with pytest.raises(ValueError, match="expected str or bytes"):
-        sink.append(rec2)
+    with pytest.raises(RowRejected, match="expected str or bytes"):
+        sink.append({"id": "c", "text": 12345, "error": None})
+    assert sink.existing_ids() == {"b"}
+    assert sink.rows_written == 1
 
 
-def test_filesink_released_memoryviews_count_toward_first_rows_stop(tmp_path: pathlib.Path):
-    """Released memoryviews go through normal probe() rejection accounting and trip FIRST_ROWS=32."""
+def test_filesink_released_memoryviews_trip_writer_fail_fast(tmp_path: pathlib.Path):
+    """Released memoryviews raise RowRejected in FileSink.append() and trip unified fail_fast=32."""
+    import asyncio
+
+    from saturate import drain
+    from saturate.core import Done
+
     sink = FileSink(tmp_path / "out", ext=".bin", key="blob")
     mv = memoryview(bytearray(b"abc"))
     mv.release()
-    for i in range(31):
-        with pytest.raises(ValueError, match="FileSink:.*memoryview"):
-            sink.probe({"id": f"r{i}", "blob": mv, "error": None})
-    with pytest.raises(RuntimeError, match="first 32 rows"):
-        sink.probe({"id": "r31", "blob": mv, "error": None})
+    with pytest.raises(RowRejected, match="FileSink:.*memoryview"):
+        sink.append({"id": "r0", "blob": mv, "error": None})
+
+    async def feed():
+        for i in range(40):
+            yield Done(f"r{i}", {}, {"blob": mv}, None)
+
+    with pytest.raises(FatalTransportError, match="the first 32 rows all failed"):
+        asyncio.run(drain(feed(), sink, fail_fast=32))
+    assert sink.existing_ids() == set()
+    assert sink.rows_written == 0
 
 
 def test_filesink_existing_ids_handles_non_directory_path(tmp_path: pathlib.Path):
@@ -402,9 +472,7 @@ def test_filesink_rejects_case_and_unicode_alias_collisions_and_allows_exact_ove
     # Real filesystem check: on folding FS (APFS/Windows), "a" collides with "A"; on case-sensitive
     # FS (Linux ext4), both "A" and "a" are distinct files and succeed without clobbering.
     if (out / "a.txt").exists():
-        with pytest.raises(ValueError, match="collides with an existing filename"):
-            sink.probe({"id": "a", "text": "lower"})
-        with pytest.raises(ValueError, match="collides with an existing filename"):
+        with pytest.raises(RowRejected, match="collides with an existing filename"):
             sink.append({"id": "a", "text": "lower", "error": None})
         assert (out / "A.txt").read_bytes() == b"upper-v2"
         assert sink.existing_ids() == {"A"}

@@ -153,6 +153,7 @@ async def pipeline(
     parse=None,
     clients=None,
     gate: asyncio.Event | None = None,
+    fail_fast: int = 32,
     **kw,
 ):
     """The functional layer end to end: AdaptiveClient -> through -> drain. With `gate`, the
@@ -163,7 +164,11 @@ async def pipeline(
         async with through(
             client, stream(data), to_request or default_to_request, parse or default_parse, **kw
         ) as results:
-            return await drain(_Gated(results, gate) if gate is not None else results, sink)
+            return await drain(
+                _Gated(results, gate) if gate is not None else results,
+                sink,
+                fail_fast=fail_fast,
+            )
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -625,7 +630,7 @@ def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, t
         nonlocal most_waiting
         async with AdaptiveClient(stub.endpoint, window=Fixed(4), on_tick=ticks.append) as client:
             async with through(
-                client, stream(rows(200)), default_to_request, default_parse, backlog=8, fail_fast=0
+                client, stream(rows(200)), default_to_request, default_parse, backlog=8
             ) as results:
                 run = asyncio.ensure_future(drain(results, SlowSink()))
                 while not run.done():
@@ -718,37 +723,41 @@ def test_a_failed_write_wakes_a_drain_waiting_for_the_next_row(tmp_path):
     assert time.monotonic() - t < 5.0
 
 
-def test_a_backlog_smaller_than_fail_fast_is_refused(stub):
-    async def go():
-        async with AdaptiveClient(stub.endpoint) as client:
-            async with through(
-                client, stream(rows(3)), default_to_request, default_parse, backlog=8, fail_fast=32
-            ):
-                pass
+def test_backlog_smaller_than_fail_fast_completes_without_deadlock(stub, tmp_path):
+    """Because fail_fast lives in drain() (not through()), backlog < fail_fast is valid and
+    never deadlocks even when early failures exceed backlog."""
+    stub.status_for = lambda request: 400 if int(content(request).split()[-1]) < 10 else 200
 
-    with pytest.raises(ValueError, match="smaller than fail_fast"):
-        run_checked(go)
+    async def go():
+        async with AdaptiveClient(stub.endpoint, window=Fixed(2)) as client:
+            async with through(
+                client, stream(rows(15)), default_to_request, default_parse, backlog=4
+            ) as results:
+                return await drain(results, ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=32)
+
+    stats = run_checked(go)
+    assert (stats.rows_processed, stats.rows_failed) == (5, 10)
+    assert on_disk(tmp_path) == {f"r{i}" for i in range(15)}
 
 
 def test_backlog_zero_is_refused(stub):
     """Explicit backlog <= 0 must not silently fall back to the default backlog or deadlock."""
 
-    for bad_backlog, fail_fast in [(0, 32), (0, 0), (-1, 0)]:
+    for bad_backlog in (0, -1):
 
-        async def go(b=bad_backlog, ff=fail_fast):
+        async def go(b=bad_backlog):
             async with AdaptiveClient(stub.endpoint) as client:
-                async with through(
-                    client, stream(rows(3)), default_to_request, default_parse, backlog=b, fail_fast=ff
-                ):
+                async with through(client, stream(rows(3)), default_to_request, default_parse, backlog=b):
                     pass
 
         with pytest.raises(ValueError, match="at least 1"):
             run_checked(go)
 
 
-def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
-    """One row failed (held back: no success yet), then the input stalls and the caller cancels.
-    The failed row finished, so its error row lands."""
+def test_a_cancel_before_first_success_stores_nothing_under_fail_fast(stub, tmp_path):
+    """Option A: when fail_fast is active and a run is cancelled before any row has succeeded,
+    held early errors are discarded (0 stored) so a re-run retries them; cancelling AFTER a
+    success still lands waiting rows cleanly."""
     stub.status_for = lambda request: 400
     released = threading.Event()
 
@@ -758,10 +767,10 @@ def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
 
     async def go():
         task = asyncio.ensure_future(
-            pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA))
+            pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=32)
         )
         await until(lambda: stub.requests >= 1, "the row sent")
-        await asyncio.sleep(0.2)  # its 400 is back and held
+        await asyncio.sleep(0.2)  # its 400 is back and held in _Writer._held
         task.cancel()
         result = (await asyncio.gather(task, return_exceptions=True))[0]
         released.set()
@@ -769,7 +778,160 @@ def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
 
     outcome = run_checked(go)
     assert isinstance(outcome, asyncio.CancelledError)
-    assert on_disk(tmp_path) == {"r0"}  # stored as an error row
+    assert on_disk(tmp_path) == set()  # 0 stored so re-run retries r0
+
+    # Once a success has landed, a later cancel still flushes both successes and later failures.
+    after_dir = tmp_path / "after_success"
+    stub.status_for = lambda request: 200 if content(request) == "row 0" else 400
+    released2 = threading.Event()
+
+    def source2():
+        yield from rows(2)
+        released2.wait(10)
+
+    async def go2():
+        task = asyncio.ensure_future(
+            pipeline(
+                stub.endpoint,
+                source2(),
+                ParquetSink(str(after_dir), REPLY_SCHEMA),
+                window=Fixed(1),
+                fail_fast=32,
+            )
+        )
+        await until(lambda: stub.requests >= 3, "both rows sent")
+        await asyncio.sleep(0.2)
+        task.cancel()
+        result = (await asyncio.gather(task, return_exceptions=True))[0]
+        released2.set()
+        return result
+
+    outcome2 = run_checked(go2)
+    assert isinstance(outcome2, asyncio.CancelledError)
+    assert on_disk(after_dir) == {"r0", "r1"}
+
+
+def test_unified_fail_fast_catches_systemic_schema_and_filesink_rejections(stub, tmp_path):
+    """Writer-owned fail_fast catches systemic ParquetSink schema mismatches AND systemic
+    FileSink wrong-key rejections with FatalTransportError and 0 stored rows/files."""
+    pq_dir = tmp_path / "pq_bad"
+    with pytest.raises(FatalTransportError, match="the first 4 rows all failed"):
+        pump(
+            rows(20),
+            default_to_request,
+            lambda row, body: {"reply": 12345},  # schema expects str -> RowRejected
+            endpoint=stub.endpoint,
+            output=ParquetSink(str(pq_dir), REPLY_SCHEMA),
+            window=Fixed(1),
+            fail_fast=4,
+        )
+    assert on_disk(pq_dir) == set()
+    assert list(saturate.read_errors(pq_dir)) == []
+
+    fs_dir = tmp_path / "fs_bad"
+    fs_sink = saturate.FileSink(fs_dir, ext=".txt", key="text")
+    with pytest.raises(FatalTransportError, match="the first 4 rows all failed"):
+        pump(
+            rows(20),
+            default_to_request,
+            lambda row, body: {"wrong_key": "hello"},  # missing 'text' -> RowRejected
+            endpoint=stub.endpoint,
+            output=fs_sink,
+            window=Fixed(1),
+            fail_fast=4,
+        )
+    assert fs_sink.existing_ids() == set()
+    assert list(fs_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure_mode", ["http", "parse", "schema"])
+def test_fail_fast_option_a_short_run_all_failed_aborts_with_zero_stored(stub, tmp_path, failure_mode):
+    """Option A short-run EOF: a 5-row run with fail_fast=32 where all 5 rows fail (HTTP,
+    parse(), or RowRejected) raises FatalTransportError and persists 0 errors."""
+    if failure_mode == "http":
+        stub.status_for = lambda request: 400
+
+    def parse_fn(row, body):
+        if failure_mode == "parse":
+            raise ValueError("bad parse")
+        if failure_mode == "schema":
+            return {"reply": 999}  # expects str -> RowRejected
+        return default_parse(row, body)
+
+    out = tmp_path / failure_mode
+    with pytest.raises(FatalTransportError, match="all 5 rows failed"):
+        pump(
+            rows(5),
+            default_to_request,
+            parse_fn,
+            endpoint=stub.endpoint,
+            output=ParquetSink(str(out), REPLY_SCHEMA),
+            window=Fixed(2),
+            fail_fast=32,
+        )
+    assert on_disk(out) == set()
+    assert list(saturate.read_errors(out)) == []
+    assert list(out.glob("__saturate/completions/*.done")) == []
+
+
+def test_fail_fast_option_a_empty_and_all_resumed_runs_succeed_cleanly(stub, tmp_path):
+    """0-row input and all-resumed runs have 0 held failures and finish cleanly under fail_fast=32."""
+    empty_dir = tmp_path / "empty"
+    s_empty = pump(
+        [],
+        default_to_request,
+        default_parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(empty_dir), REPLY_SCHEMA),
+        fail_fast=32,
+    )
+    assert (s_empty.rows_processed, s_empty.rows_failed) == (0, 0)
+
+    res_dir = tmp_path / "resumed"
+    pump(
+        rows(3),
+        default_to_request,
+        default_parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(res_dir), REPLY_SCHEMA),
+        window=Fixed(2),
+        fail_fast=32,
+    )
+    s_res = pump(
+        rows(3),
+        default_to_request,
+        default_parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(res_dir), REPLY_SCHEMA),
+        window=Fixed(2),
+        fail_fast=32,
+    )
+    assert (s_res.rows_done_prior, s_res.rows_processed, s_res.rows_failed) == (3, 0, 0)
+
+
+def test_fail_fast_mixed_early_http_and_schema_failures_release_on_first_success(stub, tmp_path):
+    """3 early failures (mix of HTTP 400 and RowRejected) are held until row 4 succeeds, then
+    row 4 + all 3 held errors persist with exact stats and error_counts."""
+    stub.status_for = lambda request: 400 if content(request) in {"row 0", "row 2"} else 200
+
+    def parse_fn(row, body):
+        if row["text"] == "row 1":
+            return {"reply": 12345}  # RowRejected -> schema error
+        return default_parse(row, body)
+
+    stats = pump(
+        rows(4),
+        default_to_request,
+        parse_fn,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(tmp_path), REPLY_SCHEMA),
+        window=Fixed(1),
+        fail_fast=10,
+    )
+    assert (stats.rows_processed, stats.rows_failed) == (1, 3)
+    assert stats.error_counts == {"http 400": 2, "schema": 1}
+    assert dict(saturate.read_output(tmp_path)) == {"r3": {"reply": "echo: row 3"}}
+    assert set(dict(saturate.read_errors(tmp_path))) == {"r0", "r1", "r2"}
 
 
 def test_a_client_can_be_entered_again(stub):
@@ -838,7 +1000,7 @@ def test_the_reader_reads_at_most_read_ahead_rows_beyond_what_was_taken(stub):
     async def go():
         async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
             async with through(
-                client, counting_source(), default_to_request, default_parse, backlog=2, fail_fast=0
+                client, counting_source(), default_to_request, default_parse, backlog=2
             ) as results:
                 await asyncio.sleep(0.5)  # the feeder is stuck on the backlog; the reader runs ahead
                 await results.stop()

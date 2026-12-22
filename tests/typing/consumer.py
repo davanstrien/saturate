@@ -19,9 +19,11 @@ from saturate import (
     Request,
     Response,
     ResponseParser,
+    RowRejected,
     Stats,
     bucket_rows,
     dataset_rows,
+    drain,
     existing_ids,
     make_json_request,
     make_multipart_request,
@@ -55,6 +57,8 @@ def parse_typed(row: dict[str, Any], body: dict[str, Any]) -> ParsedRow:
 
 _ = sink_drain
 _ = not_a_real_export
+_rejected: ValueError = RowRejected("bad row")
+_ = _rejected
 out = Path("out")
 typed_rows: list[InputRow] = [{"text": "hello"}]
 stats = pump(
@@ -157,5 +161,4 @@ async def check_async() -> None:
             async for done in results:
                 assert_type(done, Done)
         async with through(client, typed_pairs, lambda row: req_b, resp_parser) as results:
-            async for done in results:
-                assert_type(done, Done)
+            await drain(results, FileSink(Path("audio")), fail_fast=32)

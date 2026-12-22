@@ -40,7 +40,6 @@ log = logging.getLogger(__name__)
 
 READ_AHEAD = 64  # rows the reader may read before the feeder has taken them
 _PREPARE_WORKERS = Setting("prepare_workers", whole=True, low=0)
-_FAIL_FAST = Setting("fail_fast", whole=True)
 _BACKLOG = Setting("backlog", whole=True, low=1, optional=True)
 
 
@@ -87,6 +86,11 @@ class Results:
     def __init__(self, run: _Run):
         self._run = run
 
+    @property
+    def failed(self) -> bool:
+        """True once the producer recorded an unhandled failure (input error or fatal transport)."""
+        return self._run.failure is not None
+
     def __aiter__(self) -> Results:
         return self
 
@@ -114,8 +118,7 @@ class Results:
 
     async def stop(self) -> None:
         """Stop the run and wait until it has: no row starts or finishes after this returns, and
-        rows already finished can still be taken (fail_fast's held errors are released unless the
-        run failed with a FatalTransportError or fail_fast gave up)."""
+        rows already finished can still be taken."""
         self._run.stop()
         await self._run.finished.wait()
 
@@ -130,16 +133,12 @@ class _Run:
     parse_response: Callable[[dict[str, Any], Response], Mapping[str, Any]] | None
     parse_legacy: Callable[[dict[str, Any], Any], Mapping[str, Any]] | None
     route: str
-    fail_fast: int
     prepare: anyio.Semaphore  # request bodies built but not yet admitted
     backlog: anyio.Semaphore  # rows started but not yet taken from `results`
     prepare_threads: anyio.CapacityLimiter | None  # None: to_request runs on the event loop
     reader: _Reader  # built with the run, started by the feeder: a stop before the start still stops it
     keep_row: bool = True  # False on pump() -> drain() so queued Done objects release input payloads
     failure: BaseException | None = None  # the first failure: the error the run raises
-    held: list[Done] = dataclasses.field(default_factory=list)  # fail_fast: errors before a success
-    succeeded: bool = False
-    discarding: bool = False  # fail_fast gave up: finished rows are dropped, not stored
     # the feeder's and row tasks' scope; cancelled before they start, they stop as they start
     scope: anyio.CancelScope = dataclasses.field(default_factory=anyio.CancelScope)
     # finished rows; unbounded because the backlog is the bound
@@ -161,42 +160,7 @@ class _Run:
     def publish(self, done: Done) -> None:
         """Put a finished row in `results`. No await: once a row is parsed it is never lost to
         a cancellation before it is published."""
-        if self.discarding:
-            self.backlog.release()
-            return
-        if self.fail_fast and not self.succeeded:
-            if done.error is not None:  # hold errors back until the first success
-                self.held.append(done)
-                if len(self.held) >= self.fail_fast:
-                    self._give_up_fail_fast()
-                return
-            self.succeeded = True
-            for held in self.held:
-                self.results.put_nowait(held)
-            self.held.clear()
         self.results.put_nowait(done)
-
-    def publish_held(self) -> None:
-        """The run ended without a fatal transport error: the held errors are this run's results.
-        A fatal transport error or a fail_fast trip never hands them to the sink, for a re-run to
-        retry."""
-        for held in self.held:
-            self.results.put_nowait(held)
-        self.held.clear()
-
-    def _give_up_fail_fast(self) -> None:
-        first = self.held[0].error
-        for _ in self.held:
-            self.backlog.release()
-        self.held.clear()
-        self.discarding = True
-        self.fail(
-            FatalTransportError(
-                f"the first {self.fail_fast} rows all failed, so the run stopped without storing "
-                f"them. First error: {first}. Fix the cause and re-run (these rows will be retried), "
-                "or pass fail_fast=0 to disable this check"
-            )
-        )
 
 
 def _uses_legacy_post(client: Any) -> bool:
@@ -225,9 +189,8 @@ async def through(
     parse: ParseFn,
     route: str = "/chat/completions",
     prepare_workers: int = 0,
-    fail_fast: int = 32,
-    backlog: int | None = None,
     *,
+    backlog: int | None = None,
     _keep_row: bool = True,
 ) -> AsyncGenerator[Results, None]:
     """Run every (id, row) through the endpoint; yields the finished rows as they finish.
@@ -239,23 +202,13 @@ async def through(
     `parse` accepts `parse(body)` (one required positional parameter), `parse(row, body)`, or
     `ResponseParser(lambda row, resp: ...)` to receive the full `Response` (body, headers,
     status_code). `prepare_workers` > 0 runs `to_request` in that many threads (it must bound
-    its own I/O: a running call cannot be interrupted). `fail_fast`: if the first N finished
-    rows all failed, the run stops without storing them and raises. `backlog` caps rows started
-    but not yet read from `results` (at least `fail_fast`: the held failures keep their
-    places); by default room for the largest window, the fail_fast hold-back and 2048 rows for
-    the sink to buffer. `prepare_workers` and `backlog` outside their ranges (`prepare_workers >=
-    0`, `backlog >= 1` or None) and a non-integer `fail_fast` (0 or less disables the check) raise
-    ValueError before the run starts.
+    its own I/O: a running call cannot be interrupted). `backlog` caps rows started but not yet
+    read from `results`; by default room for the largest window and 2048 rows for the sink to
+    buffer. `prepare_workers` and `backlog` outside their ranges (`prepare_workers >= 0`,
+    `backlog >= 1` or None) raise ValueError before the run starts.
 
     Leaving the `async with` early stops the run. When the run fails, finished rows can still
-    be read before the failure is raised on leaving the `async with`. Early error rows held by
-    `fail_fast` are released on a normal end, an input error, a sink error or a caller cancel:
-    they are yielded to `drain()` and handed to the sink, unless it failed (`ParquetSink` writes
-    them durably as error rows; `FileSink` ignores them and retries them by absence). A
-    FatalTransportError (breaker gave up, a one-shot multipart trial failed, or the controller
-    loop died) or a fail_fast trip never hands them to the sink, so a re-run retries them."""
-    fail_fast = settings.coerce("through()", (_FAIL_FAST,), {"fail_fast": fail_fast})["fail_fast"]
-    fail_fast = max(0, fail_fast)
+    be read before the failure is raised on leaving the `async with`."""
     prepare_workers = settings.coerce("through()", (_PREPARE_WORKERS,), {"prepare_workers": prepare_workers})[
         "prepare_workers"
     ]
@@ -273,12 +226,7 @@ async def through(
             "ResponseParser requires a client implementing send() -> (Response | None, Failure | None); "
             "a legacy post()-only client cannot supply status_code or headers"
         )
-    room = backlog if backlog is not None else _default_backlog(limiter, fail_fast)
-    if room < fail_fast:
-        raise ValueError(
-            f"backlog={room} is smaller than fail_fast={fail_fast}: the failures held "
-            "back would take every place and the run could never go on"
-        )
+    room = backlog if backlog is not None else _default_backlog(limiter)
     limiter.prep_workers = prepare_workers
     parse_response = None if use_legacy_post else adapt_parse(parse)
     parse_legacy = _adapt_legacy_parse(parse) if use_legacy_post else None
@@ -289,7 +237,6 @@ async def through(
         parse_response=parse_response,
         parse_legacy=parse_legacy,
         route=route,
-        fail_fast=fail_fast,
         prepare=anyio.Semaphore(max(2 * prepare_workers, 4)),
         backlog=anyio.Semaphore(room),
         prepare_threads=anyio.CapacityLimiter(prepare_workers) if prepare_workers else None,
@@ -324,10 +271,10 @@ def raise_first_failure(caller_error: BaseException | None, run_failure: BaseExc
         raise run_failure
 
 
-def _default_backlog(limiter: AdaptiveLimiter, fail_fast: int) -> int:
+def _default_backlog(limiter: AdaptiveLimiter) -> int:
     window = getattr(limiter, "controller", None)
     most = getattr(window, "max", None) or getattr(window, "n", None) or 512  # Auto.max, Fixed.n
-    return int(most) + max(0, fail_fast) + 2048
+    return int(most) + 2048
 
 
 async def _produce(run: _Run) -> None:
@@ -338,10 +285,6 @@ async def _produce(run: _Run) -> None:
             async with anyio.create_task_group() as row_tasks:
                 await _feed(run, row_tasks)
     finally:
-        # Ordinary exits (normal end, input error, sink error, caller cancel) release fail_fast's
-        # held errors; a fatal transport error or fail_fast trip leaves them for a re-run.
-        if not run.discarding and not isinstance(run.failure, FatalTransportError):
-            run.publish_held()
         run.results.put_nowait(_END)
         run.finished.set()
 

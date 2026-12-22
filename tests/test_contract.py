@@ -281,13 +281,13 @@ class RecordingSink:
         self.flushed = 0
         self.fail_append_at, self.fail_flush = fail_append_at, fail_flush
 
-    def existing_ids(self, retry_errors=False):
+    def success_ids(self):
         return set()
 
-    def append(self, record):
+    def append(self, id, row, /):
         if self.fail_append_at is not None and len(self.appended) == self.fail_append_at:
             raise SinkBoom("append failed")
-        self.appended.append(record)
+        self.appended.append({"id": id, **row})
 
     def flush(self):
         if self.fail_flush:
@@ -428,8 +428,8 @@ def test_fail_fast_releases_the_held_errors_once_a_row_succeeds(stub, tmp_path):
     )
     assert (stats.rows_processed, stats.rows_failed) == (7, 3)
     sink = ParquetSink(str(tmp_path), REPLY_SCHEMA)
-    assert sink.existing_ids() == {f"r{i}" for i in range(10)}
-    assert sink.existing_ids(retry_errors=True) == {f"r{i}" for i in range(3, 10)}
+    assert sink.success_ids() | sink.error_ids() == {f"r{i}" for i in range(10)}
+    assert sink.success_ids() == {f"r{i}" for i in range(3, 10)}
 
 
 def test_a_sink_failure_raises_its_own_error_and_stops_the_requests(stub):
@@ -613,10 +613,10 @@ def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, t
     appended: list[str] = []
 
     class SlowSink(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             time.sleep(0.01)
-            appended.append(record["id"])
-            super().append(record)
+            appended.append(id)
+            super().append(id, row)
 
     ticks: list[Tick] = []
     most_waiting = 0
@@ -646,7 +646,7 @@ def test_drain_writer_failure_stops_producer_and_restores_results_release(stub):
     so iterating `results` completes cleanly with no deadlock."""
 
     class FailingSink(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             raise OSError("disk full")
 
     async def go():
@@ -725,11 +725,11 @@ def test_a_cancel_after_the_input_ends_still_writes_every_row(tmp_path):
     first_append = threading.Event()
 
     class SlowFirst(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             if not first_append.is_set():
                 first_append.set()
                 time.sleep(0.25)
-            super().append(record)
+            super().append(id, row)
 
     async def finished_rows():
         for i in range(6):
@@ -884,7 +884,7 @@ def test_unified_fail_fast_catches_systemic_schema_and_filesink_rejections(stub,
             window=Fixed(1),
             fail_fast=4,
         )
-    assert fs_sink.existing_ids() == set()
+    assert fs_sink.success_ids() == set()
     assert list(fs_dir.iterdir()) == []
 
 
@@ -1084,7 +1084,7 @@ def test_an_input_error_before_a_write_failure_is_the_error_raised(tmp_path):
     came first, so it is the one raised (the write failure is logged)."""
 
     class SlowThenFails(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             time.sleep(0.1)
             raise OSError("write failed")
 
@@ -1098,7 +1098,7 @@ def test_an_input_error_before_a_write_failure_is_the_error_raised(tmp_path):
 
 def test_a_cancel_before_a_write_failure_stays_a_cancel(tmp_path):
     class SlowThenFails(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             time.sleep(0.3)
             raise OSError("write failed")
 
@@ -1122,9 +1122,9 @@ def test_a_second_cancel_stops_the_waiting_while_a_write_is_stuck(tmp_path):
     unstuck = threading.Event()
 
     class Stuck(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             unstuck.wait(10)
-            super().append(record)
+            super().append(id, row)
 
     async def one_then_quiet():
         yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
@@ -1156,9 +1156,9 @@ def test_a_second_cancel_during_the_hand_over_detaches_and_the_rows_still_land(m
     unstuck = threading.Event()
 
     class Stuck(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             unstuck.wait(10)
-            super().append(record)
+            super().append(id, row)
 
     class TenWaiting(saturate.pipeline.Results):
         """One row, then nothing more arrives; ten more already finished and waiting."""

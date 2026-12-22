@@ -28,7 +28,7 @@ from hypothesis import strategies as st
 
 from saturate import ParquetSink, RowRejected, existing_ids, read_errors, read_output
 from saturate.schema import pyarrow_version
-from saturate.sink import ERRORS_DIR, error_row
+from saturate.sink import ERRORS_DIR, cap_error
 
 PA_VER = pyarrow_version()
 DEEP = os.environ.get("SATURATE_DEEP", "") != ""
@@ -625,10 +625,9 @@ def test_declared_schema_differential_oracle(
         rng.shuffle(rows)
         saw_nonempty_buffer = False
         for kind, rid, payload, reason in rows:
-            record = {**payload, "id": rid, "error": None}
             if kind == "valid":
                 try:
-                    sink.append(record)
+                    sink.append(rid, payload)
                 except RowRejected as exc:
                     pytest.fail(
                         f"declared schema falsely rejected known-valid row {rid}: {exc}; "
@@ -638,12 +637,12 @@ def test_declared_schema_differential_oracle(
                 buf_len_before = len(sink._buf)
                 buf_bytes_before = sink._buf_bytes
                 try:
-                    sink.append(record)
+                    sink.append(rid, payload)
                 except RowRejected as exc:
                     # Rejected rows must leave sink buffer state untouched before recording the error.
                     assert len(sink._buf) == buf_len_before
                     assert sink._buf_bytes == buf_bytes_before
-                    sink.append(error_row(rid, exc))
+                    sink.append_error(rid, cap_error(f"parse output not storable: {exc}"))
                 else:
                     pytest.fail(
                         f"declared schema accepted single-violation neighbor {rid} "
@@ -674,15 +673,15 @@ def test_declared_schema_differential_oracle(
 
         # Resume with the same schema passes footer compatibility check AND matches top-level existing_ids.
         reader = ParquetSink(out, schema=input_schema, create=False, read_workers=1)
-        assert reader.existing_ids(retry_errors=True) == set(expected_valid)
-        assert reader.existing_ids(retry_errors=False) == set(expected_valid) | rejected_ids
+        assert reader.success_ids() == set(expected_valid)
+        assert reader.error_ids() == rejected_ids
         assert existing_ids(out, retry_errors=True) == set(expected_valid)
         assert existing_ids(out, retry_errors=False) == set(expected_valid) | rejected_ids
 
         # Resume with an incompatible schema fails loudly on the on-disk footer!
         wrong = ParquetSink(out, schema={"__wrong_col__": int}, create=False, read_workers=1)
         with pytest.raises(ValueError, match="schema mismatch"):
-            wrong.existing_ids()
+            wrong.success_ids()
 
         parts = sorted(Path(out).glob("part-*.parquet"))
         assert parts, "expected at least one success part"
@@ -721,8 +720,8 @@ def test_dict_shorthand_and_optional_id_roundtrip(tmp_path: Path) -> None:
         },
         flush_every=1,
     )
-    row1 = {"id": "r1", "text": "a", "n": 1, "score": 1.25, "ok": True, "blob": b"\x00", "tags": ["x"]}
-    s1.append(row1)
+    row1 = {"text": "a", "n": 1, "score": 1.25, "ok": True, "blob": b"\x00", "tags": ["x"]}
+    s1.append("r1", row1)
 
     # Reopen with an equivalent explicit pa.Schema declaring string 'id' explicitly -> compatible!
     explicit = pa.schema(
@@ -737,12 +736,12 @@ def test_dict_shorthand_and_optional_id_roundtrip(tmp_path: Path) -> None:
         ]
     )
     s2 = ParquetSink(out, schema=explicit, flush_every=1)
-    assert s2.existing_ids() == {"r1"}
-    row2 = {"id": "r2", "text": None, "n": None, "score": 2, "ok": False, "blob": None, "tags": []}
-    s2.append(row2)
+    assert s2.success_ids() == {"r1"}
+    row2 = {"text": None, "n": None, "score": 2, "ok": False, "blob": None, "tags": []}
+    s2.append("r2", row2)
 
     assert dict(read_output(out)) == {
-        "r1": {k: v for k, v in row1.items() if k != "id"},
+        "r1": row1,
         "r2": {"text": None, "n": None, "score": 2.0, "ok": False, "blob": None, "tags": []},
     }
     assert pq.read_table(out).num_rows == 2
@@ -787,13 +786,13 @@ def test_live_checks_written_matches_real_parquet_sink_output(tmp_path: Path) ->
     live_checks = _load_live_checks_module()
     out = tmp_path / "out"
     sink = ParquetSink(out, {"reply": str}, flush_every=2)
-    sink.append({"id": "ok-1", "reply": "hello", "error": None})
-    sink.append({"id": "ok-2", "reply": "", "error": None})
-    sink.append({"id": "ok-3", "reply": None, "error": None})
-    sink.append({"id": "err-1", "error": "http 500: boom"})
-    sink.append({"id": "err-2", "error": ""})
+    sink.append("ok-1", {"reply": "hello"})
+    sink.append("ok-2", {"reply": ""})
+    sink.append("ok-3", {"reply": None})
+    sink.append_error("err-1", "http 500: boom")
+    sink.append_error("err-2", "")
     # Also write a healed row (failed earlier, later succeeded) so unresolved_only=False is tested.
-    sink.append({"id": "ok-1", "error": "transient failure before retry"})
+    sink.append_error("ok-1", "transient failure before retry")
     sink.flush()
     assert len(list(out.glob("part-*.parquet"))) >= 1
     assert list((out / ERRORS_DIR).glob("err-*.jsonl"))

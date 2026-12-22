@@ -143,7 +143,7 @@ def test_pump_requires_explicit_sink_before_starting(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
     class PartialSink:
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
     with pytest.raises(TypeError, match=r"missing append, flush on PartialSink.*ParquetSink.*FileSink"):
@@ -160,10 +160,10 @@ def test_pump_requires_explicit_sink_before_starting(tmp_path, monkeypatch):
         def __fspath__(self) -> str:
             return str(tmp_path / "custom")
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
-        def append(self, record: dict[str, Any]) -> None:
+        def append(self, id: str, row: dict[str, Any], /) -> None:
             pass
 
         def flush(self) -> None:
@@ -330,10 +330,10 @@ def test_through_refuses_settings_outside_their_range(settings, words):
 @pytest.mark.parametrize("bad_fail_fast", [2.5, True, math.nan, "32"])
 def test_drain_refuses_invalid_fail_fast(bad_fail_fast):
     class NullSink:
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
-        def append(self, record: dict[str, Any]) -> None:
+        def append(self, id: str, row: dict[str, Any], /) -> None:
             pass
 
         def flush(self) -> None:
@@ -353,13 +353,19 @@ def test_drain_treats_non_positive_fail_fast_as_disabled(fail_fast):
 
     class RecordingSink:
         def __init__(self) -> None:
-            self.records: list[dict[str, Any]] = []
+            self.errors: list[tuple[str, str]] = []
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
-        def append(self, record: dict[str, Any]) -> None:
-            self.records.append(record)
+        def error_ids(self) -> set[str]:
+            return {rid for rid, _ in self.errors}
+
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            pass
+
+        def append_error(self, id: str, error: str, /) -> None:
+            self.errors.append((id, error))
 
         def flush(self) -> None:
             pass
@@ -377,6 +383,6 @@ def test_drain_treats_non_positive_fail_fast_as_disabled(fail_fast):
                     backlog=8,
                 ) as results:
                     stats = await drain(results, sink, fail_fast=fail_fast)
-            return [r["id"] for r in sink.records], stats.rows_failed
+            return [rid for rid, _ in sink.errors], stats.rows_failed
 
         assert asyncio.run(go()) == (["r0", "r1"], 2)

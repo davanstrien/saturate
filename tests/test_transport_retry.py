@@ -1452,3 +1452,97 @@ def test_missing_path_multipart_fails_as_row_error_without_tripping_breaker(tmp_
     assert stats.error_counts == {"client: FileNotFoundError": 10}
     errs = dict(read_errors(out))
     assert len(errs) == 10 and all("client: FileNotFoundError" in msg for msg in errs.values())
+
+
+@pytest.mark.parametrize("err_no", ["EMFILE", "ENFILE"])
+def test_local_path_multipart_emfile_enfile_aborts_fatal_with_zero_persisted_errors(
+    tmp_path, monkeypatch, err_no
+):
+    """P1 #4: OSError(EMFILE/ENFILE) opening a local Path multipart upload aborts the run with
+    FatalTransportError and persists 0 error for that ID so an ordinary resume retries it."""
+    import builtins
+    import errno
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from saturate import (
+        FatalTransportError,
+        Fixed,
+        ParquetSink,
+        make_multipart_request,
+        pump,
+        read_errors,
+        read_output,
+    )
+
+    class _MultipartHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MultipartHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        p1 = tmp_path / "p1.wav"
+        p2 = tmp_path / "p2.wav"
+        p1.write_bytes(b"RIFF1")
+        p2.write_bytes(b"RIFF2")
+        out = tmp_path / "out"
+        rows = [{"id": "r1", "path": p1}, {"id": "r2", "path": p2}]
+
+        real_open = builtins.open
+        fail_r2 = {"on": True}
+        code = getattr(errno, err_no)
+
+        def flaky_open(file, *args, **kwargs):
+            if fail_r2["on"] and str(file) == str(p2):
+                raise OSError(code, "Too many open files", str(file))
+            return real_open(file, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", flaky_open)
+        with pytest.raises(FatalTransportError, match="out of file descriptors"):
+            pump(
+                rows,
+                lambda r: make_multipart_request(
+                    "/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", r["path"], "audio/wav")}
+                ),
+                lambda r, body: {"ok": bool(body["ok"])},
+                endpoint=f"http://127.0.0.1:{port}/v1",
+                output=ParquetSink(out, {"ok": bool}, flush_every=1),
+                window=Fixed(1),
+                id_key="id",
+                fail_fast=0,
+            )
+
+        assert dict(read_output(out)) == {"r1": {"ok": True}}
+        assert list(read_errors(out, unresolved_only=False)) == []
+
+        # Ordinary resume (without retry_errors=True) retries r2 cleanly!
+        fail_r2["on"] = False
+        stats = pump(
+            rows,
+            lambda r: make_multipart_request(
+                "/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", r["path"], "audio/wav")}
+            ),
+            lambda r, body: {"ok": bool(body["ok"])},
+            endpoint=f"http://127.0.0.1:{port}/v1",
+            output=ParquetSink(out, {"ok": bool}, flush_every=1),
+            window=Fixed(1),
+            id_key="id",
+        )
+        assert (stats.rows_done_prior, stats.rows_processed, stats.rows_failed) == (1, 1, 0)
+        assert dict(read_output(out)) == {"r1": {"ok": True}, "r2": {"ok": True}}
+    finally:
+        server.shutdown()
+        server.server_close()

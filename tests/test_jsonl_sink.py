@@ -51,17 +51,19 @@ def test_jsonl_sink_roundtrips_irregular_nested_shapes_and_unicode(tmp_path: Pat
     out = tmp_path / "irregular"
     sink = JsonlSink(out, flush_every=2)
     rows = [
-        {"id": "r1", "kind": "flat", "score": 0.95, "tags": ["a", "b"], "extra": None},
-        {
-            "id": "r2",
-            "nested": {"deep": [{"k": True}, {"nums": [1, 2, 3]}]},
-            "note": "caf\u00e9 \u2028\u2029",
-        },
-        {"id": "r3"},  # id-only success payload is valid in schema-free JSONL
-        {"id": "r1", "kind": "updated", "score": 1.0},  # latest write wins
+        ("r1", {"kind": "flat", "score": 0.95, "tags": ["a", "b"], "extra": None}),
+        (
+            "r2",
+            {
+                "nested": {"deep": [{"k": True}, {"nums": [1, 2, 3]}]},
+                "note": "caf\u00e9 \u2028\u2029",
+            },
+        ),
+        ("r3", {}),  # empty payload is valid in schema-free JSONL
+        ("r1", {"kind": "updated", "score": 1.0}),  # latest write wins
     ]
-    for rec in rows:
-        sink.append({**rec, "error": None})
+    for rid, payload in rows:
+        sink.append(rid, payload)
     sink.close()
 
     parts = sorted(out.glob("part-*.jsonl"))
@@ -88,35 +90,36 @@ def test_jsonl_sink_strict_validation_rejects_without_mutating_state(tmp_path: P
     out = tmp_path / "strict"
     sink = JsonlSink(out, flush_every=10)
 
-    cycle: dict[str, Any] = {"id": "cyc"}
+    cycle: dict[str, Any] = {}
     cycle["self"] = cycle
 
-    bad_records: list[Any] = [
-        "not-a-dict",
-        123,
-        {"text": "missing id"},
-        {"id": "", "text": "empty id"},
-        {"id": 42, "text": "int id"},
-        {"id": "\ud800", "text": "surrogate id"},
-        {"id": "ok", "error": 123},
-        {"id": "nan", "val": float("nan")},
-        {"id": "inf", "val": float("inf")},
-        {"id": "ninf", "val": float("-inf")},
-        {"id": "nested_nan", "val": {"a": [float("nan")]}},
-        {"id": "int_key", "val": {1: "a"}},
-        {"id": "none_key", "val": {None: "x"}},
-        {"id": "bool_key", "val": {True: "y"}},
-        {"id": "tuple_nested_key", "val": ({"ok": [{1.5: "z"}]},)},
-        {"id": "bytes_val", "val": b"raw"},
-        {"id": "set_val", "val": {1, 2}},
-        {"id": "obj_val", "val": object()},
-        {"id": "surrogate_val", "val": "bad\ud800str"},
-        {"id": "surrogate_key", "\ud800": "bad"},
-        cycle,
+    bad_calls: list[tuple[Any, Any]] = [
+        ("ok", "not-a-dict"),
+        ("ok", 123),
+        ("", {"text": "empty id"}),
+        (42, {"text": "int id"}),
+        ("\ud800", {"text": "surrogate id"}),
+        ("ok", {"id": "reserved"}),
+        ("ok", {"error": "reserved"}),
+        ("nan", {"val": float("nan")}),
+        ("inf", {"val": float("inf")}),
+        ("ninf", {"val": float("-inf")}),
+        ("nested_nan", {"val": {"a": [float("nan")]}}),
+        ("int_key", {"val": {1: "a"}}),
+        ("none_key", {"val": {None: "x"}}),
+        ("bool_key", {"val": {True: "y"}}),
+        ("tuple_nested_key", {"val": ({"ok": [{1.5: "z"}]},)}),
+        ("bytes_val", {"val": b"raw"}),
+        ("set_val", {"val": {1, 2}}),
+        ("obj_val", {"val": object()}),
+        ("surrogate_val", {"val": "bad\ud800str"}),
+        ("surrogate_key", {"\ud800": "bad"}),
+        ("cyc", cycle),
     ]
-    for rec in bad_records:
-        with pytest.raises(RowRejected):
-            sink.append(rec)
+    for rid, payload in bad_calls:
+        with pytest.raises(RowRejected) as exc_info:
+            sink.append(rid, payload)
+        assert "JsonlSink: JsonlSink:" not in str(exc_info.value)
         assert sink._buf == []
         assert sink._buf_bytes == 0
         assert sink._buf_since is None
@@ -141,12 +144,11 @@ def test_jsonl_sink_buffers_immutable_bytes_immune_to_caller_mutation(tmp_path: 
     out = tmp_path / "immutable"
     sink = JsonlSink(out, flush_every=10)
     nested = {"items": [1, 2], "meta": {"tag": "original"}}
-    rec: dict[str, Any] = {"id": "r1", "payload": nested, "error": None}
-    sink.append(rec)
+    row: dict[str, Any] = {"payload": nested}
+    sink.append("r1", row)
 
     # Mutate every level after append() returned.
-    rec["id"] = "mutated"
-    rec["extra"] = "sneaky"
+    row["extra"] = "sneaky"
     nested["items"].append(999)
     nested["meta"]["tag"] = "corrupted"
     sink.flush()
@@ -160,9 +162,9 @@ def test_jsonl_sink_shared_error_sidecar_healing_and_skip_done(tmp_path: Path):
     # (a) Error-only directory (0 parts of either format)
     err_only = tmp_path / "err_only"
     s0 = JsonlSink(err_only, flush_every=1)
-    s0.append({"id": "e1", "error": "http 500 first"})
-    s0.append({"id": "e1", "error": "http 502 second"})
-    s0.append({"id": "e2", "error": "http 400"})
+    s0.append_error("e1", "http 500 first")
+    s0.append_error("e1", "http 502 second")
+    s0.append_error("e2", "http 400")
     assert list(err_only.glob("part-*")) == []
     assert list(read_output(err_only)) == []
     assert existing_ids(err_only) == {"e1", "e2"}
@@ -181,15 +183,15 @@ def test_jsonl_sink_shared_error_sidecar_healing_and_skip_done(tmp_path: Path):
     # (b) Mixed JSONL dir + error healing
     out = tmp_path / "heal"
     s = JsonlSink(out, flush_every=1)
-    s.append({"id": "ok1", "v": 1})
-    s.append({"id": "e1", "error": "fail 1"})
-    s.append({"id": "e2", "error": "fail 2"})
+    s.append("ok1", {"v": 1})
+    s.append_error("e1", "fail 1")
+    s.append_error("e2", "fail 2")
     assert existing_ids(out) == {"ok1", "e1", "e2"}
     assert existing_ids(out, retry_errors=True) == {"ok1"}
     assert dict(read_errors(out)) == {"e1": "fail 1", "e2": "fail 2"}
 
     # Heal e1 on retry_errors=True
-    s.append({"id": "e1", "v": 100})
+    s.append("e1", {"v": 100})
     assert existing_ids(out) == {"ok1", "e1", "e2"}
     assert existing_ids(out, retry_errors=True) == {"ok1", "e1"}
     assert dict(read_output(out)) == {"ok1": {"v": 1}, "e1": {"v": 100}}
@@ -227,19 +229,19 @@ def test_corrupt_jsonl_parts_warn_and_skip_identically_across_resume_and_readers
     tmp_path: Path, caplog, label: str, bad_bytes: bytes
 ):
     """Demonstrably corrupt/truncated part-*.jsonl files warn and skip identically in
-    JsonlSink.existing_ids(), existing_ids(), read_output(), and read_errors() (no split-brain)."""
+    JsonlSink.success_ids(), existing_ids(), read_output(), and read_errors() (no split-brain)."""
     out = tmp_path / label
     sink = JsonlSink(out, flush_every=1)
-    sink.append({"id": "good", "v": 1})
-    sink.append({"id": "err1", "error": "http 500"})
+    sink.append("good", {"v": 1})
+    sink.append_error("err1", "http 500")
 
     corrupt = out / "part-9999999999999-000001-corrupt0.jsonl"
     corrupt.write_bytes(bad_bytes)
 
     caplog.clear()
     ro = JsonlSink(out, create=False, read_workers=1)
-    assert ro.existing_ids(retry_errors=True) == {"good"}
-    assert ro.existing_ids(retry_errors=False) == {"good", "err1"}
+    assert ro.success_ids() == {"good"}
+    assert ro.error_ids() == {"err1"}
     assert existing_ids(out, retry_errors=True) == {"good"}
     assert dict(read_output(out)) == {"good": {"v": 1}}
     assert dict(read_errors(out)) == {"err1": "http 500"}
@@ -253,7 +255,7 @@ def test_jsonl_readers_propagate_permission_and_operational_errors(tmp_path: Pat
 
     out = tmp_path / "perm"
     sink = JsonlSink(out, flush_every=1)
-    sink.append({"id": "a", "v": 1})
+    sink.append("a", {"v": 1})
 
     real_url_to_fs = fsspec.url_to_fs
 
@@ -313,15 +315,17 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
         real_write(path, data, attempts=attempts)
 
     monkeypatch.setattr(sink, "_write", flaky_write)
-    sink.append({"id": "ok1", "text": "x" * 20})
+    sink.append("ok1", {"text": "x" * 20})
     assert len(sink._buf) == 1
     with pytest.raises(OSError, match="transient error dir failure"):
-        sink.append({"id": "e1", "error": "y" * 80})
+        sink.append_error("e1", "y" * 80)
 
     # Part landed once; error file failed -> append() and begin_run() must refuse!
     assert sink._pending is not None and sink._pending.part_written is True
     with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
-        sink.append({"id": "ok2", "text": "z"})
+        sink.append("ok2", {"text": "z"})
+    with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
+        sink.append_error("e2", "boom")
     with pytest.raises(RuntimeError, match="unpublished buffered or pending rows"):
         sink.begin_run((0, 1))
 
@@ -340,13 +344,13 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
     monkeypatch.setattr(jsonl_mod.time, "monotonic", lambda: clock[0])
     age_out = tmp_path / "age"
     age_sink = JsonlSink(age_out, flush_every=100, flush_bytes=None, flush_interval_s=5.0)
-    age_sink.append({"id": "a", "v": 1})
+    age_sink.append("a", {"v": 1})
     assert age_sink.buffered_since() == 100.0
     clock[0] = 104.0
-    age_sink.append({"id": "b", "v": 2})
+    age_sink.append("b", {"v": 2})
     assert list(age_out.glob("part-*.jsonl")) == []
     clock[0] = 105.0
-    age_sink.append({"id": "c", "v": 3})
+    age_sink.append("c", {"v": 3})
     assert len(list(age_out.glob("part-*.jsonl"))) == 1
     assert age_sink.buffered_since() is None
 
@@ -382,8 +386,8 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
     b_sink = JsonlSink("hf://buckets/owner/buck/run", flush_every=2)
     monkeypatch.setattr(b_sink.fs, "glob", lambda *a, **k: [])
     monkeypatch.setattr(b_sink.fs, "invalidate_cache", lambda path=None: None)
-    b_sink.append({"id": "b1", "v": 1})
-    b_sink.append({"id": "e1", "error": "http 400"})
+    b_sink.append("b1", {"v": 1})
+    b_sink.append_error("e1", "http 400")
     assert len(bucket_adds) == 1 and len(bucket_adds[0]) == 2
     assert any(k.endswith(".jsonl") and "part-" in k for k in bucket_adds[0])
     assert any(ERRORS_DIR in k for k in bucket_adds[0])
@@ -391,8 +395,8 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
     d_sink = JsonlSink("hf://datasets/owner/ds/run", flush_every=2)
     monkeypatch.setattr(d_sink.fs, "glob", lambda *a, **k: [])
     monkeypatch.setattr(d_sink.fs, "invalidate_cache", lambda path=None: None)
-    d_sink.append({"id": "d1", "v": 1})
-    d_sink.append({"id": "e2", "error": "http 500"})
+    d_sink.append("d1", {"v": 1})
+    d_sink.append_error("e2", "http 500")
     assert len(dataset_ops) == 1 and len(dataset_ops[0]) == 2
     assert any(k.endswith(".jsonl") and "part-" in k for k in dataset_ops[0])
     assert any(ERRORS_DIR in k for k in dataset_ops[0])
@@ -401,31 +405,31 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
 def test_mixed_parquet_and_jsonl_directory_is_rejected_everywhere(tmp_path: Path):
     """Mixing part-*.parquet and part-*.jsonl in one directory raises ValueError across
     read_output(), read_errors(), existing_ids(), skip_done(), ParquetSink, and JsonlSink."""
-    # (a) Existing Parquet dir rejects JsonlSink existing_ids() and flush()
+    # (a) Existing Parquet dir rejects JsonlSink success_ids() and flush()
     pq_dir = tmp_path / "pq_only"
-    ParquetSink(pq_dir, {"v": int}, flush_every=1).append({"id": "p1", "v": 1})
+    ParquetSink(pq_dir, {"v": int}, flush_every=1).append("p1", {"v": 1})
     js = JsonlSink(pq_dir, flush_every=1)
     with pytest.raises(ValueError, match="already contains Parquet parts"):
-        js.existing_ids()
+        js.success_ids()
     with pytest.raises(ValueError, match="already contains Parquet parts"):
-        js.append({"id": "j1", "v": 2})
+        js.append("j1", {"v": 2})
     assert not js._format_checked
     assert list(pq_dir.glob("part-*.jsonl")) == []
 
-    # (b) Existing JSONL dir rejects ParquetSink existing_ids() and flush()
+    # (b) Existing JSONL dir rejects ParquetSink success_ids() and flush()
     js_dir = tmp_path / "js_only"
-    JsonlSink(js_dir, flush_every=1).append({"id": "j1", "v": 1})
+    JsonlSink(js_dir, flush_every=1).append("j1", {"v": 1})
     ps = ParquetSink(js_dir, {"v": int}, flush_every=1)
     with pytest.raises(ValueError, match="already contains JSONL parts"):
-        ps.existing_ids()
+        ps.success_ids()
     with pytest.raises(ValueError, match="already contains JSONL parts"):
-        ps.append({"id": "p1", "v": 2})
+        ps.append("p1", {"v": 2})
     assert not ps._schema_checked
     assert list(js_dir.glob("part-*.parquet")) == []
 
     # (c) Manually mixed directory raises ValueError in every reader and sink
     mixed = tmp_path / "mixed"
-    ParquetSink(mixed, {"v": int}, flush_every=1).append({"id": "p1", "v": 1})
+    ParquetSink(mixed, {"v": int}, flush_every=1).append("p1", {"v": 1})
     (mixed / "part-9999999999999-000001-deadbeef.jsonl").write_text('{"id":"j1","v":2}\n', encoding="utf-8")
 
     for fn in (
@@ -434,8 +438,8 @@ def test_mixed_parquet_and_jsonl_directory_is_rejected_everywhere(tmp_path: Path
         lambda: list(read_errors(mixed, unresolved_only=False)),
         lambda: existing_ids(mixed),
         lambda: list(skip_done([("x", {})], mixed)),
-        lambda: ParquetSink(mixed, {"v": int}, create=False).existing_ids(),
-        lambda: JsonlSink(mixed, create=False).existing_ids(),
+        lambda: ParquetSink(mixed, {"v": int}, create=False).success_ids(),
+        lambda: JsonlSink(mixed, create=False).success_ids(),
     ):
         with pytest.raises(ValueError, match=r"keep each output format in its own directory"):
             fn()
@@ -445,12 +449,12 @@ def test_legacy_manifest_dir_rejected_by_jsonl_sink_and_error_only_readers(tmp_p
     """Legacy pre-0.5.0 _manifest/ raises ValueError in JsonlSink and error-only readers."""
     out = tmp_path / "legacy"
     sink = JsonlSink(out, flush_every=1)
-    sink.append({"id": "e1", "error": "http 500"})
+    sink.append_error("e1", "http 500")
     (out / "_manifest").mkdir()
 
     for fn in (
-        lambda: JsonlSink(out, create=False).existing_ids(),
-        lambda: JsonlSink(out, flush_every=1).append({"id": "a", "v": 1}),
+        lambda: JsonlSink(out, create=False).success_ids(),
+        lambda: JsonlSink(out, flush_every=1).append("a", {"v": 1}),
         lambda: existing_ids(out),
         lambda: list(read_output(out)),
         lambda: list(read_errors(out)),
@@ -462,7 +466,7 @@ def test_legacy_manifest_dir_rejected_by_jsonl_sink_and_error_only_readers(tmp_p
 
 def test_first_success_rechecks_opposite_format_and_escaped_bracket_dirs(tmp_path: Path):
     """Covers PR 4b P1 fixes:
-    1. Error-only flush or empty existing_ids() does NOT cache format ownership; before writing
+    1. Error-only flush or empty success_ids() does NOT cache format ownership; before writing
        its first success part, both JsonlSink and ParquetSink reject a directory where the other
        format has since landed a success part.
     2. Output directories containing glob metacharacters (`run[1]` vs sibling `run1`) stay
@@ -470,38 +474,38 @@ def test_first_success_rechecks_opposite_format_and_escaped_bracket_dirs(tmp_pat
     # 1a. JsonlSink(error) -> ParquetSink(success) -> JsonlSink(success) raises.
     d1 = tmp_path / "err_then_pq"
     js = JsonlSink(d1, flush_every=1)
-    js.append({"id": "e1", "error": "http 500"})
+    js.append_error("e1", "http 500")
     pq_s = ParquetSink(d1, {"v": int}, flush_every=1)
-    pq_s.append({"id": "p1", "v": 1})
+    pq_s.append("p1", {"v": 1})
     with pytest.raises(ValueError, match="already contains Parquet parts"):
-        js.append({"id": "j1", "v": 2})
+        js.append("j1", {"v": 2})
 
     # 1b. ParquetSink(error) -> JsonlSink(success) -> ParquetSink(success) raises.
     d2 = tmp_path / "err_then_jsonl"
     ps = ParquetSink(d2, {"v": int}, flush_every=1)
-    ps.append({"id": "e1", "error": "http 500"})
+    ps.append_error("e1", "http 500")
     js2 = JsonlSink(d2, flush_every=1)
-    js2.append({"id": "j1", "v": 1})
+    js2.append("j1", {"v": 1})
     with pytest.raises(ValueError, match="already contains JSONL parts"):
-        ps.append({"id": "p1", "v": 2})
+        ps.append("p1", {"v": 2})
 
-    # 1c. Empty existing_ids() -> other format writes -> first sink refuses to mix.
+    # 1c. Empty success_ids() -> other format writes -> first sink refuses to mix.
     d3 = tmp_path / "empty_then_other"
     js3 = JsonlSink(d3, flush_every=1)
-    assert js3.existing_ids() == set()
-    ParquetSink(d3, {"v": int}, flush_every=1).append({"id": "p1", "v": 1})
+    assert js3.success_ids() == set()
+    ParquetSink(d3, {"v": int}, flush_every=1).append("p1", {"v": 1})
     with pytest.raises(ValueError, match="already contains Parquet parts"):
-        js3.append({"id": "j1", "v": 2})
+        js3.append("j1", {"v": 2})
 
     # 2. Literal bracket dir `run[1]` vs sibling `run1`: completely isolated!
     bracket_dir = tmp_path / "run[1]"
     sibling_dir = tmp_path / "run1"
     s_bracket = JsonlSink(bracket_dir, flush_every=1)
     s_sibling = ParquetSink(sibling_dir, {"v": int}, flush_every=1)
-    s_bracket.append({"id": "b1", "v": "bracket"})
-    s_bracket.append({"id": "be", "error": "bracket err"})
-    s_sibling.append({"id": "s1", "v": 99})
-    s_sibling.append({"id": "se", "error": "sibling err"})
+    s_bracket.append("b1", {"v": "bracket"})
+    s_bracket.append_error("be", "bracket err")
+    s_sibling.append("s1", {"v": 99})
+    s_sibling.append_error("se", "sibling err")
 
     assert existing_ids(bracket_dir) == {"b1", "be"}
     assert existing_ids(sibling_dir) == {"s1", "se"}
@@ -510,5 +514,21 @@ def test_first_success_rechecks_opposite_format_and_escaped_bracket_dirs(tmp_pat
     assert dict(read_errors(bracket_dir)) == {"be": "bracket err"}
     assert dict(read_errors(sibling_dir)) == {"se": "sibling err"}
     # Continuing writes in bracket_dir must NOT see sibling_dir's Parquet parts as a format clash.
-    s_bracket.append({"id": "b2", "v": "bracket-2"})
+    s_bracket.append("b2", {"v": "bracket-2"})
     assert dict(read_output(bracket_dir)) == {"b1": {"v": "bracket"}, "b2": {"v": "bracket-2"}}
+
+
+def test_read_errors_skips_jsonl_part_scan_when_zero_error_files(tmp_path: Path, monkeypatch):
+    """read_errors() on a clean 0-error JSONL directory returns immediately without reading any
+    part-*.jsonl files."""
+    out = tmp_path / "clean_jsonl"
+    sink = JsonlSink(out, flush_every=1)
+    for i in range(3):
+        sink.append(f"r{i}", {"v": i})
+
+    def _boom(_f: Any) -> set[str]:
+        raise AssertionError("read_errors() should not scan JSONL parts when 0 error files exist")
+
+    monkeypatch.setattr(store_mod, "_parse_jsonl_part_ids", _boom)
+    assert list(read_errors(out)) == []
+    assert list(read_errors(out, unresolved_only=False)) == []

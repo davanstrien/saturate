@@ -143,27 +143,24 @@ def _validate_id(id_: object, *, sink_name: str = "ParquetSink") -> str:
     return id_
 
 
-def _validate_record_keys(
-    record: dict[str, Any], *, sink_name: str = "ParquetSink"
-) -> tuple[str, str | None]:
-    """Validate top-level key types, `id`, and `error` at a sink boundary."""
-    if not isinstance(record, dict):
-        raise TypeError(f"{sink_name}: record must be a dict, got {type(record).__name__}")
-    for key in record:
+def _validate_row_args(
+    id_: object, row: Any, *, sink_name: str = "ParquetSink"
+) -> tuple[str, dict[str, Any]]:
+    """Validate `(id, row)` for `sink.append(id, row)` — non-empty UTF-8 `id`, `dict` payload
+    with `str` keys, and no reserved `'id'` or `'error'` keys in `row`."""
+    valid_id = _validate_id(id_, sink_name=sink_name)
+    if not isinstance(row, dict):
+        raise TypeError(f"{sink_name}: row must be a dict, got {type(row).__name__}")
+    for key in row:
         if not isinstance(key, str):
-            raise TypeError(f"{sink_name}: record keys must be str, got {type(key).__name__} ({key!r})")
-    id_ = _validate_id(record.get("id"), sink_name=sink_name)
-    err = record.get("error")
-    if err is not None and not isinstance(err, str):
-        raise TypeError(f"{sink_name}: record error must be str or None, got {type(err).__name__}")
-    return id_, err
-
-
-def _success_payload(record: dict[str, Any]) -> dict[str, Any]:
-    """Return a success record without the reserved `error` key (without mutating `record`)."""
-    if "error" not in record:
-        return record
-    return {k: v for k, v in record.items() if k != "error"}
+            raise TypeError(f"{sink_name}: row keys must be str, got {type(key).__name__} ({key!r})")
+    if "id" in row or "error" in row:
+        reserved = [k for k in ("id", "error") if k in row]
+        raise ValueError(
+            f"{sink_name}: row must not contain reserved key(s) {reserved} "
+            "(pass id as the first argument to append(id, row), and use append_error(id, error) for errors)"
+        )
+    return valid_id, row
 
 
 def _str_bytes(s: str) -> int:
@@ -883,20 +880,20 @@ def _scan_error_ids(
     return failed
 
 
-def _scan_jsonl_existing(
+def _scan_jsonl_success_ids(
     fs: Any,
     root: str,
     *,
     read_workers: int = 16,
     parts: list[str] | None = None,
-) -> tuple[set[str], set[str]]:
-    """Scan `part-*.jsonl` and `__saturate/errors/err-*.jsonl`.
-    Returns `(done_ids, error_only_ids)`. Missing `root` returns empty sets."""
+) -> set[str]:
+    """Scan `part-*.jsonl` ONLY (validating `_manifest/` and mixed `.parquet`).
+    Missing `root` returns an empty set."""
     if parts is None:
         try:
             parts = _list_jsonl_parts(fs, root)
         except FileNotFoundError:
-            return set(), set()
+            return set()
         _check_no_legacy_layout(fs, root)
         _check_no_other_format(fs, root, ".parquet", "JsonlSink")
     if len(parts) > 1000:
@@ -919,12 +916,38 @@ def _scan_jsonl_existing(
     ):
         if part_ids is not None:
             done |= part_ids
+    return done
+
+
+def _scan_jsonl_existing(
+    fs: Any,
+    root: str,
+    *,
+    read_workers: int = 16,
+    parts: list[str] | None = None,
+    retry_errors: bool = False,
+) -> tuple[set[str], set[str]]:
+    """Scan `part-*.jsonl` and (unless `retry_errors=True`) `__saturate/errors/err-*.jsonl`.
+    Returns `(done_ids, error_only_ids)`. Missing `root` returns empty sets."""
+    if parts is None:
+        try:
+            parts = _list_jsonl_parts(fs, root)
+        except FileNotFoundError:
+            return set(), set()
+        _check_no_legacy_layout(fs, root)
+        _check_no_other_format(fs, root, ".parquet", "JsonlSink")
+    done = _scan_jsonl_success_ids(fs, root, read_workers=read_workers, parts=parts)
+    if retry_errors:
+        return done, set()
     failed = _scan_error_ids(fs, root, read_workers=read_workers, sink_name="JsonlSink")
     return done, failed - done
 
 
-def _read_existing_id_sets(out_uri: str | Path, *, read_workers: int = 16) -> tuple[set[str], set[str]]:
-    """Return `(done_ids, error_only_ids)` for a Parquet or JSONL output directory without creating it."""
+def _read_existing_id_sets(
+    out_uri: str | Path, *, retry_errors: bool = False, read_workers: int = 16
+) -> tuple[set[str], set[str]]:
+    """Return `(done_ids, error_only_ids)` for a Parquet or JSONL output directory without creating it.
+    When `retry_errors=True`, skips scanning `__saturate/errors/` completely."""
     import fsspec
 
     fs, root = fsspec.url_to_fs(os.fspath(out_uri))
@@ -933,18 +956,24 @@ def _read_existing_id_sets(out_uri: str | Path, *, read_workers: int = 16) -> tu
     except FileNotFoundError:
         return set(), set()
     if fmt == "empty":
+        if retry_errors:
+            return set(), set()
         failed = _scan_error_ids(fs, root, read_workers=read_workers)
         return set(), failed
     if fmt == "jsonl":
-        return _scan_jsonl_existing(fs, root, read_workers=read_workers, parts=parts)
+        return _scan_jsonl_existing(
+            fs, root, read_workers=read_workers, parts=parts, retry_errors=retry_errors
+        )
     from saturate.sink import _scan_existing
 
-    return _scan_existing(fs, root, local=_is_local_fs(fs), read_workers=read_workers, parts=parts)
+    return _scan_existing(
+        fs, root, local=_is_local_fs(fs), read_workers=read_workers, parts=parts, retry_errors=retry_errors
+    )
 
 
 def read_existing_ids(out_uri: str | Path, *, retry_errors: bool = False, read_workers: int = 16) -> set[str]:
     """Return the ids a resume skips in a Parquet or JSONL output directory, without creating it."""
-    done, error_only = _read_existing_id_sets(out_uri, read_workers=read_workers)
+    done, error_only = _read_existing_id_sets(out_uri, retry_errors=retry_errors, read_workers=read_workers)
     if not retry_errors:
         done |= error_only
     return done
@@ -1065,6 +1094,8 @@ def read_errors(out_uri: str | Path, *, unresolved_only: bool = True) -> Iterato
         yield from _read_parquet_errors(fs, root, parts, local=local, unresolved_only=unresolved_only)
         return
     error_files = sorted(_list_error_files(fs, root), key=_error_file_key)
+    if not error_files:
+        return
     if not unresolved_only:
         yield from _read_error_records(fs, error_files, None, unresolved_only=False)
         return

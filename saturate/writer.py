@@ -25,7 +25,6 @@ from saturate._protocol import (
     Shard,
     Sink,
     cap_error,
-    error_row,
 )
 from saturate._protocol import (
     SinkHooks as SinkHooks,
@@ -197,6 +196,12 @@ class _Writer:
     ):
         self.sink, self.stats = sink, stats
         self.hooks = sink_hooks(sink)
+        if (self.hooks.append_error is None) != (self.hooks.error_ids is None):
+            got = "append_error" if self.hooks.append_error is not None else "error_ids"
+            raise TypeError(
+                f"ErrorSink requires BOTH append_error(id, error) and error_ids() "
+                f"(got only {got} on {type(sink).__name__})."
+            )
         self.failure: BaseException | None = None
         self.on_failure: Callable[[], None] = lambda: None
         self._fail_fast: int = fail_fast
@@ -315,15 +320,18 @@ class _Writer:
 
     # --- in the writer thread ------------------------------------------------------------------
 
-    def _append_to_sink(self, rec: dict[str, Any]) -> None:
-        self.sink.append(rec)
+    def _append_to_sink(self, row_id: str, payload: dict[str, Any]) -> None:
+        self.sink.append(row_id, payload)
         if self._oldest_unflushed is None:
             self._oldest_unflushed = time.monotonic()
 
     def _store_error(self, row_id: str, capped_err: str, kind: str) -> None:
         self.stats.rows_failed += 1
         self.stats.error_counts[kind] = self.stats.error_counts.get(kind, 0) + 1
-        self._append_to_sink({"id": row_id, "error": capped_err})
+        if self.hooks.append_error is not None:
+            self.hooks.append_error(row_id, capped_err)
+            if self._oldest_unflushed is None:
+                self._oldest_unflushed = time.monotonic()
 
     def _handle_failure(self, row_id: str, capped_err: str, kind: str) -> None:
         if self._succeeded:
@@ -349,13 +357,17 @@ class _Writer:
                 self._handle_failure(done.id, cap_error(done.error), kind)
                 continue
             assert done.out is not None  # a row without an error has an output
-            # id/error are reserved columns and ALWAYS win over parse output —
-            # a parse returning e.g. the OpenAI response id must not break resume
-            rec = {**done.out, "id": done.id, "error": None}
+            # id/error are reserved keys and never passed in payload — a parse returning e.g.
+            # the OpenAI response id must not collide with sink identity or fail validation
+            payload = (
+                {k: v for k, v in done.out.items() if k not in ("id", "error")}
+                if "id" in done.out or "error" in done.out
+                else done.out
+            )
             try:
-                self._append_to_sink(rec)
+                self._append_to_sink(done.id, payload)
             except RowRejected as e:
-                self._handle_failure(done.id, error_row(done.id, e)["error"], "schema")
+                self._handle_failure(done.id, cap_error(f"parse output not storable: {e}"), "schema")
                 continue
             self.stats.rows_processed += 1
             if not self._succeeded:

@@ -39,12 +39,11 @@ class MinimalSink:
     def __init__(self) -> None:
         self.stored: dict[str, dict[str, Any]] = {}
 
-    def existing_ids(self, retry_errors: bool = False) -> set[str]:
+    def success_ids(self) -> set[str]:
         return set(self.stored)
 
-    def append(self, record: dict[str, Any], /) -> None:
-        if record.get("error") is None:
-            self.stored[str(record["id"])] = dict(record)
+    def append(self, id: str, row: dict[str, Any], /) -> None:
+        self.stored[id] = dict(row)
 
     def flush(self) -> None:
         pass
@@ -142,7 +141,7 @@ def test_sink_contract_resume_dedup_and_reserved_columns(case: SinkCase, tmp_pat
             0,
         )
         assert stub.requests == 2
-        assert sink.existing_ids() == {"r1", "r2"}
+        assert sink.success_ids() == {"r1", "r2"}
         assert case.read_text_map(tmp_path, sink) == {"r1": "echo: r1", "r2": "echo: r2"}
 
         # Rerun with 1 new row: previously stored ids are skipped with zero extra requests.
@@ -157,7 +156,7 @@ def test_sink_contract_resume_dedup_and_reserved_columns(case: SinkCase, tmp_pat
         )
         assert (stats2.rows_done_prior, stats2.rows_processed, stats2.rows_failed) == (2, 1, 0)
         assert stub.requests == 3
-        assert sink.existing_ids() == {"r1", "r2", "r3"}
+        assert sink.success_ids() == {"r1", "r2", "r3"}
 
 
 @pytest.mark.parametrize("case", SINK_CASES, ids=lambda c: c.name)
@@ -216,25 +215,26 @@ def test_sink_contract_error_and_retry_semantics(case: SinkCase, tmp_path: pathl
 @pytest.mark.parametrize("case", SINK_CASES, ids=lambda c: c.name)
 def test_sink_contract_latest_write_wins(case: SinkCase, tmp_path: pathlib.Path):
     sink = case.make(tmp_path)
-    sink.append({"id": "x", "text": "v1", "error": None})
+    sink.append("x", {"text": "v1"})
     sink.flush()
-    sink.append({"id": "x", "text": "v2", "error": None})
+    sink.append("x", {"text": "v2"})
     sink.flush()
-    assert sink.existing_ids() == {"x"}
+    assert sink.success_ids() == {"x"}
     assert case.read_text_map(tmp_path, sink) == {"x": "v2"}
 
 
-def test_sink_hooks_exposes_error_only_ids(tmp_path: pathlib.Path):
-    """All optional sink hooks including error_only_ids live in sink_hooks()."""
+def test_sink_hooks_exposes_paired_error_sink_hooks(tmp_path: pathlib.Path):
+    """All optional sink hooks including paired append_error / error_ids live in sink_hooks()."""
     minimal = MinimalSink()
     m_hooks = sink_hooks(minimal)
-    assert m_hooks.error_only_ids() == set()
+    assert m_hooks.append_error is None
+    assert m_hooks.error_ids is None
 
     pq_sink = ParquetSink(tmp_path / "pq", {"text": str}, flush_every=1)
     p_hooks = sink_hooks(pq_sink)
-    pq_sink.append({"id": "e1", "error": "http 400: bad"})
-    pq_sink.existing_ids()
-    assert p_hooks.error_only_ids() == {"e1"}
+    assert p_hooks.append_error is not None and p_hooks.error_ids is not None
+    p_hooks.append_error("e1", "http 400: bad")
+    assert p_hooks.error_ids() == {"e1"}
 
 
 def test_skip_done_tolerates_none_telemetry_setting_on_resume_only_object():
@@ -244,7 +244,7 @@ def test_skip_done_tolerates_none_telemetry_setting_on_resume_only_object():
     class ResumeOnly:
         telemetry_every_ticks = None
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return {"a"}
 
     assert list(skip_done([("a", {}), ("b", {})], ResumeOnly())) == [("b", {})]
@@ -262,13 +262,12 @@ def test_custom_sink_row_rejected_contract(fatal_exc: Exception):
     from saturate.core import Done
 
     class RejectingSink(MinimalSink):
-        def append(self, record: dict[str, Any], /) -> None:
-            if record.get("error") is None:
-                if record.get("text") == "bad":
-                    raise RowRejected("bad row")
-                if record.get("text") == "fatal":
-                    raise fatal_exc
-            super().append(record)
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            if row.get("text") == "bad":
+                raise RowRejected("bad row")
+            if row.get("text") == "fatal":
+                raise fatal_exc
+            super().append(id, row)
 
     async def feed(items: list[Done]):
         for d in items:
@@ -280,7 +279,7 @@ def test_custom_sink_row_rejected_contract(fatal_exc: Exception):
     )
     assert (stats.rows_processed, stats.rows_failed) == (1, 1)
     assert stats.error_counts == {"schema": 1}
-    assert sink.existing_ids() == {"1"}
+    assert sink.success_ids() == {"1"}
 
     with pytest.raises(type(fatal_exc), match=str(fatal_exc)):
         asyncio.run(drain(feed([Done("3", {}, {"text": "fatal"}, None)]), sink))
@@ -296,7 +295,7 @@ def test_builtin_sinks_row_rejected_leaves_state_unchanged(tmp_path: pathlib.Pat
     pq_dir = tmp_path / "pq"
     pq_sink = ParquetSink(pq_dir, {"val": int}, flush_every=10)
     with pytest.raises(RowRejected, match="int64"):
-        pq_sink.append({"id": "bad", "val": "not-an-int", "error": None})
+        pq_sink.append("bad", {"val": "not-an-int"})
     assert pq_sink._buf == []
     assert pq_sink._buf_bytes == 0
     assert pq_sink._buf_since is None
@@ -306,7 +305,7 @@ def test_builtin_sinks_row_rejected_leaves_state_unchanged(tmp_path: pathlib.Pat
     fs_dir = tmp_path / "fs"
     fs_sink = FileSink(fs_dir, ext=".txt", key="text")
     with pytest.raises(RowRejected, match="FileSink:"):
-        fs_sink.append({"id": "../escape", "text": "nope", "error": None})
+        fs_sink.append("../escape", {"text": "nope"})
     assert fs_sink.rows_written == 0
     assert list(fs_dir.iterdir()) == []
 
@@ -333,7 +332,7 @@ def test_builtin_sinks_row_rejected_leaves_state_unchanged(tmp_path: pathlib.Pat
     )
     assert (fs_stats.rows_processed, fs_stats.rows_failed) == (1, 1)
     assert fs_stats.error_counts == {"schema": 1}
-    assert fs_sink.existing_ids() == {"ok"}
+    assert fs_sink.success_ids() == {"ok"}
 
 
 def test_filesink_module_and_reexport():
@@ -348,17 +347,17 @@ def test_filesink_writes_bytes_and_utf8_verbatim(tmp_path: pathlib.Path):
     raw_mv = memoryview(bytearray(b"0a1b2c3d"))[1::2]  # non-contiguous strided slice -> b"abcd"
 
     bin_sink = FileSink(tmp_path / "bin", ext=".bin", key="data")
-    bin_sink.append({"id": "png", "data": raw_png, "error": None})
-    bin_sink.append({"id": "wav", "data": raw_ba, "error": None})
-    bin_sink.append({"id": "mv", "data": raw_mv, "error": None})
+    bin_sink.append("png", {"data": raw_png})
+    bin_sink.append("wav", {"data": raw_ba})
+    bin_sink.append("mv", {"data": raw_mv})
     assert (tmp_path / "bin" / "png.bin").read_bytes() == raw_png
     assert (tmp_path / "bin" / "wav.bin").read_bytes() == bytes(raw_ba)
     assert (tmp_path / "bin" / "mv.bin").read_bytes() == b"abcd"
-    assert bin_sink.existing_ids() == {"png", "wav", "mv"}
+    assert bin_sink.success_ids() == {"png", "wav", "mv"}
 
     txt_sink = FileSink(tmp_path / "txt", ext=".srt", key="text")
     crlf = "1\r\n00:00:00,000 --> 00:00:01,000\r\ncaf\u00e9\r\n"
-    txt_sink.append({"id": "clip1", "text": crlf, "error": None})
+    txt_sink.append("clip1", {"text": crlf})
     assert (tmp_path / "txt" / "clip1.srt").read_bytes() == crlf.encode("utf-8")
 
 
@@ -373,31 +372,30 @@ def test_filesink_strictly_rejects_non_str_or_bytes_and_bad_utf8_and_control_ids
 
     for bad_val in (123, 1.5, True, {"k": "v"}, ["a"], Rendered(), pa.scalar(b"abc"), "\ud800"):
         with pytest.raises(RowRejected, match="FileSink:"):
-            sink.append({"id": "badval", "text": bad_val, "error": None})
+            sink.append("badval", {"text": bad_val})
 
     for bad_id in ("a\x00b", "a\nb", "a\rb", "a\x7fb", "a\\b", "\ud800x", "a" * 250):
         with pytest.raises(RowRejected, match="FileSink:"):
-            sink.append({"id": bad_id, "text": "ok", "error": None})
+            sink.append(bad_id, {"text": "ok"})
 
     # Empty str and empty bytes are valid payloads.
-    sink.append({"id": "empty_str", "text": "", "error": None})
-    sink.append({"id": "empty_bytes", "text": b"", "error": None})
+    sink.append("empty_str", {"text": ""})
+    sink.append("empty_bytes", {"text": b""})
     assert (tmp_path / "out" / "empty_str.txt").read_bytes() == b""
     assert (tmp_path / "out" / "empty_bytes.txt").read_bytes() == b""
-    assert sink.existing_ids() == {"empty_str", "empty_bytes"}
+    assert sink.success_ids() == {"empty_str", "empty_bytes"}
 
 
 def test_filesink_rejects_invalid_record_without_mutating_state(tmp_path: pathlib.Path):
     """FileSink.append() validates and writes in one pass without caching between calls."""
     sink = FileSink(tmp_path / "out", ext=".txt", key="text")
-    sink.append({"id": "err", "error": "http 400: nope"})
-    sink.append({"id": "b", "text": "new", "error": None})
-    assert sink.existing_ids() == {"b"}
+    sink.append("b", {"text": "new"})
+    assert sink.success_ids() == {"b"}
     assert (tmp_path / "out" / "b.txt").read_text(encoding="utf-8") == "new"
 
     with pytest.raises(RowRejected, match="expected str or bytes"):
-        sink.append({"id": "c", "text": 12345, "error": None})
-    assert sink.existing_ids() == {"b"}
+        sink.append("c", {"text": 12345})
+    assert sink.success_ids() == {"b"}
     assert sink.rows_written == 1
 
 
@@ -412,7 +410,7 @@ def test_filesink_released_memoryviews_trip_writer_fail_fast(tmp_path: pathlib.P
     mv = memoryview(bytearray(b"abc"))
     mv.release()
     with pytest.raises(RowRejected, match="FileSink:.*memoryview"):
-        sink.append({"id": "r0", "blob": mv, "error": None})
+        sink.append("r0", {"blob": mv})
 
     async def feed():
         for i in range(40):
@@ -420,37 +418,37 @@ def test_filesink_released_memoryviews_trip_writer_fail_fast(tmp_path: pathlib.P
 
     with pytest.raises(FatalTransportError, match="the first 32 rows all failed"):
         asyncio.run(drain(feed(), sink, fail_fast=32))
-    assert sink.existing_ids() == set()
+    assert sink.success_ids() == set()
     assert sink.rows_written == 0
 
 
-def test_filesink_existing_ids_handles_non_directory_path(tmp_path: pathlib.Path):
-    """If outdir is replaced by a regular file, existing_ids() returns empty set cleanly."""
+def test_filesink_success_ids_handles_non_directory_path(tmp_path: pathlib.Path):
+    """If outdir is replaced by a regular file, success_ids() returns empty set cleanly."""
     out = tmp_path / "out"
     sink = FileSink(out)
     out.rmdir()
     out.write_text("not a dir", encoding="utf-8")
-    assert sink.existing_ids() == set()
+    assert sink.success_ids() == set()
 
 
-def test_filesink_existing_ids_ignores_dotfiles_dirs_and_glob_metachars(tmp_path: pathlib.Path):
-    """existing_ids() uses literal suffix matching and skips dotfiles, temp files, and directories."""
+def test_filesink_success_ids_ignores_dotfiles_dirs_and_glob_metachars(tmp_path: pathlib.Path):
+    """success_ids() uses literal suffix matching and skips dotfiles, temp files, and directories."""
     out = tmp_path / "tmp_ext"
     sink = FileSink(out, ext=".tmp", key="text")
-    sink.append({"id": "real", "text": "ok", "error": None})
+    sink.append("real", {"text": "ok"})
     # Simulated interrupted temp file, hidden dotfile, directory with matching suffix, bare ext file:
     (out / ".interrupted.abc123.tmp.tmp").write_bytes(b"partial")
     (out / ".hidden.tmp").write_bytes(b"hidden")
     (out / "subdir.tmp").mkdir()
     (out / ".tmp").write_bytes(b"degenerate")
-    assert sink.existing_ids() == {"real"}
+    assert sink.success_ids() == {"real"}
 
     # Glob metacharacters in ext are matched literally, not as character classes.
     meta_out = tmp_path / "meta"
     meta_sink = FileSink(meta_out, ext=".a[0]", key="text")
-    meta_sink.append({"id": "one", "text": "ok", "error": None})
+    meta_sink.append("one", {"text": "ok"})
     (meta_out / "other.a0").write_bytes(b"wrong ext")
-    assert meta_sink.existing_ids() == {"one"}
+    assert meta_sink.success_ids() == {"one"}
 
 
 def test_filesink_cleans_up_temp_file_on_write_failure(tmp_path: pathlib.Path, monkeypatch):
@@ -461,7 +459,7 @@ def test_filesink_cleans_up_temp_file_on_write_failure(tmp_path: pathlib.Path, m
 
     monkeypatch.setattr(saturate.file_sink.os, "replace", boom_replace)
     with pytest.raises(OSError, match="replace failed"):
-        sink.append({"id": "r1", "data": b"payload", "error": None})
+        sink.append("r1", {"data": b"payload"})
     assert list((tmp_path / "out").iterdir()) == []
 
 
@@ -469,7 +467,7 @@ def test_filesink_rejects_case_and_unicode_alias_collisions_and_allows_exact_ove
     tmp_path: pathlib.Path, monkeypatch
 ):
     """Exact same-id overwrite succeeds; case/Unicode aliasing (real folding FS + simulated on
-    Linux) is rejected in probe()/append() without clobbering existing files."""
+    Linux) is rejected in append() without clobbering existing files."""
     import asyncio
 
     from saturate import drain
@@ -477,38 +475,38 @@ def test_filesink_rejects_case_and_unicode_alias_collisions_and_allows_exact_ove
 
     out = tmp_path / "alias"
     sink = FileSink(out, ext=".txt", key="text")
-    sink.append({"id": "A", "text": "upper", "error": None})
+    sink.append("A", {"text": "upper"})
     # Exact same-id overwrite still works atomically.
-    sink.append({"id": "A", "text": "upper-v2", "error": None})
+    sink.append("A", {"text": "upper-v2"})
     assert (out / "A.txt").read_bytes() == b"upper-v2"
 
     # Real filesystem check: on folding FS (APFS/Windows), "a" collides with "A"; on case-sensitive
     # FS (Linux ext4), both "A" and "a" are distinct files and succeed without clobbering.
     if (out / "a.txt").exists():
         with pytest.raises(RowRejected, match="collides with an existing filename"):
-            sink.append({"id": "a", "text": "lower", "error": None})
+            sink.append("a", {"text": "lower"})
         assert (out / "A.txt").read_bytes() == b"upper-v2"
-        assert sink.existing_ids() == {"A"}
+        assert sink.success_ids() == {"A"}
     else:
-        sink.append({"id": "a", "text": "lower", "error": None})
+        sink.append("a", {"text": "lower"})
         assert (out / "A.txt").read_bytes() == b"upper-v2"
         assert (out / "a.txt").read_bytes() == b"lower"
-        assert sink.existing_ids() == {"A", "a"}
+        assert sink.success_ids() == {"A", "a"}
 
     # Independent Unicode NFC vs NFD check (covers case-sensitive normalization-folding FS too).
     uni_out = tmp_path / "unicode"
     uni_sink = FileSink(uni_out, ext=".txt", key="text")
-    uni_sink.append({"id": "\u00e9", "text": "nfc", "error": None})
+    uni_sink.append("\u00e9", {"text": "nfc"})
     if (uni_out / "e\u0301.txt").exists():
         with pytest.raises(ValueError, match="collides with an existing filename"):
-            uni_sink.append({"id": "e\u0301", "text": "nfd", "error": None})
+            uni_sink.append("e\u0301", {"text": "nfd"})
         assert (uni_out / "\u00e9.txt").read_bytes() == b"nfc"
 
     # Deterministic CI-runnable check (runs on Linux & macOS): "A.txt" is on disk, lexists("a.txt")
-    # simulates a folding FS, scandir lacks "a.txt" -> rejected cleanly in probe & drain.
+    # simulates a folding FS, scandir lacks "a.txt" -> rejected cleanly in append & drain.
     det_dir = tmp_path / "det"
     det_sink = FileSink(det_dir, ext=".txt", key="text")
-    det_sink.append({"id": "A", "text": "upper", "error": None})
+    det_sink.append("A", {"text": "upper"})
     real_lexists = saturate.file_sink.os.path.lexists
     monkeypatch.setattr(
         saturate.file_sink.os.path,
@@ -722,3 +720,257 @@ def test_arrow_memory_and_cancel_errors_abort_drain_not_durable_schema_error(
         check_temporal_array("ts", FakeTemporalArray(ValueError("out of range")))
     # And normal temporal values still pass.
     check_temporal_array("ts", pa.array([dt.datetime(2026, 1, 1)], type=pa.timestamp("us")))
+
+
+def test_sink_and_error_sink_protocol_csv_sqlite_fail_closed_and_retry_errors_skip(tmp_path: pathlib.Path):
+    """Locked Sink/ErrorSink seam:
+    1. Minimal 3-method CsvSink (no error methods, zero retry_errors param) works end-to-end.
+    2. Full 5-method SqliteSink (paired error_ids + append_error) heals cleanly; retry_errors=True
+       skips calling error_ids() completely.
+    3. Half-implemented ErrorSink (only append_error or only error_ids) fails closed with TypeError
+       in both pump() and drain().
+    4. Old existing_ids()-only sink gets a crisp migration TypeError in pump() and skip_done().
+    5. ParquetSink.close() flushes buffered rows."""
+    import csv
+    import sqlite3
+    from typing import cast
+
+    from saturate import ErrorSink, Stats, skip_done
+
+    # 1. Minimal 3-method CsvSink: success_ids(), append(id, row), flush() only.
+    csv_path = tmp_path / "out.csv"
+
+    class CsvSink:
+        def __init__(self, path: pathlib.Path) -> None:
+            self.path = path
+            self._rows: list[tuple[str, str]] = []
+
+        def success_ids(self) -> frozenset[str]:
+            if not self.path.exists():
+                return frozenset()
+            with self.path.open("r", encoding="utf-8", newline="") as f:
+                return frozenset(r["id"] for r in csv.DictReader(f))
+
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            assert "id" not in row and "error" not in row
+            self._rows.append((id, str(row["text"])))
+
+        def flush(self) -> None:
+            if not self._rows:
+                return
+            exists = self.path.exists()
+            with self.path.open("a", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["id", "text"])
+                if not exists:
+                    w.writeheader()
+                for rid, text in self._rows:
+                    w.writerow({"id": rid, "text": text})
+            self._rows.clear()
+
+    csv_sink = CsvSink(csv_path)
+    with StubServer() as stub:
+        stub.status_for = lambda req: 400 if req["messages"][0]["content"] == "bad" else 200
+        s1 = pump(
+            [{"id": "ok"}, {"id": "bad"}],
+            _to_req,
+            _parse_text,
+            endpoint=stub.endpoint,
+            output=csv_sink,
+            window=Fixed(2),
+            id_key="id",
+        )
+        assert (s1.rows_processed, s1.rows_failed) == (1, 1)
+        assert csv_sink.success_ids() == frozenset({"ok"})
+
+        # Plain re-run retries "bad" automatically because CsvSink has no durable error store.
+        stub.status_for = lambda req: 200
+        s2 = pump(
+            [{"id": "ok"}, {"id": "bad"}],
+            _to_req,
+            _parse_text,
+            endpoint=stub.endpoint,
+            output=csv_sink,
+            window=Fixed(2),
+            id_key="id",
+        )
+        assert (s2.rows_done_prior, s2.rows_processed, s2.rows_failed) == (1, 1, 0)
+        assert csv_sink.success_ids() == frozenset({"ok", "bad"})
+
+    # 2. Full 5-method SqliteSink implementing Sink + ErrorSink; retry_errors=True skips error_ids().
+    db_path = tmp_path / "out.db"
+
+    class SqliteSink:
+        def __init__(self, path: pathlib.Path) -> None:
+            self.path = path
+            self.error_ids_calls = 0
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS ok (id TEXT PRIMARY KEY, text TEXT)")
+                conn.execute("CREATE TABLE IF NOT EXISTS err (id TEXT PRIMARY KEY, error TEXT)")
+
+        def success_ids(self) -> set[str]:
+            with sqlite3.connect(self.path) as conn:
+                return {row[0] for row in conn.execute("SELECT id FROM ok")}
+
+        def error_ids(self) -> set[str]:
+            self.error_ids_calls += 1
+            with sqlite3.connect(self.path) as conn:
+                return {row[0] for row in conn.execute("SELECT id FROM err")}
+
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            assert "id" not in row and "error" not in row
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("INSERT OR REPLACE INTO ok (id, text) VALUES (?, ?)", (id, str(row["text"])))
+
+        def append_error(self, id: str, error: str, /) -> None:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("INSERT OR REPLACE INTO err (id, error) VALUES (?, ?)", (id, error))
+
+        def flush(self) -> None:
+            pass
+
+    sql_sink = SqliteSink(db_path)
+    _check_err_proto: ErrorSink = sql_sink
+    assert _check_err_proto is sql_sink
+
+    with StubServer() as stub:
+        stub.status_for = lambda req: 400 if req["messages"][0]["content"] == "bad" else 200
+        r1 = pump(
+            [{"id": "ok"}, {"id": "bad"}],
+            _to_req,
+            _parse_text,
+            endpoint=stub.endpoint,
+            output=sql_sink,
+            window=Fixed(2),
+            id_key="id",
+        )
+        assert (r1.rows_processed, r1.rows_failed) == (1, 1)
+        assert sql_sink.error_ids_calls == 1
+
+        # Plain rerun skips both ok and bad (using error_ids()).
+        stub.status_for = lambda req: 200
+        r2 = pump(
+            [{"id": "ok"}, {"id": "bad"}],
+            _to_req,
+            _parse_text,
+            endpoint=stub.endpoint,
+            output=sql_sink,
+            window=Fixed(2),
+            id_key="id",
+        )
+        assert (r2.rows_done_prior, r2.rows_errored_prior, r2.rows_processed) == (2, 1, 0)
+        assert sql_sink.error_ids_calls == 2
+
+        # retry_errors=True must NOT call error_ids() at all!
+        r3 = pump(
+            [{"id": "ok"}, {"id": "bad"}],
+            _to_req,
+            _parse_text,
+            endpoint=stub.endpoint,
+            output=sql_sink,
+            window=Fixed(2),
+            id_key="id",
+            retry_errors=True,
+        )
+        assert (r3.rows_done_prior, r3.rows_errored_prior, r3.rows_processed) == (1, 0, 1)
+        assert sql_sink.error_ids_calls == 2  # unchanged!
+
+    # 3. Half-implemented ErrorSink fails closed with TypeError in pump() and drain().
+    class OnlyAppendError(MinimalSink):
+        def append_error(self, id: str, error: str, /) -> None:
+            pass
+
+    class OnlyErrorIds(MinimalSink):
+        def error_ids(self) -> set[str]:
+            return set()
+
+    for half_sink, expected_name in (
+        (OnlyAppendError(), "append_error"),
+        (OnlyErrorIds(), "error_ids"),
+    ):
+        with pytest.raises(TypeError, match=rf"ErrorSink requires BOTH.*got only {expected_name}"):
+            pump([], _to_req, _parse_text, endpoint="http://127.0.0.1:9/v1", output=half_sink)
+
+        async def _empty():
+            if False:
+                yield Done("x", {}, {}, None)
+
+        with pytest.raises(TypeError, match=rf"ErrorSink requires BOTH.*got only {expected_name}"):
+            asyncio.run(drain(_empty(), half_sink))
+
+    # 4. Old existing_ids()-only sink raises a clear migration TypeError in pump() and skip_done().
+    class LegacySink:
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
+        def append(self, record: dict[str, Any]) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+    with pytest.raises(TypeError, match=r"success_ids\(\) \+ append\(id, row\) \+ flush\(\)"):
+        pump([], _to_req, _parse_text, endpoint="http://127.0.0.1:9/v1", output=cast(Any, LegacySink()))
+    with pytest.raises(TypeError, match=r"success_ids\(\) \+ append\(id, row\) \+ flush\(\)"):
+        list(skip_done([("a", {})], cast(Any, LegacySink())))
+
+    # 5. ParquetSink.close() flushes buffered rows.
+    pq_out = tmp_path / "pq_close"
+    pq_sink = ParquetSink(pq_out, {"text": str}, flush_every=100)
+    pq_sink.append("r1", {"text": "buffered"})
+    assert list(pq_out.glob("part-*.parquet")) == []
+    pq_sink.close()
+    assert dict(read_output(pq_out)) == {"r1": {"text": "buffered"}}
+
+    # 6. Explicit Protocol subclassing fails closed at instantiation when methods are omitted.
+    class HalfExplicitErrorSink(ErrorSink):
+        def error_ids(self) -> set[str]:
+            return set()
+
+    with pytest.raises(TypeError, match="abstract"):
+        cast(Any, HalfExplicitErrorSink)()
+
+    # 7. Live dict.keys() view from success_ids() is snapshotted so in-run duplicates count as
+    # rows_deduped, not rows_done_prior; and raising append_error() aborts drain() fatally.
+    class LiveViewSink:
+        def __init__(self):
+            self.stored: dict[str, dict[str, Any]] = {}
+
+        def success_ids(self):
+            return self.stored.keys()
+
+        def append(self, id_: str, row: dict[str, Any]) -> None:
+            self.stored[id_] = row
+
+        def flush(self) -> None:
+            pass
+
+    live = LiveViewSink()
+    st_live = Stats()
+    # Pull row 1, append it to `live` (mutating live.stored while skip_done iterates!), then pull row 2.
+    it = skip_done([("dup", {"text": "1"}), ("dup", {"text": "2"})], live, stats=st_live)
+    first_id, first_row = next(it)
+    live.append(first_id, first_row)
+    assert list(it) == []
+    assert (st_live.rows_done_prior, st_live.rows_deduped) == (0, 1)
+
+    class ExplodingErrorSink:
+        def success_ids(self) -> set[str]:
+            return set()
+
+        def error_ids(self) -> set[str]:
+            return set()
+
+        def append(self, id_: str, row: dict[str, Any]) -> None:
+            raise RowRejected("bad schema")
+
+        def append_error(self, id_: str, error: str) -> None:
+            raise OSError("error store down")
+
+        def flush(self) -> None:
+            pass
+
+    async def _one_row():
+        yield Done("r1", {}, {"text": "hi"}, None)
+
+    with pytest.raises(OSError, match="error store down"):
+        asyncio.run(drain(_one_row(), ExplodingErrorSink(), fail_fast=0))

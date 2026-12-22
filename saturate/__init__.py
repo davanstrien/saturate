@@ -25,7 +25,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from saturate import _logs, settings
-from saturate._protocol import Resumable as Resumable
+from saturate._protocol import (
+    ErrorSink as ErrorSink,
+)
+from saturate._protocol import (
+    Resumable as Resumable,
+)
 from saturate._protocol import RowRejected, Shard, Sink, SinkHooks, sink_hooks
 from saturate._store import read_errors, read_output
 from saturate.controller import Auto, Fixed, Obs
@@ -36,6 +41,8 @@ from saturate.jsonl_sink import JsonlSink
 from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
 from saturate.source import (
+    _PrecomputedDone,
+    _resolve_resume_sets,
     check_shard,
     content_id,
     prepare_ahead,
@@ -114,7 +121,9 @@ __all__ = [
     "read_errors",
     "ArrowSchemaLike",
     "RowRejected",
+    "Resumable",
     "Sink",
+    "ErrorSink",
     "sink_hooks",
     "ParquetSink",
     "JsonlSink",
@@ -210,8 +219,16 @@ def _check_pump_settings(read_timeout, retry_budget_s, prepare_workers, fail_fas
 
 
 def _check_sink(output: Any) -> Sink:
-    missing = [m for m in ("existing_ids", "append", "flush") if not callable(getattr(output, m, None))]
+    missing = [m for m in ("success_ids", "append", "flush") if not callable(getattr(output, m, None))]
     if not missing:
+        has_append_err = callable(getattr(output, "append_error", None))
+        has_err_ids = callable(getattr(output, "error_ids", None))
+        if has_append_err != has_err_ids:
+            got = "append_error" if has_append_err else "error_ids"
+            raise TypeError(
+                f"ErrorSink requires BOTH append_error(id, error) and error_ids() "
+                f"(got only {got} on {type(output).__name__})."
+            )
         return output
     if isinstance(output, (str, os.PathLike)):
         path = os.fspath(output)
@@ -221,8 +238,14 @@ def _check_sink(output: Any) -> Sink:
             f"output=JsonlSink({path!r}), "
             f"output=FileSink({path!r}, ext='.txt', key='text'), or a custom Sink."
         )
+    if "success_ids" in missing and callable(getattr(output, "existing_ids", None)):
+        raise TypeError(
+            f"{type(output).__name__} implements existing_ids() without success_ids(): "
+            "saturate 0.5+ sinks implement success_ids() + append(id, row) + flush() "
+            "(and optional paired error_ids() + append_error(id, error))."
+        )
     raise TypeError(
-        f"pump(output=...) requires a Sink implementing existing_ids, append, and flush "
+        f"pump(output=...) requires a Sink implementing success_ids, append, and flush "
         f"(missing {', '.join(missing)} on {type(output).__name__}). "
         "Pass ParquetSink(out, schema={...}), JsonlSink(out), "
         "FileSink(out, ext='.txt', key='text'), or a custom Sink."
@@ -349,8 +372,8 @@ def pump(
         supplies `id` (and reserves `id` and `error` for the sink protocol).
     endpoint: base URL of the OpenAI-compatible server, e.g. "http://host:8000/v1".
     output: an explicit `Sink` — e.g. `ParquetSink(out, schema={...})`, `JsonlSink(out)`,
-        `FileSink(out, ext=..., key=...)`, or any custom object implementing `existing_ids`,
-        `append`, and `flush`.
+        `FileSink(out, ext=..., key=...)`, or any custom object implementing `success_ids`,
+        `append`, and `flush` (and optional paired `error_ids` + `append_error`).
     window: Auto (default) adapts concurrency to the engine; Fixed(n) pins it.
     shard: (rank, world) for a fan-out over `world` Jobs into one output. The run processes only
         the rows whose id belongs to shard `rank` — `shard_of(id, world) == rank`, a hash of the
@@ -520,25 +543,18 @@ def _row_count(n: int) -> str:
 def _retry_hint(stats: Stats, sink: Sink) -> str | None:
     counts = []
     if stats.rows_failed:
-        counts.append(f"{_row_count(stats.rows_failed)} failed this run")
+        failed_msg = f"{_row_count(stats.rows_failed)} failed this run"
+        if stats.error_counts:
+            top = sorted(stats.error_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+            breakdown = ", ".join(f"{kind}: {n}" for kind, n in top)
+            failed_msg += f" ({breakdown})"
+        counts.append(failed_msg)
     if stats.rows_errored_prior:
         counts.append(f"{_row_count(stats.rows_errored_prior)} skipped with only prior errors")
     if not counts:
         return None
     advice = sink_hooks(sink).retry_hint or "Check how your sink handles errors and retries."
     return "; ".join(counts) + ". " + advice
-
-
-class _PrecomputedDone:
-    """Carries a pre-scanned `(done_ids, error_only_ids)` snapshot into `skip_done()` so
-    `pump()` never invokes `sink.existing_ids()` more than once per run."""
-
-    def __init__(self, done_ids: set[str], error_only_ids: set[str]) -> None:
-        self._done_ids = done_ids
-        self.error_only_ids = error_only_ids
-
-    def existing_ids(self, retry_errors: bool = False) -> set[str]:
-        return self._done_ids
 
 
 async def _pump(
@@ -578,11 +594,12 @@ async def _pump(
                 "pairs that already carry an id; drop id_key/id_fn or pass dicts"
             )
         push_shard = shard if select_shard else None
-        rows._check_pushdown_shard(push_shard)
+        shard = rows._check_pushdown_shard(push_shard) or shard
         if hooks.begin_run is not None:
             hooks.begin_run(shard)  # initialize sink before scanning (preserves custom sink lifecycle)
-        done_ids = await asyncio.to_thread(functools.partial(sink.existing_ids, retry_errors=retry_errors))
-        error_only = hooks.error_only_ids() if not retry_errors else set()
+        skip_ids, error_only = await asyncio.to_thread(
+            functools.partial(_resolve_resume_sets, sink, retry_errors=retry_errors)
+        )
 
         def on_skip(rid: str) -> None:
             stats.rows_total += 1
@@ -590,10 +607,10 @@ async def _pump(
             if rid in error_only:
                 stats.rows_errored_prior += 1
 
-        pushed = rows._pushdown(shard=push_shard, skip=done_ids, on_skip=on_skip)
+        pushed = rows._pushdown(shard=push_shard, skip=skip_ids, on_skip=on_skip)
         pending: Iterator[tuple[str, dict[str, Any]]] = skip_done(
             pushed,
-            _PrecomputedDone(done_ids, error_only),
+            _PrecomputedDone(skip_ids, error_only),
             retry_errors=retry_errors,
             stats=stats,
         )

@@ -920,10 +920,10 @@ def test_writer_uses_structured_error_kind_directly():
     """drain() records Done.error_kind directly into Stats.error_counts without parsing prose."""
 
     class _NoopSink:
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
-        def append(self, record: dict[str, Any], /) -> None:
+        def append(self, id: str, row: dict[str, Any], /) -> None:
             pass
 
         def flush(self) -> None:

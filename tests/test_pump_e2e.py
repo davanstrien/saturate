@@ -218,14 +218,14 @@ def test_order_reorders_after_skip_done_with_one_existing_ids_call_and_exact_sta
     from saturate.sink import ParquetSink as RealParquetSink
 
     calls = 0
-    real_existing_ids = RealParquetSink.existing_ids
+    real_success_ids = RealParquetSink.success_ids
 
-    def counting_existing_ids(self, *args, **kwargs):
+    def counting_success_ids(self, *args, **kwargs):
         nonlocal calls
         calls += 1
-        return real_existing_ids(self, *args, **kwargs)
+        return real_success_ids(self, *args, **kwargs)
 
-    monkeypatch.setattr(RealParquetSink, "existing_ids", counting_existing_ids)
+    monkeypatch.setattr(RealParquetSink, "success_ids", counting_success_ids)
     dispatched: list[str] = []
 
     def record_status(request):
@@ -650,31 +650,39 @@ def test_agent_reports_unresolved_errors_until_healed(stub, tmp_path, monkeypatc
         ):
             assert text in hint and text in err
 
-    run(2, 1, 0, "1 row failed this run")
+    run(2, 1, 0, "1 row failed this run (http 400: 1)")
     run(2, 0, 1, "1 row skipped with only prior errors")
-    run(4, 2, 1, "2 rows failed this run; 1 row skipped with only prior errors", fail_fast=0)
-    run(4, 3, 0, "3 rows failed this run", retry=True)
+    run(4, 2, 1, "2 rows failed this run (http 400: 2); 1 row skipped with only prior errors", fail_fast=0)
+    run(4, 3, 0, "3 rows failed this run (http 400: 3)", retry=True)
     stub.status_for = lambda req: 200
     run(4, 0, 0, None, retry=True)
 
 
 def test_custom_sink_retry_hint_does_not_assume_parquet(stub, monkeypatch, caplog):
     class CustomSink:
-        error_only_ids = {"row 0"}
+        def __init__(self) -> None:
+            self._errors: set[str] = {"row 0"}
 
-        def existing_ids(self, retry_errors=False):
-            return self.error_only_ids
+        def success_ids(self) -> set[str]:
+            return set()
 
-        def append(self, record):
-            assert record["error"]
+        def error_ids(self) -> set[str]:
+            return set(self._errors)
 
-        def flush(self):
+        def append(self, id: str, row: dict, /) -> None:
+            raise AssertionError("expected failure only")
+
+        def append_error(self, id: str, error: str, /) -> None:
+            assert error
+            self._errors.add(id)
+
+        def flush(self) -> None:
             pass
 
     monkeypatch.setenv("AI_AGENT", "1")
     stats = pump(rows(2), to_request, bad_parse, stub.endpoint, CustomSink(), id_key="text", fail_fast=0)
     (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS:")]
-    assert "1 row failed this run" in hint and "1 row skipped" in hint
+    assert "1 row failed this run (client: KeyError: 1)" in hint and "1 row skipped" in hint
     assert "how your sink handles errors and retries" in hint
     assert "how your sink handles errors and retries" in caplog.text
     assert "recorded as error rows" not in caplog.text
@@ -1093,7 +1101,9 @@ def test_non_agent_mixed_failures_log_advisor_and_keep_stdout_empty(
     assert capsys.readouterr().out == ""
     assert (stats.rows_failed, stats.rows_errored_prior) == (2, 1)
     (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS:")]
-    assert hint.startswith("RETRY-ERRORS: 2 rows failed this run; 1 row skipped with only prior errors.")
+    assert hint.startswith(
+        "RETRY-ERRORS: 2 rows failed this run (http 400: 2); 1 row skipped with only prior errors."
+    )
     assert f"advisor: {hint}" in caplog.text
     assert "Hint:" not in caplog.text
 
@@ -1343,20 +1353,26 @@ def test_backlog_bounds_inflight_plus_writer_and_scales_read_ahead(stub):
 
     class BlockingSink:
         def __init__(self) -> None:
-            self.records: list[dict] = []
+            self.records: list[tuple[str, dict | str]] = []
             self._blocked_once = False
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
-        def append(self, record: dict) -> None:
+        def error_ids(self) -> set[str]:
+            return set()
+
+        def append(self, id: str, row: dict, /) -> None:
             if not self._blocked_once:
                 self._blocked_once = True
                 in_writer.set()
                 assert release_writer.wait(5.0)
-            if record.get("error") is None and record["id"] == "r5":
+            if id == "r5":
                 raise RowRejected("bad row 5")
-            self.records.append(record)
+            self.records.append((id, row))
+
+        def append_error(self, id: str, error: str, /) -> None:
+            self.records.append((id, error))
 
         def flush(self) -> None:
             pass
@@ -1462,10 +1478,10 @@ def test_backlog_permits_conserved_across_normal_error_fail_fast_and_cancel(stub
             self.fail_at = fail_at
             self.delay_s = delay_s
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
-        def append(self, record: dict) -> None:
+        def append(self, id: str, row: dict, /) -> None:
             if self.delay_s:
                 time.sleep(self.delay_s)
             self.count += 1

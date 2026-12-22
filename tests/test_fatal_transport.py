@@ -47,7 +47,9 @@ def test_fatal_aborts_run_without_error_rows(tmp_path):
 
     with pytest.raises(FatalTransportError):
         asyncio.run(go())
-    assert sink.existing_ids() == set()  # nothing durable: every row retries next run
+    assert (
+        sink.success_ids() == set() and sink.error_ids() == set()
+    )  # nothing durable: every row retries next run
 
 
 @pytest.mark.internals
@@ -67,5 +69,5 @@ def test_nondict_parse_is_error_row(tmp_path):
 
     stats = asyncio.run(go())
     assert stats.rows_failed == 1
-    assert sink.existing_ids() == {"a"}  # durable as an error row...
-    assert sink.existing_ids(retry_errors=True) == set()  # ...healable via retry_errors
+    assert sink.error_ids() == {"a"}  # durable as an error row...
+    assert sink.success_ids() == set()  # ...healable via retry_errors

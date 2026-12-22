@@ -95,7 +95,7 @@ def test_a_script_that_configures_logging_at_warning_hides_progress():
         "import logging, saturate\n"
         "logging.basicConfig(level=logging.WARNING, format='%(name)s %(message)s')\n"
         "logging.getLogger('saturate').setLevel(logging.WARNING)\n"
-        "logging.getLogger('saturate.sink').info('resume: reading 1001 manifest files')\n"
+        "logging.getLogger('saturate.sink').info('resume: reading 1001 part files')\n"
         "logging.getLogger('saturate.transport').warning('circuit OPEN')"
     )
     assert (done.stdout, done.stderr) == ("", "saturate.transport circuit OPEN\n")

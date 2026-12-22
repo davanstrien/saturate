@@ -41,6 +41,7 @@ from saturate.sink import (
     read_errors,
     read_output,
 )
+from saturate.sink import read_existing_ids as _read_existing_ids
 from saturate.source import (
     check_shard,
     content_id,
@@ -156,7 +157,7 @@ def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:
     By default this includes errors. `retry_errors=True` returns only ids with at least
     one success. For error-only ids use `existing_ids(out) - existing_ids(out, retry_errors=True)`.
     """
-    return ParquetSink(out_uri, create=False).existing_ids(retry_errors=retry_errors)
+    return _read_existing_ids(out_uri, retry_errors=retry_errors)
 
 
 PUMP_SETTINGS = (

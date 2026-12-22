@@ -783,7 +783,9 @@ def _strict_glob_detail(fs: Any, pattern: str) -> dict[str, dict[str, Any]]:
         and type(fs).find is afs.find
         and type(fs).walk is afs.walk
     ):
+        ends_with_sep = pattern.endswith("/") or (os.sep != "/" and pattern.endswith(os.sep))
         stripped = fs._strip_protocol(pattern)
+        append_slash = ends_with_sep or stripped.endswith("/**") or stripped == "**"
         magic = [stripped.find(ch) for ch in "*?[" if ch in stripped]
         if not magic:
             if fs.exists(stripped):
@@ -814,8 +816,12 @@ def _strict_glob_detail(fs: Any, pattern: str) -> dict[str, dict[str, Any]]:
                 if info.get("type") == "directory" and name != cur.rstrip("/"):
                     if maxdepth is None or depth < maxdepth:
                         stack.append((name, depth + 1))
-        regex = re.compile(glob_translate(stripped))
-        return {p: info for p, info in sorted(allpaths.items()) if regex.match(p)}
+        regex = re.compile(glob_translate(stripped + ("/" if ends_with_sep else "")))
+        return {
+            p: info
+            for p, info in sorted(allpaths.items())
+            if regex.match(p + "/" if append_slash and info.get("type") == "directory" else p)
+        }
 
     try:
         return fs.glob(pattern, detail=True, on_error="raise")
@@ -1084,6 +1090,8 @@ def bucket_rows(
     # never a re-parse of the original URI. Globbing, IO and URI chaining are all
     # fsspec/HfFileSystem's.
     fs, glob_path = fsspec.core.url_to_fs(pattern)
+    if pattern.split("::", 1)[0].endswith("/") and not glob_path.endswith("/"):
+        glob_path += "/"
     proto = fs.protocol if isinstance(fs.protocol, tuple) else (fs.protocol,)
     is_local_fs = "file" in proto
     base_path = ""

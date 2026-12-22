@@ -991,3 +991,17 @@ def test_recursive_input_glob_propagates_nested_ls_permission_error(tmp_path: Pa
         parquet_rows(f"{tmp_path}/**/*.parquet")
     with pytest.raises(PermissionError, match="access denied"):
         bucket_rows(f"{tmp_path}/**/*.png")
+
+    # Trailing-slash globs (`*/`, `**/`) match directories only (never files), local & zip.
+    import zipfile
+
+    monkeypatch.undo()
+    (tmp_path / "top.txt").write_bytes(b"file")
+    assert list(bucket_rows(f"{tmp_path}/*/", read=False)) == []
+    assert list(bucket_rows(f"{tmp_path}/**/", read=False)) == []
+    zpath = tmp_path / "arc.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("a.txt", "alpha")
+        zf.writestr("sub/b.txt", "beta")
+    assert list(bucket_rows(f"zip://*/::{zpath}", read=False)) == []
+    assert list(bucket_rows(f"zip://**/::{zpath}", read=False)) == []

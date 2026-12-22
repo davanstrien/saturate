@@ -11,28 +11,21 @@ abbrev ID := Nat
 abbrev IDs := ID → Prop
 abbrev Diagnostic := ID × Nat
 
-structure Snapshot where
-  done : IDs
-  errors : List Diagnostic := [] -- legacy inline errors; order matters in duplicate manifests
-
 inductive Part where
-  | intact (rows : Snapshot)
-  | corrupt (projection : Option Snapshot) -- full decode failed; ID projection may still work
+  | intact (done : IDs)
+  | corrupt (projection : Option IDs) -- full decode failed; ID projection may still work
 
-def Part.project : Part → Option Snapshot
-  | .intact rows => some rows
+def Part.project : Part → Option IDs
+  | .intact done => some done
   | .corrupt projection => projection
 
 inductive Key where
   | part (name : Nat)
-  | manifest (name : Nat)
-  | legacy (name : Nat)
   | jsonl (name index : Nat)
   deriving DecidableEq
 
 inductive Blob where
   | part (p : Part)
-  | manifest (rows : Snapshot)
   | jsonl (errors : List Diagnostic)
   | corrupt
 
@@ -44,146 +37,81 @@ def partAt (fs : Disk) (name : Nat) : Option Part :=
   | none => none
   | _ => some (.corrupt none)
 
-def readable : Option Blob → Option Snapshot
-  | some (.manifest r) => some r
-  | _ => none
+def resolve (fs : Disk) (name : Nat) : Option IDs :=
+  (partAt fs name).bind Part.project
 
-/-- `_resolve_part_done_and_errors` (650-691): identical success sets AND identical
-ordered diagnostic lists are required when both layouts are readable. -/
-def accepted (fs : Disk) (name : Nat) : Option Snapshot :=
-  match readable (fs (.manifest name)), readable (fs (.legacy name)) with
-  | some a, some b => if a = b then some a else none
-  | some a, none => some a
-  | none, b => b
-
-def resolve (fs : Disk) (name : Nat) : Option Snapshot :=
-  match partAt fs name with
-  | none => none -- _group_manifests_by_part ignores orphans
-  | some p => match accepted fs name with
-    | some a => some a
-    | none => p.project
-
-def successes (fs : Disk) : IDs := fun id => ∃ name a, resolve fs name = some a ∧ a.done id
+def successes (fs : Disk) : IDs := fun id => ∃ name done, resolve fs name = some done ∧ done id
 
 def failures (fs : Disk) : IDs := fun id =>
-  (∃ name a msg, resolve fs name = some a ∧ (id, msg) ∈ a.errors) ∨
-  (∃ name index records msg, fs (.jsonl name index) = some (.jsonl records) ∧ (id, msg) ∈ records)
+  ∃ name index records msg, fs (.jsonl name index) = some (.jsonl records) ∧ (id, msg) ∈ records
 
 def errorOnly (fs : Disk) : IDs := fun id => failures fs id ∧ ¬successes fs id
 
 def existingIds (fs : Disk) (retryErrors : Bool) : IDs := fun id =>
   successes fs id ∨ (retryErrors = false ∧ errorOnly fs id)
 
-/-- ID projection of read_errors (1980-2046); the historical stream also has
+/-- ID projection of `read_errors`; the historical stream also has
 multiplicities and diagnostic ordering not represented by an ID set. -/
 def readErrors (fs : Disk) (unresolvedOnly : Bool := true) : IDs := fun id =>
   failures fs id ∧ (unresolvedOnly = true → ¬successes fs id)
 
-/-- `_part_durability_reason` (1863-1892), consulted only on decode failure. -/
+/-- `_part_durability_reason`, consulted only on decode failure. -/
 def Blocked (fs : Disk) (name : Nat) : Prop :=
-  ∃ projection, partAt fs name = some (.corrupt projection) ∧
-    (accepted fs name ≠ none ∨ projection ≠ none)
+  ∃ projection, partAt fs name = some (.corrupt projection) ∧ projection ≠ none
 
-def fullIds (fs : Disk) : IDs := fun id => ∃ name a, partAt fs name = some (.intact a) ∧ a.done id
+def fullIds (fs : Disk) : IDs := fun id => ∃ name done, partAt fs name = some (.intact done) ∧ done id
 
-/-- read_output (1895-1944) decodes *all* parts before yielding its first row. -/
+/-- `read_output` decodes *all* parts before yielding its first row. -/
 def readOutput (fs : Disk) : Except Unit IDs :=
   if ∃ name, Blocked fs name then .error () else .ok (fullIds fs)
 
-/-- A readable, unopposed sidecar is trusted without comparing to the part.
-Only that case needs an integrity premise; conflicting duplicates are harmless. -/
-def Faithful (fs : Disk) : Prop :=
-  ∀ name a b, partAt fs name = some (.intact a) → accepted fs name = some b → a.done = b.done
-
-theorem conflicting_manifests (fs : Disk) (name : Nat) (a b : Snapshot)
-    (ha : readable (fs (.manifest name)) = some a) (hb : readable (fs (.legacy name)) = some b)
-    (hne : a ≠ b) : accepted fs name = none ∧ resolve fs name = (partAt fs name).bind Part.project := by
-  have hc : accepted fs name = none := by simp [accepted, ha, hb, hne]
-  refine ⟨hc, ?_⟩
-  cases hp : partAt fs name <;> simp [resolve, hp, hc]
-
-/-- Also covers a successful local commit whose best-effort manifest failed. -/
-theorem scan_fallback (fs : Disk) (name : Nat) (a : Snapshot)
-    (hp : partAt fs name = some (.intact a)) (hm : accepted fs name = none) :
-    resolve fs name = some a ∧ ∀ id, a.done id → existingIds fs true id ∧ fullIds fs id := by
-  have he : resolve fs name = some a := by simp [resolve, hp, hm, Part.project]
-  exact ⟨he, fun _ hd => ⟨Or.inl ⟨name, a, he, hd⟩, name, a, hp, hd⟩⟩
-
-private theorem intact_done {fs : Disk} (h : Faithful fs) (name : Nat) (a : Snapshot)
-    (hp : partAt fs name = some (.intact a)) :
-    ∃ b, resolve fs name = some b ∧ a.done = b.done := by
-  cases hm : accepted fs name with
-  | none => exact ⟨a, by simp [resolve, hp, hm, Part.project], rfl⟩
-  | some b => exact ⟨b, by simp [resolve, hp, hm], h name a b hp hm⟩
-
-private theorem full_eq_resume (fs : Disk) (h : Faithful fs) (clear : ¬∃ name, Blocked fs name) :
+private theorem full_eq_resume (fs : Disk) (clear : ¬∃ name, Blocked fs name) :
     fullIds fs = existingIds fs true := by
   funext id; apply propext
   simp only [existingIds, Bool.true_eq_false, false_and, or_false]
   constructor
-  · rintro ⟨name, a, hp, hd⟩
-    obtain ⟨b, hm, he⟩ := intact_done h name a hp
-    exact ⟨name, b, hm, he ▸ hd⟩
-  · rintro ⟨name, b, hm, hd⟩
+  · rintro ⟨name, done, hp, hd⟩
+    exact ⟨name, done, by simp [resolve, hp, Part.project], hd⟩
+  · rintro ⟨name, done, hr, hd⟩
     cases hp : partAt fs name with
-    | none => simp [resolve, hp] at hm
+    | none => simp [resolve, hp] at hr
     | some p =>
       cases p with
       | intact a =>
-        obtain ⟨c, hc, he⟩ := intact_done h name a hp
-        rw [hm] at hc; cases hc
-        exact ⟨name, a, hp, he.symm ▸ hd⟩
+        simp [resolve, hp, Part.project] at hr
+        subst hr
+        exact ⟨name, a, hp, hd⟩
       | corrupt proj =>
         exfalso; apply clear; refine ⟨name, proj, hp, ?_⟩
-        by_cases ha : accepted fs name = none
-        · right; intro he; simp [resolve, hp, ha, Part.project, he] at hm
-        · exact Or.inl ha
+        intro he; simp [resolve, hp, Part.project, he] at hr
 
+/-- Unconditional no-split-brain guarantee: without manifest sidecars, `existing_ids`
+and `read_output` consult the same `part-*.parquet` files, so no faithfulness premise is needed. -/
 theorem no_split_brain_resume_reader (fs : Disk) :
-    (Faithful fs →
-      (∀ name a id, partAt fs name = some (.intact a) → a.done id →
-        existingIds fs true id ∧ fullIds fs id) ∧
-      (readOutput fs = .ok (existingIds fs true) ∨ readOutput fs = .error ())) ∧
+    (∀ name done id, partAt fs name = some (.intact done) → done id →
+      existingIds fs true id ∧ fullIds fs id) ∧
+    (readOutput fs = .ok (existingIds fs true) ∨ readOutput fs = .error ()) ∧
     (∀ name, partAt fs name = none → resolve fs name = none) ∧
-    (∀ name, partAt fs name = some (.corrupt none) → accepted fs name = none →
-      resolve fs name = none ∧ ¬Blocked fs name ∧ ∀ a, partAt fs name ≠ some (.intact a)) ∧
+    (∀ name, partAt fs name = some (.corrupt none) →
+      resolve fs name = none ∧ ¬Blocked fs name ∧ ∀ done, partAt fs name ≠ some (.intact done)) ∧
     (∀ name, Blocked fs name → readOutput fs = .error ()) ∧
     (∀ id, existingIds fs false id ↔ existingIds fs true id ∨ errorOnly fs id) ∧
     (∀ id, ¬(errorOnly fs id ∧ existingIds fs true id)) ∧
     (∀ id, readErrors fs true id ↔ existingIds fs false id ∧ ¬existingIds fs true id) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro h; constructor
-    · intro name a id hp hd
-      obtain ⟨b, hm, he⟩ := intact_done h name a hp
-      exact ⟨Or.inl ⟨name, b, hm, he ▸ hd⟩, name, a, hp, hd⟩
-    · unfold readOutput; split
-      · exact Or.inr rfl
-      next clear => exact Or.inl (congrArg Except.ok (full_eq_resume fs h clear))
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro name done id hp hd
+    exact ⟨Or.inl ⟨name, done, by simp [resolve, hp, Part.project], hd⟩, name, done, hp, hd⟩
+  · unfold readOutput; split
+    · exact Or.inr rfl
+    next clear => exact Or.inl (congrArg Except.ok (full_eq_resume fs clear))
   · intro name hp; simp [resolve, hp]
-  · intro name hp hm; simp [resolve, hp, hm, Blocked, Part.project]
+  · intro name hp; simp [resolve, hp, Blocked, Part.project]
   · intro name hp; exact ite_eq_left (show ∃ n, Blocked fs n from ⟨name, hp⟩)
   · simp [existingIds]
   · simp [existingIds, errorOnly]
   · intro id; simp [readErrors, existingIds, errorOnly]; grind
 
-/-- Checked counterexample: a well-formed but tampered manifest substitutes ID 2
-for ID 1. Neither Python reader verifies this sidecar against the part. -/
-def tampered : Disk
-  | .part 0 => some (.part (.intact { done := (· = 1) }))
-  | .manifest 0 => some (.manifest { done := (· = 2) })
-  | _ => none
-
-theorem tampered_manifest_counterexample :
-    readOutput tampered = .ok (fullIds tampered) ∧ fullIds tampered 1 ∧ ¬existingIds tampered true 1 := by
-  have clear : ¬∃ name, Blocked tampered name := by
-    rintro ⟨name, pr, hp, _⟩; cases name <;> simp [partAt, tampered] at hp
-  refine ⟨ite_eq_right clear, ⟨0, _, rfl, rfl⟩, ?_⟩
-  simp only [existingIds, Bool.true_eq_false, false_and, or_false]
-  rintro ⟨name, a, hm, hd⟩
-  cases name <;> simp [resolve, partAt, accepted, readable, tampered] at hm
-  subst a; contradiction
-
-/-! ### _PendingFlush (sink.py:790-815, 1325-1479) -/
+/-! ### _PendingFlush -/
 
 inductive Row where
   | success (id : ID)
@@ -198,7 +126,7 @@ def bad : Row → Option Diagnostic
   | _ => none
 
 /-- Frozen input after salvage/demotion. `name` is the stable (ms,seq,uuid)
-identity shared by the part, its manifest, and every numbered JSONL chunk. -/
+identity shared by the part and every numbered JSONL chunk. -/
 structure PendingFlush where
   name : Nat
   rows : List Row
@@ -207,14 +135,12 @@ structure PendingFlush where
 
 def PendingFlush.rowCount (p : PendingFlush) := p.rows.length
 
-def PendingFlush.snapshot (p : PendingFlush) : Snapshot :=
-  { done := fun id => id ∈ p.rows.filterMap good }
+def PendingFlush.done (p : PendingFlush) : IDs :=
+  fun id => id ∈ p.rows.filterMap good
 
-/-- _prepare_flush: no part or manifest in an all-error flush. -/
+/-- `_prepare_flush`: no part in an all-error flush. -/
 def payload (p : PendingFlush) : Key → Option Blob
-  | .part n => if n = p.name ∧ p.rows.filterMap good ≠ [] then some (.part (.intact p.snapshot)) else none
-  | .manifest n => if n = p.name ∧ p.rows.filterMap good ≠ [] then some (.manifest p.snapshot) else none
-  | .legacy _ => none
+  | .part n => if n = p.name ∧ p.rows.filterMap good ≠ [] then some (.part (.intact p.done)) else none
   | .jsonl n i => if n = p.name then p.chunks[i]?.map Blob.jsonl else none
 
 /-- Per-key acknowledgment flags are scoped to this pending flush, not inferred
@@ -234,8 +160,8 @@ def remaining (p : PendingFlush) (w : Publication) (k : Key) : Bool :=
   (payload p k).isSome && !(w k).written
 
 /-- Arbitrary subset of components successfully acknowledged by this call.
-The local writer attempts part, then errors, then best-effort manifest; taking
-all subsets also covers partial batches and retries in a different order. -/
+The local writer attempts part then errors; taking all subsets also covers
+partial batches and retries in a different order. -/
 def writePending (p : PendingFlush) (w : Publication) (mask : Mask) : Publication := fun k =>
   if remaining p w k && mask k then ⟨payload p k, true⟩ else w k
 
@@ -281,18 +207,16 @@ private theorem clear_after_write (p : PendingFlush) (fs : Disk)
   by_cases has : name = p.name ∧ p.rows.filterMap good ≠ []
   · simp [partAt, disk, writePending, startWrite, remaining, allKeys, payload, has] at hp
   · apply clear
-    refine ⟨name, pr, ?_, ?_⟩
-    · simpa only [partAt, disk, writePending, startWrite, remaining, allKeys, payload, has,
-        ↓reduceIte, Option.isSome_none, Bool.false_and, Bool.false_eq_true] using hp
-    · simpa only [accepted, disk, writePending, startWrite, remaining, allKeys, payload, has,
-        ↓reduceIte, Option.isSome_none, Bool.false_and, Bool.false_eq_true] using hd
+    refine ⟨name, pr, ?_, hd⟩
+    simpa only [partAt, disk, writePending, startWrite, remaining, allKeys, payload, has,
+      ↓reduceIte, Option.isSome_none, Bool.false_and, Bool.false_eq_true] using hp
 
 private theorem success_durable (p : PendingFlush) (fs : Disk) (id : ID)
     (mem : .success id ∈ p.rows) :
     fullIds (disk (writePending p (startWrite fs) allKeys)) id := by
   have hm : id ∈ p.rows.filterMap good := List.mem_filterMap.mpr ⟨_, mem, rfl⟩
   have ne : p.rows.filterMap good ≠ [] := by intro he; simp [he] at hm
-  refine ⟨p.name, p.snapshot, ?_, hm⟩
+  refine ⟨p.name, p.done, ?_, hm⟩
   simp [partAt, disk, writePending, startWrite, remaining, allKeys, payload, ne]
 
 private theorem error_durable (p : PendingFlush) (fs : Disk) (id : ID) (msg : Nat)
@@ -302,7 +226,7 @@ private theorem error_durable (p : PendingFlush) (fs : Disk) (id : ID) (msg : Na
     rw [p.encoded]; exact List.mem_filterMap.mpr ⟨_, mem, rfl⟩
   obtain ⟨chunk, hc, hm⟩ := List.mem_flatten.mp hm
   obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hc
-  refine ⟨Or.inr ⟨p.name, i, chunk, msg, ?_, hm⟩, by simp⟩
+  refine ⟨⟨p.name, i, chunk, msg, ?_, hm⟩, by simp⟩
   simp [disk, writePending, startWrite, remaining, allKeys, payload, hi]
 
 /-- Any finite sequence of partially successful calls followed by a successful

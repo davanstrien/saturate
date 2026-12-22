@@ -21,7 +21,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
 from typing import Any, NoReturn, cast
 
-from saturate.sink import ParquetSink, Resumable, sink_hooks
+from saturate.sink import Resumable, _read_existing_id_sets, sink_hooks
 from saturate.stats import Stats
 
 BYTE_FORMATS = ("B", "b", "c")  # memoryview formats whose items are single bytes
@@ -166,13 +166,17 @@ def skip_done(
     output-dir string/PathLike[str] (resolved via the CONTRACT ParquetSink). Counts land on
     `stats` when given (rows_total / rows_done_prior / rows_errored_prior / rows_deduped);
     rows_errored_prior counts the skipped rows whose only record is an error."""
+    error_only: set[str] = set()
     if not hasattr(done, "existing_ids") and isinstance(done, (str, os.PathLike)):
         path = os.fspath(done)
         if not isinstance(path, str):
             raise TypeError(f"skip_done() expects a str path, not {type(path).__name__}")
-        done = ParquetSink(path, create=False)  # a resume check reads; never creates output
-    error_only: set[str] = set()
-    if hasattr(done, "existing_ids"):  # a sink, or anything else that can say what it holds
+        done_ids, error_only_ids = _read_existing_id_sets(path)
+        if not retry_errors:
+            done_ids |= error_only_ids
+            error_only = error_only_ids
+        done = done_ids
+    elif hasattr(done, "existing_ids"):  # a sink, or anything else that can say what it holds
         sink = cast(Resumable, done)
         done = sink.existing_ids(retry_errors=retry_errors)
         error_only = sink_hooks(sink).error_only_ids() if not retry_errors else set()

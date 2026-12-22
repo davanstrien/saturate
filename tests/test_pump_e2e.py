@@ -156,8 +156,7 @@ def test_pump_happy_path(stub, tmp_path):
 
     parts = sorted(p.name for p in tmp_path.glob("part-*.parquet"))
     assert parts
-    manifests = (tmp_path / "__saturate" / "manifest").glob("ids-part-*.parquet")
-    assert sorted(p.name[4:] for p in manifests) == parts
+    assert not (tmp_path / "__saturate" / "manifest").exists()
     assert (tmp_path / "__saturate" / "completions" / "shard-0.done").read_bytes() == b"done"
     written = json.loads((tmp_path / "__saturate" / "completions" / "stats-0.json").read_text())
     assert written["rows_processed"] == 200 and (written["rank"], written["world"]) == (0, 1)

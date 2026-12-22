@@ -8,9 +8,9 @@ re-processing it is safe. Any object satisfying `existing_ids/append/flush`
 (periodically from a worker thread, once more at exit): implement it as a whole-file
 rewrite, never an append, and keep it independent of the append/flush state.
 
-ParquetSink — the full storage CONTRACT (success-only parts + [id] manifest sidecar
-+ authoritative JSONL error sidecar + healing). FileSink lives in saturate.file_sink
-and is re-exported here for compatibility.
+ParquetSink — the full storage CONTRACT (success-only parts + authoritative JSONL
+error sidecar + healing). FileSink lives in saturate.file_sink and is re-exported
+here for compatibility.
 """
 
 from __future__ import annotations
@@ -71,8 +71,7 @@ log = logging.getLogger(__name__)
 # with "__": datasets' loader and pyarrow's dataset reader both skip such paths, so
 # load_dataset(out) and pq.read_table(out) see the success parts alone (CONTRACT §1).
 SIDECAR_DIR = "__saturate"
-MANIFEST_DIR = f"{SIDECAR_DIR}/manifest"
-OLD_MANIFEST_DIR = "_manifest"  # outputs written before 0.3: read on resume, never written
+_LEGACY_MANIFEST_DIR = "_manifest"  # pre-0.5.0 layout: detected loudly, never read or written
 ERRORS_DIR = f"{SIDECAR_DIR}/errors"
 COMPLETIONS_DIR = f"{SIDECAR_DIR}/completions"
 TELEMETRY_DIR = f"{SIDECAR_DIR}/telemetry"
@@ -115,7 +114,15 @@ class _CorruptErrorFile(ValueError):
     """Raised strictly for malformed JSONL bytes, schema violations, or framing mismatches."""
 
 
-_SOURCE_TS_RE = re.compile(r"^(?:part|err)-(\d+)-(\d+)-")
+class _LegacyLayoutError(ValueError):
+    """Raised on legacy pre-0.5.0 layouts (`_manifest/` or inline `error` column in parts)."""
+
+
+_LEGACY_ERROR_COL_MSG = (
+    "part contains a legacy pre-0.5.0 'error' column; "
+    "finish or read it with saturate 0.4.x, or write 0.5.0 output to a new directory"
+)
+_ERR_TS_RE = re.compile(r"^err-(\d+)-(\d+)-")
 
 
 Shard = tuple[int, int]  # (rank, world): this run's shard of a fan-out
@@ -499,26 +506,50 @@ def _read_table(f, columns: list[str] | None = None) -> pa.Table:
     return table
 
 
-def _validate_part_table(table: pa.Table) -> bool:
-    """Validate required columns of a full Parquet part table; return True if legacy `error` col exists."""
+def _is_local_fs(fs) -> bool:
+    proto = getattr(fs, "protocol", ())  # fsspec: a str or a tuple of aliases — match exactly
+    protos = set(proto) if isinstance(proto, (tuple, list)) else {proto}
+    return "file" in protos
+
+
+def _open_part_read(fs, path: str, *, local: bool):
+    """Open a Parquet part for footer + `id`-column reads, disabling read-ahead buffering on
+    remote stores so only the needed byte ranges are fetched."""
+    if local:
+        return fs.open(path, "rb")
+    try:
+        return fs.open(path, "rb", cache_type="none")
+    except TypeError as e:
+        if "cache_type" not in str(e) and "unexpected keyword" not in str(e):
+            raise
+        return fs.open(path, "rb")
+
+
+def _check_no_legacy_layout(fs, root: str) -> None:
+    """Fail loudly on pre-0.5.0 `_manifest/` layouts."""
+    if _glob_or_empty(fs, f"{root}/{_LEGACY_MANIFEST_DIR}/*") or (
+        _is_local_fs(fs) and os.path.exists(f"{root}/{_LEGACY_MANIFEST_DIR}")
+    ):
+        raise _LegacyLayoutError(
+            f"{root!r} contains a legacy pre-0.5.0 '_manifest/' directory; "
+            "use saturate 0.4.x to read/finish it or write 0.5.0 output to a new directory"
+        )
+
+
+def _validate_part_table(table: pa.Table) -> None:
+    """Validate required columns of a full Parquet part table; reject legacy `error` columns."""
     names = table.column_names
     if "id" not in names:
         raise pa.ArrowInvalid("missing required 'id' column")
     id_type = table.schema.field("id").type
     if not _is_string_type(id_type):
         raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
-    has_error = "error" in names
-    if has_error:
-        err_type = table.schema.field("error").type
-        if not (_is_string_type(err_type) or pa.types.is_null(err_type)):
-            raise pa.ArrowInvalid(f"legacy 'error' column must be string or null, got {err_type}")
-    return has_error
+    if "error" in names:
+        raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
 
 
-def _read_done_and_errors_from_pf(
-    pf: pq.ParquetFile, *, manifest: bool = False, errors_only: bool = False
-) -> tuple[set[str], list[tuple[str, str]]]:
-    """Read `(done_ids, legacy_error_pairs)` synchronously from an open `ParquetFile`."""
+def _read_part_ids_from_pf(pf: pq.ParquetFile) -> set[str]:
+    """Read validated `id` values synchronously from an open `ParquetFile`."""
     schema = pf.schema_arrow
     names = schema.names
     if len(set(names)) != len(names):
@@ -528,56 +559,22 @@ def _read_done_and_errors_from_pf(
     id_type = schema.field("id").type
     if not _is_string_type(id_type):
         raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
-    has_error = "error" in names
-    if manifest:
-        allowed = {"id", "error"} if has_error else {"id"}
-        if set(names) != allowed:
-            raise pa.ArrowInvalid(f"unexpected manifest columns {names}")
-    cols = ["id", "error"] if has_error else ["id"]
-    table = pf.read(columns=cols, use_threads=False)
-    if table.column_names != cols:
-        raise pa.ArrowInvalid(f"expected columns {cols}, got {table.column_names}")
+    if "error" in names:
+        raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
+    table = pf.read(columns=["id"], use_threads=False)
+    if table.column_names != ["id"]:
+        raise pa.ArrowInvalid(f"expected columns ['id'], got {table.column_names}")
     done: set[str] = set()
-    errors: list[tuple[str, str]] = []
-    if not has_error:
-        for id_ in table["id"].to_pylist():
-            if not isinstance(id_, str) or not id_:
-                raise pa.ArrowInvalid(f"invalid id value {id_!r}")
-            if not errors_only:
-                done.add(id_)
-        return done, errors
-    err_type = table.schema.field("error").type
-    if not (_is_string_type(err_type) or pa.types.is_null(err_type)):
-        raise pa.ArrowInvalid(f"legacy 'error' column must be string or null, got {err_type}")
-    for id_, err in zip(table["id"].to_pylist(), table["error"].to_pylist(), strict=True):
+    for id_ in table["id"].to_pylist():
         if not isinstance(id_, str) or not id_:
             raise pa.ArrowInvalid(f"invalid id value {id_!r}")
-        if err is not None:
-            if not isinstance(err, str):
-                raise pa.ArrowInvalid(f"invalid error value {err!r}")
-            errors.append((id_, err))
-        elif not errors_only:
-            done.add(id_)
-    return done, errors
+        done.add(id_)
+    return done
 
 
-def _read_done_and_errors_from_file(
-    f, *, manifest: bool = False, errors_only: bool = False
-) -> tuple[set[str], list[tuple[str, str]]]:
-    """Read `(done_ids, legacy_error_pairs)` synchronously from a 0.5+ `[id]` or legacy
-    `[id, error]` Parquet manifest or part file. Validates ID projections on manifests even when
-    `errors_only=True` (without retaining the `done` set in memory) so corrupt manifests always
-    fall back to the underlying part consistently with resume."""
-    return _read_done_and_errors_from_pf(
-        pq.ParquetFile(f, pre_buffer=False), manifest=manifest, errors_only=errors_only
-    )
-
-
-def _read_id_error_from_file(f, *, manifest: bool = False) -> tuple[set[str], set[str]]:
-    """Read `(done_ids, failed_ids)` synchronously from a 0.5+ `[id]` or legacy `[id, error]`
-    Parquet manifest or part file."""
-    done, errors = _read_done_and_errors_from_file(f, manifest=manifest)
-    return done, {id_ for id_, _ in errors}
+def _read_part_ids_from_file(f) -> set[str]:
+    """Read validated `id` values synchronously from a `part-*.parquet` file handle."""
+    return _read_part_ids_from_pf(pq.ParquetFile(f, pre_buffer=False))
 
 
 def _read_file_with_retry(
@@ -589,17 +586,20 @@ def _read_file_with_retry(
     attempts: int = 3,
     propagate_io: bool = True,
     log_prefix: str = "",
+    open_fn: Callable[[str], Any] | None = None,
 ):
     """Open `path` and run `reader(file)`. Demonstrably corrupt bytes (`corrupt_errors`) warn
-    and return None immediately. Transient operational errors retry up to `attempts`; when
-    exhausted (or non-retryable like PermissionError), either raise (`propagate_io=True` for
-    authoritative files) or warn and return None (`propagate_io=False` for manifest fallback)."""
+    and return None immediately. Legacy layout errors and resource errors always propagate.
+    Transient operational errors retry up to `attempts`; when exhausted (or non-retryable like
+    PermissionError), either raise (`propagate_io=True` for authoritative files) or warn and
+    return None (`propagate_io=False` for best-effort schema seeding)."""
     prefix = f"{log_prefix}: " if log_prefix else ""
+    opener = (lambda p: fs.open(p, "rb")) if open_fn is None else open_fn
     for i in range(attempts):
         try:
-            with fs.open(path, "rb") as f:
+            with opener(path) as f:
                 return reader(f)
-        except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled):
+        except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled, _LegacyLayoutError):
             raise
         except corrupt_errors as e:
             log.warning(f"{prefix}skipping unreadable {path}: {e}")
@@ -614,93 +614,13 @@ def _read_file_with_retry(
     return None
 
 
-def _group_manifests_by_part(
-    fs,
-    root: str,
-    part_names: set[str],
-    *,
-    warn_orphans: bool = False,
-    log_many: bool = False,
-) -> dict[str, list[str]]:
-    """Map each existing part basename to its matching current/legacy manifest path(s)."""
-    raw = sorted(
-        _glob_or_empty(fs, f"{root}/{MANIFEST_DIR}/ids-*.parquet")
-        + _glob_or_empty(fs, f"{root}/{OLD_MANIFEST_DIR}/ids-*.parquet")
-    )
-    by_part: dict[str, list[str]] = {}
-    orphans = 0
-    kept = 0
-    for m in raw:
-        pname = m.rsplit("/", 1)[-1][4:]
-        if pname not in part_names:
-            orphans += 1
-            continue
-        by_part.setdefault(pname, []).append(m)
-        kept += 1
-    if warn_orphans and orphans:
-        log.warning(f"resume: ignoring {orphans} orphan manifest(s) with no matching part")
-    if log_many and kept > 1000:
-        log.info(
-            f"resume: reading {kept} manifest files "
-            "(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
-        )
-    return by_part
-
-
-def _resolve_part_done_and_errors(
-    fs,
-    part_path: str,
-    manifest_paths: list[str],
-    *,
-    errors_only: bool = False,
-    attempts: int = 3,
-    log_prefix: str = "resume",
-) -> tuple[set[str], list[tuple[str, str]]] | None:
-    """Resolve `(done_ids, legacy_errors)` for one part via its manifest(s), falling back to the
-    authoritative part if manifests are missing, unreadable, or conflicting across layouts."""
-    full_check = len(manifest_paths) > 1 or not errors_only
-    if manifest_paths:
-        readable: list[tuple[set[str], list[tuple[str, str]]]] = []
-        for mpath in manifest_paths:
-            got = _read_file_with_retry(
-                fs,
-                mpath,
-                lambda f: _read_done_and_errors_from_file(f, manifest=True, errors_only=not full_check),
-                _PARQUET_CORRUPT_ERRORS,
-                attempts=attempts,
-                propagate_io=False,
-                log_prefix=log_prefix,
-            )
-            if got is not None:
-                readable.append(got)
-        if len(readable) == 1:
-            done, errs = readable[0]
-            return (set(), errs) if errors_only else (done, errs)
-        if len(readable) > 1:
-            first_done, first_errs = readable[0]
-            if all(d == first_done and e == first_errs for d, e in readable[1:]):
-                return (set(), first_errs) if errors_only else (first_done, first_errs)
-            log.warning(
-                f"{log_prefix}: conflicting duplicate manifests for {part_path}; falling back to part"
-            )
-    return _read_file_with_retry(
-        fs,
-        part_path,
-        lambda f: _read_done_and_errors_from_file(f, manifest=False, errors_only=errors_only),
-        _PARQUET_CORRUPT_ERRORS,
-        attempts=attempts,
-        propagate_io=True,
-        log_prefix=log_prefix,
-    )
-
-
-def _error_source_key(kind: str, path: str) -> tuple[int, int, int, int, str]:
-    """Chronological sort key across legacy `part-*.parquet` and `err-*.jsonl` files."""
+def _error_file_key(path: str) -> tuple[int, int, int, str]:
+    """Chronological sort key for `err-*.jsonl` sidecar files."""
     base = path.rsplit("/", 1)[-1]
-    match = _SOURCE_TS_RE.match(base)
+    match = _ERR_TS_RE.match(base)
     if match is not None:
-        return (0, int(match.group(1)), int(match.group(2)), 0 if kind == "part" else 1, base)
-    return (-1 if kind == "part" else 1, 0, 0, 0 if kind == "part" else 1, base)
+        return (0, int(match.group(1)), int(match.group(2)), base)
+    return (1, 0, 0, base)
 
 
 def _open_error_stream(raw_file, path: str):
@@ -804,13 +724,10 @@ class _PendingFlush:
     row_count: int
     part_name: str | None
     part_bytes: bytes | None
-    manifest_name: str | None
-    manifest_bytes: bytes | None
     error_chunks: list[_ErrorChunk]
     pinned_schema: pa.Schema | None
     label: str
     part_written: bool = False
-    manifest_written: bool = False
 
 
 def _encode_error_chunks(
@@ -861,8 +778,8 @@ def error_row(id_, exc: BaseException) -> dict:
 
 
 class ParquetSink:
-    """Append success-only Parquet parts, `[id]` manifests, and JSONL error sidecars to a local
-    directory or fsspec URI.
+    """Append success-only Parquet parts and JSONL error sidecars to a local directory or
+    fsspec URI.
 
     This is pump()'s default sink for paths and URIs. `part-*.parquet` stores successes only
     (`id` + user fields, no `error` column); failures are written to
@@ -905,7 +822,7 @@ class ParquetSink:
         self.fs, self.root = fsspec.url_to_fs(os.fspath(out_uri))
         proto = getattr(self.fs, "protocol", ())  # fsspec: a str or a tuple of aliases — match exactly
         protos = set(proto) if isinstance(proto, (tuple, list)) else {proto}
-        local = "file" in protos
+        local = _is_local_fs(self.fs)
         self._local = local
         self._hf_fs = False
         if "hf" in protos:
@@ -980,76 +897,24 @@ class ParquetSink:
             _PARQUET_CORRUPT_ERRORS,
             attempts=attempts,
             propagate_io=propagate_io,
+            open_fn=lambda p: _open_part_read(self.fs, p, local=self._local),
         )
-
-    def _read_error_file_ids(self, path: str) -> set[str] | None:
-        """Failed IDs from one JSONL error sidecar, streaming and discarding diagnostic text."""
-        return _read_file_with_retry(
-            self.fs,
-            path,
-            lambda f: _parse_error_stream_ids(f, path),
-            (_CorruptErrorFile,),
-            propagate_io=True,
-        )
-
-    def _map_reads(self, paths: list[str], fn: Callable[[str], _T]) -> Iterator[tuple[str, _T]]:
-        """Yield `(path, result)` across `paths` using bounded thread parallelism when configured."""
-        yield from _parallel_map(paths, fn, workers=self.read_workers)
-
-    def _scan_parts_and_manifests(self, parts: list[str]) -> tuple[set[str], set[str], list[str]]:
-        """Manifest-first scan of `parts`: returns `(done_ids, legacy_failed_ids, valid_parts)`."""
-        part_names = {p.rsplit("/", 1)[-1] for p in parts}
-        by_part = _group_manifests_by_part(self.fs, self.root, part_names, warn_orphans=True, log_many=True)
-        done: set[str] = set()
-        failed: set[str] = set()
-        valid_parts: list[str] = []
-        for path, got in self._map_reads(
-            parts,
-            lambda p: _resolve_part_done_and_errors(
-                self.fs, p, by_part.get(p.rsplit("/", 1)[-1], []), log_prefix="resume"
-            ),
-        ):
-            if got is not None:
-                valid_parts.append(path)
-                d, errs = got
-                done |= d
-                for id_, _ in errs:
-                    failed.add(id_)
-        return done, failed, valid_parts
 
     def existing_ids(self, retry_errors: bool = False) -> set[str]:
-        """Manifest-first, exact: scans `[id]` (and legacy `[id, error]`) manifests, falls back
-        to individual parts lacking a readable manifest (or with conflicting duplicate manifests),
-        ignores orphan manifests, and reads `__saturate/errors/err-*.jsonl` independently
-        (including when there are zero Parquet parts). Corrupt uncovered parts and corrupt JSONL
-        files are warned and skipped; exhausted operational I/O failures on authoritative files
-        raise instead of silently forgetting durable records. Returns all recorded ids, or just
-        successful ids with `retry_errors=True`. Either way, `error_only_ids` holds the ids with
-        errors but no success."""
-        try:
-            parts = _list_parts(self.fs, self.root)
-        except FileNotFoundError:  # an output that does not exist yet (a repo never created)
-            self._parts = []
-            self.error_only_ids = set()
-            return set()
-        done, failed, valid_parts = self._scan_parts_and_manifests(parts)
+        """Exact resume scan: reads `id` projections directly from `part-*.parquet` and reads
+        `__saturate/errors/err-*.jsonl` independently (including when there are zero Parquet
+        parts). Corrupt parts and corrupt JSONL files are warned and skipped; exhausted
+        operational I/O failures and legacy pre-0.5 layouts raise. Returns all recorded ids,
+        or just successful ids with `retry_errors=True`. Either way, `error_only_ids` holds
+        the ids with errors but no success."""
+        done, error_only, valid_parts = _scan_existing(
+            self.fs, self.root, local=self._local, read_workers=self.read_workers
+        )
         self._parts = valid_parts  # exclude corrupt parts rejected during resume from schema seeding
-        error_files = _list_error_files(self.fs, self.root)
-        if len(error_files) > 1000:
-            log.info(
-                f"resume: reading {len(error_files)} error files "
-                "(fewer, larger flushes: raise flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
-            )
-        for _path, err_ids in self._map_reads(error_files, self._read_error_file_ids):
-            if err_ids is not None:
-                failed |= err_ids
-
         if self._declared is None and not self._seeded:
             self._seed_schema()  # now, before any request is in flight, not at the first probe
-        self.error_only_ids = failed - done  # skipped unless retry_errors: resume says how many
-        if not retry_errors:
-            done |= self.error_only_ids
-        return done
+        self.error_only_ids = error_only  # skipped unless retry_errors: resume says how many
+        return done if retry_errors else done | error_only
 
     def _pin(self, schema: pa.Schema) -> pa.Schema:
         """Pins the typed part of `schema` (`without_untyped`): an untyped column or nested field
@@ -1065,7 +930,7 @@ class ParquetSink:
 
     @staticmethod
     def _validate_seed_schema(schema: pa.Schema) -> pa.Schema:
-        """Validate required footer columns before seeding a dynamic pin; strip legacy `error`."""
+        """Validate required footer columns before seeding a dynamic pin; reject legacy `error`."""
         names = schema.names
         if len(set(names)) != len(names):
             raise pa.ArrowInvalid("duplicate column names in Parquet part")
@@ -1075,10 +940,7 @@ class ParquetSink:
         if not _is_string_type(id_type):
             raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
         if "error" in names:
-            err_type = schema.field("error").type
-            if not (_is_string_type(err_type) or pa.types.is_null(err_type)):
-                raise pa.ArrowInvalid(f"legacy 'error' column must be string or null, got {err_type}")
-            schema = schema.remove(schema.get_field_index("error"))
+            raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
         return schema
 
     def _seed_schema(self) -> None:
@@ -1086,29 +948,31 @@ class ParquetSink:
         the newest valid existing part, so a resumed run keeps the on-disk types. When
         `existing_ids()` has not already validated the part listing, validate the candidate
         part's ID projection on the same open handle so malformed parts never poison the pin."""
-        self._seeded = True
         validate_ids = self._parts is None
         try:
             parts = self._parts if self._parts is not None else _list_parts(self.fs, self.root)
         except Exception as e:
             log.warning(f"could not list existing parts, starting unpinned: {e}")
+            self._seeded = True
             return
 
         def _read_seed(f) -> pa.Schema:
             pf = pq.ParquetFile(f, pre_buffer=False)
             schema = self._validate_seed_schema(pf.schema_arrow.remove_metadata())
             if validate_ids:
-                _read_done_and_errors_from_pf(pf, manifest=False, errors_only=True)
+                _read_part_ids_from_pf(pf)
             return schema
 
         for path in reversed(parts):  # newest first; a crash-truncated or malformed part is skipped
             schema = self._read_parquet(path, _read_seed)
             if schema is not None:
                 self._pin(schema)
+                self._seeded = True
                 return
             log.warning(f"could not read the schema of {path}, trying an older part")
         if parts:
             log.warning("no existing part has a readable schema, starting unpinned")
+        self._seeded = True
 
     def _effective_pinned(self) -> dict[str, pa.DataType]:
         """Active column pins, including an already-serialized `_pending` flush's schema so rows
@@ -1398,15 +1262,11 @@ class ParquetSink:
 
         part_name: str | None = None
         part_bytes: bytes | None = None
-        manifest_name: str | None = None
-        manifest_bytes: bytes | None = None
         if table is not None and len(table) > 0:
             if "error" in table.column_names or table.column_names.count("id") != 1:
                 raise ValueError(f"invalid success table columns: {table.column_names}")
             part_name = f"part-{ms}-{seq:06d}-{uid}.parquet"
             part_bytes = _parquet_bytes(table)
-            manifest_name = f"ids-{part_name}"
-            manifest_bytes = _parquet_bytes(table.select(["id"]).replace_schema_metadata())
 
         errors_by_idx.sort(key=lambda item: item[0])
         errors = [(rid, err_msg) for _, rid, err_msg in errors_by_idx]
@@ -1416,8 +1276,6 @@ class ParquetSink:
             row_count=len(self._buf),
             part_name=part_name,
             part_bytes=part_bytes,
-            manifest_name=manifest_name,
-            manifest_bytes=manifest_bytes,
             error_chunks=error_chunks,
             pinned_schema=pinned_schema,
             label=label,
@@ -1463,14 +1321,6 @@ class ParquetSink:
                         # Error files are authoritative: never downgrade write failures to warnings.
                         self._write(f"{self.root}/{ERRORS_DIR}/{chunk.name}", chunk.data)
                         chunk.written = True
-            if pending.manifest_name is not None and not pending.manifest_written:
-                assert pending.manifest_bytes is not None
-                try:  # manifest last: a crash before it leaves an uncovered part -> scanned on resume
-                    self.fs.makedirs(f"{self.root}/{MANIFEST_DIR}", exist_ok=True)
-                    self._write(f"{self.root}/{MANIFEST_DIR}/{pending.manifest_name}", pending.manifest_bytes)
-                    pending.manifest_written = True
-                except Exception as e:
-                    log.warning(f"manifest write failed (non-fatal, part covered by scan fallback): {e}")
         finally:
             if self._hf_fs:
                 try:
@@ -1491,12 +1341,10 @@ class ParquetSink:
         return parts[0], f"{parts[1]}/{parts[2]}", "/".join(parts[3:])
 
     def _invalidate_hf_cache(self, pending: _PendingFlush) -> None:
-        """Drop cached directory listings for this output's part, manifest, and error paths via
+        """Drop cached directory listings for this output's part and error paths via
         the public fsspec API without clearing unrelated Hub inputs on the shared HfFileSystem."""
         paths: list[str] = []
-        if pending.manifest_name is not None:
-            paths.append(f"{self.root}/{MANIFEST_DIR}/{pending.manifest_name}")
-        elif pending.part_name is not None:
+        if pending.part_name is not None:
             paths.append(f"{self.root}/{pending.part_name}")
         for chunk in pending.error_chunks:
             paths.append(f"{self.root}/{ERRORS_DIR}/{chunk.name}")
@@ -1510,7 +1358,7 @@ class ParquetSink:
     def _write_hf_flush(
         self, target: tuple[str, str, str], pending: _PendingFlush, attempts: int = 4
     ) -> None:
-        """Land part + manifest + error chunks in one Hub call: `batch_bucket_files` for buckets
+        """Land part + error chunks in one Hub call: `batch_bucket_files` for buckets
         and `create_commit` for dataset repos (one commit instead of many)."""
         from huggingface_hub import CommitOperationAdd, HfApi
 
@@ -1521,7 +1369,6 @@ class ParquetSink:
             return f"{prefix}/{rel}" if prefix else rel
 
         items: list[tuple[str | Path | bytes, str]] = []
-        man_keys: list[str] = []
         err_keys: list[str] = []
         part_keys: list[str] = []
         if pending.part_name is not None and not pending.part_written:
@@ -1529,17 +1376,12 @@ class ParquetSink:
             part_key = _repo_key(pending.part_name)
             items.append((pending.part_bytes, part_key))
             part_keys.append(part_key)
-        if pending.manifest_name is not None and not pending.manifest_written:
-            assert pending.manifest_bytes is not None
-            man_key = _repo_key(f"{MANIFEST_DIR}/{pending.manifest_name}")
-            items.append((pending.manifest_bytes, man_key))
-            man_keys.append(man_key)
         for chunk in pending.error_chunks:
             if not chunk.written:
                 err_key = _repo_key(f"{ERRORS_DIR}/{chunk.name}")
                 items.append((chunk.data, err_key))
                 err_keys.append(err_key)
-        delete_keys = [*man_keys, *err_keys, *part_keys]
+        delete_keys = [*err_keys, *part_keys]
 
         if not items:
             try:
@@ -1570,7 +1412,6 @@ class ParquetSink:
                 # succeed, and reset acknowledgement flags so a subsequent retry uploads all keys.
                 if not uploaded:
                     pending.part_written = False
-                    pending.manifest_written = False
                     for chunk in pending.error_chunks:
                         chunk.written = False
                     try:
@@ -1586,7 +1427,6 @@ class ParquetSink:
                 raise
             # Upload succeeded and is durable: acknowledge first, then invalidate cache best-effort.
             pending.part_written = pending.part_name is not None
-            pending.manifest_written = pending.manifest_name is not None
             for chunk in pending.error_chunks:
                 chunk.written = True
             try:
@@ -1641,15 +1481,6 @@ class ParquetSink:
         if pending.part_name is not None and not pending.part_written:
             if _repo_key(pending.part_name) not in ignored_keys:
                 pending.part_written = True
-        if pending.manifest_name is not None and not pending.manifest_written:
-            man_key = _repo_key(f"{MANIFEST_DIR}/{pending.manifest_name}")
-            if man_key not in ignored_keys:
-                pending.manifest_written = True
-            else:
-                log.warning(
-                    f"manifest {man_key!r} was ignored by {repo_id}'s .gitignore; "
-                    "resuming will fall back to scanning parts"
-                )
         for chunk in pending.error_chunks:
             if not chunk.written:
                 if _repo_key(f"{ERRORS_DIR}/{chunk.name}") not in ignored_keys:
@@ -1868,34 +1699,99 @@ if not TYPE_CHECKING:
         raise AttributeError(f"module 'saturate.sink' has no attribute {name!r}")
 
 
-def _part_durability_reason(fs, root: str, part_path: str) -> str | None:
-    """Called only when full reading/decoding of `part_path` failed with a decode error.
-    Returns a reason string if resume considers `part_path` durable (a matching consistent
-    current/legacy manifest is readable, or the part's own ID projection is readable), or None
-    when the part is demonstrably corrupt and uncovered. Conflicting duplicate manifests fall
-    through to the part projection check just like resume. Ambiguous I/O errors propagate."""
-    part_name = part_path.rsplit("/", 1)[-1]
-    readable_manifests: list[tuple[str, set[str], list[tuple[str, str]]]] = []
-    for man_dir in (MANIFEST_DIR, OLD_MANIFEST_DIR):
-        man_path = f"{root}/{man_dir}/ids-{part_name}"
-        try:
-            with fs.open(man_path, "rb") as mf:
-                done, errs = _read_done_and_errors_from_file(mf, manifest=True)
-            readable_manifests.append((man_path, done, errs))
-        except FileNotFoundError:
-            continue
-        except _PARQUET_CORRUPT_ERRORS:
-            continue
-    if len(readable_manifests) == 1:
-        return f"covered by readable manifest {readable_manifests[0][0]}"
-    if len(readable_manifests) > 1:
-        _, first_done, first_errs = readable_manifests[0]
-        if all(d == first_done and e == first_errs for _, d, e in readable_manifests[1:]):
-            return f"covered by readable manifest {readable_manifests[0][0]}"
+def _scan_existing(
+    fs,
+    root: str,
+    *,
+    local: bool,
+    read_workers: int = 16,
+) -> tuple[set[str], set[str], list[str]]:
+    """Scan `part-*.parquet` directly (footer + `id` column only) and `__saturate/errors/err-*.jsonl`.
+    Returns `(done_ids, error_only_ids, valid_parts)`. Missing `root` returns empty sets."""
     try:
-        with fs.open(part_path, "rb") as pf:
-            _read_id_error_from_file(pf, manifest=False)
+        parts = _list_parts(fs, root)
+    except FileNotFoundError:
+        return set(), set(), []
+    _check_no_legacy_layout(fs, root)
+    if len(parts) > 1000:
+        log.info(
+            f"resume: reading {len(parts)} part files "
+            "(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
+        )
+
+    def _open_part(path: str):
+        return _open_part_read(fs, path, local=local)
+
+    done: set[str] = set()
+    valid_parts: list[str] = []
+    for path, part_ids in _parallel_map(
+        parts,
+        lambda p: _read_file_with_retry(
+            fs,
+            p,
+            _read_part_ids_from_file,
+            _PARQUET_CORRUPT_ERRORS,
+            propagate_io=True,
+            log_prefix="resume",
+            open_fn=_open_part,
+        ),
+        workers=read_workers,
+    ):
+        if part_ids is not None:
+            valid_parts.append(path)
+            done |= part_ids
+
+    error_files = _list_error_files(fs, root)
+    if len(error_files) > 1000:
+        log.info(
+            f"resume: reading {len(error_files)} error files "
+            "(fewer, larger flushes: raise flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
+        )
+    failed: set[str] = set()
+    for _path, err_ids in _parallel_map(
+        error_files,
+        lambda p: _read_file_with_retry(
+            fs,
+            p,
+            lambda f: _parse_error_stream_ids(f, p),
+            (_CorruptErrorFile,),
+            propagate_io=True,
+            log_prefix="resume",
+        ),
+        workers=read_workers,
+    ):
+        if err_ids is not None:
+            failed |= err_ids
+
+    return done, failed - done, valid_parts
+
+
+def _read_existing_id_sets(out_uri: str | Path, *, read_workers: int = 16) -> tuple[set[str], set[str]]:
+    """Return `(done_ids, error_only_ids)` for a Parquet output directory without creating it."""
+    import fsspec
+
+    fs, root = fsspec.url_to_fs(os.fspath(out_uri))
+    done, error_only, _ = _scan_existing(fs, root, local=_is_local_fs(fs), read_workers=read_workers)
+    return done, error_only
+
+
+def read_existing_ids(out_uri: str | Path, *, retry_errors: bool = False, read_workers: int = 16) -> set[str]:
+    """Return the ids a resume skips in a Parquet output directory, without creating it."""
+    done, error_only = _read_existing_id_sets(out_uri, read_workers=read_workers)
+    return done if retry_errors else done | error_only
+
+
+def _part_durability_reason(fs, part_path: str, *, local: bool) -> str | None:
+    """Called only when full reading/decoding of `part_path` failed with a decode error.
+    Returns a reason string if resume considers `part_path` durable (the part's own ID
+    projection is readable), or None when the part is demonstrably corrupt. Legacy layout
+    errors and ambiguous I/O errors propagate."""
+    try:
+        with _open_part_read(fs, part_path, local=local) as pf:
+            _read_part_ids_from_file(pf)
         return "part id projection is readable by resume"
+    except _LegacyLayoutError:
+        raise
     except _PARQUET_CORRUPT_ERRORS:
         return None
 
@@ -1903,43 +1799,41 @@ def _part_durability_reason(fs, root: str, part_path: str) -> str | None:
 def read_output(out_uri: str | Path) -> Iterator[tuple[str, dict[str, Any]]]:
     """Read successful rows from a saturate output dir as `(id, row)` pairs.
 
-    Reads 0.5+ success-only `part-*.parquet` files and legacy 0.4 inline-error parts alike
-    (for legacy parts, `error IS NULL` wins and error-only IDs are skipped; last success in
-    part-file order wins for each ID). Holds every successful `id -> record` in memory before
-    yielding (~1M-row comfort).
+    Last success in part-file order wins for each ID. Holds every successful `id -> record`
+    in memory before yielding (~1M-row comfort).
 
-    No-split-brain guarantee: demonstrably corrupt, uncovered parts are logged and skipped
-    (matching resume), but any part that resume can establish as durable — via a readable
-    matching manifest or readable ID projection — raises `RuntimeError` with the part path,
-    PyArrow version, and cause instead of silently dropping rows. Ambiguous I/O failures also
-    raise."""
+    No-split-brain guarantee: demonstrably corrupt parts are logged and skipped (matching
+    resume), while any part whose `id` projection is readable by resume raises `RuntimeError`
+    with the part path, PyArrow version, and cause instead of silently dropping rows. Legacy
+    pre-0.5 layouts (`_manifest/` or parts with an `error` column) raise `ValueError`.
+    Ambiguous I/O failures also raise."""
     import fsspec
 
     fs, root = fsspec.url_to_fs(os.fspath(out_uri))
+    local = _is_local_fs(fs)
     try:
         parts = _list_parts(fs, root)
     except FileNotFoundError:
         return
+    _check_no_legacy_layout(fs, root)
     best: dict[str, dict[str, Any]] = {}
     for path in parts:
         try:
             with fs.open(path, "rb") as f:
                 table = _read_table(f)
-                has_error = _validate_part_table(table)
+                _validate_part_table(table)
                 rows = table.to_pylist()
             part_best: dict[str, dict[str, Any]] = {}
             for rec in rows:
                 id_ = rec.get("id")
                 if not isinstance(id_, str) or not id_:
                     raise pa.ArrowInvalid(f"invalid id value {id_!r}")
-                if has_error and rec.get("error") is not None:
-                    if not isinstance(rec["error"], str):
-                        raise pa.ArrowInvalid(f"invalid error value {rec['error']!r}")
-                    continue
                 part_best[id_] = rec
             best.update(part_best)
+        except _LegacyLayoutError:
+            raise
         except _DECODE_ERRORS as exc:
-            durable_reason = _part_durability_reason(fs, root, path)
+            durable_reason = _part_durability_reason(fs, path, local=local)
             if durable_reason is not None:
                 raise RuntimeError(
                     f"read_output: cannot decode durable part {path} ({durable_reason}; "
@@ -1949,7 +1843,7 @@ def read_output(out_uri: str | Path) -> Iterator[tuple[str, dict[str, Any]]]:
             log.warning(f"read_output: skipping unreadable {path}: {exc}")
             continue
     for id_, rec in best.items():
-        yield id_, {k: v for k, v in rec.items() if k not in ("id", "error")}
+        yield id_, {k: v for k, v in rec.items() if k != "id"}
 
 
 _T = TypeVar("_T")
@@ -1988,9 +1882,7 @@ def _parallel_map(
 def read_errors(out_uri: str | Path, *, unresolved_only: bool = True) -> Iterator[tuple[str, str]]:
     """Read failure diagnostics from a saturate output dir as `(id, error)` pairs.
 
-    Reads both 0.5+ `__saturate/errors/err-*.jsonl` sidecars and legacy 0.4 inline error rows
-    in `part-*.parquet` (manifest-first, bounded-concurrency streaming in chronological filename
-    order, skipping 0.5+ parts whose `[id]` manifest confirms no inline errors).
+    Reads `__saturate/errors/err-*.jsonl` sidecars in chronological filename order.
 
     - `unresolved_only=True` (default): yields each failed ID that has no durable success once,
       with its latest diagnostic message (`set(dict(read_errors(out))) == existing_ids(out) -
@@ -2001,31 +1893,16 @@ def read_errors(out_uri: str | Path, *, unresolved_only: bool = True) -> Iterato
     import fsspec
 
     fs, root = fsspec.url_to_fs(os.fspath(out_uri))
+    local = _is_local_fs(fs)
     try:
         parts = _list_parts(fs, root)
     except FileNotFoundError:
         return
-    part_names = {p.rsplit("/", 1)[-1] for p in parts}
-    by_part = _group_manifests_by_part(fs, root, part_names)
-    error_files = _list_error_files(fs, root)
+    _check_no_legacy_layout(fs, root)
+    error_files = sorted(_list_error_files(fs, root), key=_error_file_key)
 
-    sources: list[tuple[str, str]] = [
-        *[("part", p) for p in parts],
-        *[("err", p) for p in error_files],
-    ]
-    sources.sort(key=lambda item: _error_source_key(item[0], item[1]))
-
-    def _load_source(item: tuple[str, str]) -> tuple[set[str], list[tuple[str, str]]] | None:
-        kind, path = item
-        if kind == "part":
-            return _resolve_part_done_and_errors(
-                fs,
-                path,
-                by_part.get(path.rsplit("/", 1)[-1], []),
-                errors_only=not unresolved_only,
-                log_prefix="read_errors",
-            )
-        recs = _read_file_with_retry(
+    def _load_err(path: str) -> list[tuple[str, str]] | None:
+        return _read_file_with_retry(
             fs,
             path,
             lambda f: _parse_error_stream_records(f, path),
@@ -2033,21 +1910,61 @@ def read_errors(out_uri: str | Path, *, unresolved_only: bool = True) -> Iterato
             propagate_io=True,
             log_prefix="read_errors",
         )
-        return None if recs is None else (set(), recs)
+
+    def _open_part(path: str):
+        return _open_part_read(fs, path, local=local)
 
     if not unresolved_only:
-        for _src, got in _parallel_map(sources, _load_source):
-            if got is not None:
-                yield from got[1]
+        if not error_files and parts:
+            # No JSONL sidecars yet: inspect one part footer (0 columns read) so a legacy 0.4.0
+            # inline-error directory raises ValueError instead of silently yielding nothing.
+            def _check_footer(f) -> bool:
+                schema = pq.ParquetFile(f, pre_buffer=False).schema_arrow
+                if (
+                    "id" in schema.names
+                    and _is_string_type(schema.field("id").type)
+                    and "error" in schema.names
+                ):
+                    raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
+                return True
+
+            for p in parts:
+                if _read_file_with_retry(
+                    fs,
+                    p,
+                    _check_footer,
+                    _PARQUET_CORRUPT_ERRORS,
+                    propagate_io=True,
+                    log_prefix="read_errors",
+                    open_fn=_open_part,
+                ):
+                    break
+            return
+        for _path, recs in _parallel_map(error_files, _load_err):
+            if recs is not None:
+                yield from recs
         return
 
     succeeded: set[str] = set()
-    latest: dict[str, str] = {}
-    for _src, got in _parallel_map(sources, _load_source):
-        if got is not None:
-            done, errs = got
+    for _path, done in _parallel_map(
+        parts,
+        lambda p: _read_file_with_retry(
+            fs,
+            p,
+            _read_part_ids_from_file,
+            _PARQUET_CORRUPT_ERRORS,
+            propagate_io=True,
+            log_prefix="read_errors",
+            open_fn=_open_part,
+        ),
+    ):
+        if done is not None:
             succeeded |= done
-            for id_, err in errs:
+
+    latest: dict[str, str] = {}
+    for _path, recs in _parallel_map(error_files, _load_err):
+        if recs is not None:
+            for id_, err in recs:
                 latest[id_] = err
     for id_, err in latest.items():
         if id_ not in succeeded:

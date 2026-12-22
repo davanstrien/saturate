@@ -22,6 +22,7 @@ from saturate.core import Done
 from saturate.sink import (
     Shard,
     Sink,
+    _LegacyLayoutError,
     cap_error,
     error_row,
 )
@@ -326,6 +327,8 @@ def _record(done: Done, probe, stats: Stats) -> dict:
     if probe is not None:
         try:  # validate against the sink's ACTUAL schema before buffering —
             probe(rec)  # a bad value must become an error row, not a flush crash
+        except _LegacyLayoutError:
+            raise
         except _PROBE_REJECTED as e:
             rec = error_row(done.id, e)
             stats.rows_failed += 1

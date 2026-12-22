@@ -133,20 +133,18 @@ def test_parquet_path_roundtrip(tmp_path):
 
 
 def test_read_output_healing_rule(tmp_path):
-    rows = [
-        {"id": "x", "out": None, "error": "transport: boom"},  # healed later
-        {"id": "x", "out": "good", "error": None},
-        {"id": "y", "out": None, "error": "http 500 after retries"},  # error-only: skipped
-        {"id": "z", "out": "fine", "error": None},
-    ]
-    pq.write_table(pa.Table.from_pylist(rows), tmp_path / "part-1-abc.parquet")
-    later = [
-        {"id": "x", "out": None, "error": "later failure"},  # never replaces a success
-        {"id": "z", "out": "latest", "error": None},  # latest success still wins
-    ]
-    pq.write_table(pa.Table.from_pylist(later), tmp_path / "part-2-abc.parquet")
+    sink = ParquetSink(str(tmp_path), flush_every=10)
+    sink.append({"id": "x", "out": None, "error": "transport: boom"})  # healed later
+    sink.append({"id": "x", "out": "good", "error": None})
+    sink.append({"id": "y", "out": None, "error": "http 500 after retries"})  # error-only: skipped
+    sink.append({"id": "z", "out": "fine", "error": None})
+    sink.flush()
+    sink.append({"id": "x", "out": None, "error": "later failure"})  # never replaces a success
+    sink.append({"id": "z", "out": "latest", "error": None})  # latest success still wins
+    sink.flush()
     got = dict(read_output(str(tmp_path)))
     assert got == {"x": {"out": "good"}, "z": {"out": "latest"}}
+    assert dict(read_errors(str(tmp_path))) == {"y": "http 500 after retries"}
 
 
 def test_parquet_readers_avoid_dataset_scans_on_python_handles(tmp_path, monkeypatch):
@@ -189,14 +187,12 @@ def test_read_output_skips_duplicate_columns(tmp_path, caplog):
 
 
 @pytest.mark.parametrize("names", [["error"], ["other"], ["id", "id"], ["id", "id", "error"]])
-def test_existing_ids_falls_back_on_missing_or_ambiguous_columns(tmp_path, names):
+def test_existing_ids_skips_parts_with_missing_or_ambiguous_columns(tmp_path, names):
     from saturate import ParquetSink
 
     sink = ParquetSink(str(tmp_path), flush_every=1)
     sink.append({"id": "real", "error": None})
-    manifest = next((tmp_path / "__saturate" / "manifest").glob("ids-part-*.parquet"))
     invalid = pa.Table.from_arrays([["bogus"]] * len(names), names=names)
-    pq.write_table(invalid, manifest)  # fall back to the intact part
     pq.write_table(invalid, tmp_path / "part-uncovered.parquet")  # unreadable part: retry its rows
     assert sink.existing_ids() == {"real"}
 
@@ -902,8 +898,8 @@ def test_begin_run_gives_each_run_its_own_telemetry_file(tmp_path):
     assert len(list(tmp_path.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))) == 2
 
 
-def test_manifest_read_retries_transient_errors(tmp_path, monkeypatch):
-    """A transient remote failure (a 429 under concurrent reads) must not mark a manifest
+def test_part_read_retries_transient_errors(tmp_path, monkeypatch):
+    """A transient remote failure (a 429 under concurrent reads) must not mark a part
     unreadable and re-pay its rows: the read is retried before giving up."""
     from saturate import ParquetSink
     from saturate import sink as sink_mod
@@ -1208,55 +1204,38 @@ def test_hf_autocreate_needs_exact_protocol_match(monkeypatch):
 
 
 def test_existing_ids_concurrent_reads_match_sequential(tmp_path):
-    """Resume reads manifest sidecars on a thread pool: the result must be exactly
-    the sequential one — an uncovered part (sidecar deleted) is scanned, a corrupt
-    sidecar is skipped and its part scanned as fallback, every id is recovered."""
+    """Resume reads parts and error files on a thread pool: the result must match sequential
+    execution, skipping corrupt parts while recovering every valid id."""
     from saturate import ParquetSink
 
     sink = ParquetSink(str(tmp_path), flush_every=1)
     ids = {f"row-{i:03d}" for i in range(200)}
     for i, id_ in enumerate(sorted(ids)):
         sink.append({"id": id_, "error": "http 500: nope" if i % 7 == 0 else None})
-    manifests = sorted((tmp_path / "__saturate" / "manifest").glob("ids-part-*.parquet"))
+    parts = sorted(tmp_path.glob("part-*.parquet"))
     err_files = sorted((tmp_path / "__saturate" / "errors").glob("err-*.jsonl"))
     errored = {f"row-{i:03d}" for i in range(200) if i % 7 == 0}
-    assert len(manifests) == 200 - len(errored)
+    assert len(parts) == 200 - len(errored)
     assert len(err_files) == len(errored)
-    manifests[3].unlink()  # uncovered part: scanned individually
-    manifests[150].write_bytes(b"not parquet")  # unreadable sidecar: its part is scanned
+    assert not (tmp_path / "__saturate" / "manifest").exists()
+    (tmp_path / "part-9999999999999-000000-corrupt.parquet").write_bytes(b"not parquet")
     for workers in (16, 1):
         s = ParquetSink(str(tmp_path), read_workers=workers)
         assert s.existing_ids() == ids
         assert s.existing_ids(retry_errors=True) == ids - errored
 
 
-def test_existing_ids_warns_on_many_manifest_files(tmp_path, caplog):
-    """Past ~1000 sidecars, resume cost on a remote store is the per-file round-trip;
+def test_existing_ids_warns_on_many_part_files(tmp_path, caplog):
+    """Past ~1000 parts, resume cost on a remote store is the per-file round-trip;
     say so once and point at the knob (flush_every)."""
     from saturate import ParquetSink
 
-    mdir = tmp_path / "__saturate" / "manifest"
-    mdir.mkdir(parents=True)
-    table = pa.Table.from_pylist([{"id": "x", "error": None}])
+    table = pa.Table.from_pylist([{"id": "x"}])
     for i in range(1001):
-        (tmp_path / f"part-{i:05d}.parquet").touch()
-        pq.write_table(table, mdir / f"ids-part-{i:05d}.parquet")
+        pq.write_table(table, tmp_path / f"part-{i:05d}.parquet")
     assert ParquetSink(str(tmp_path)).existing_ids() == {"x"}
     err = caplog.text
-    assert "resume: reading 1001 manifest files" in err and "flush_every" in err
-
-
-def test_existing_ids_ignores_orphan_manifest_without_part(tmp_path, caplog):
-    """A manifest sidecar whose part file is absent (e.g. from a non-transactional bucket batch
-    killed mid-apply) must not hide those ids from resume."""
-    from saturate import ParquetSink
-
-    sink = ParquetSink(str(tmp_path), flush_every=1)
-    sink.append({"id": "durable", "text": "ok", "error": None})
-    orphan = tmp_path / "__saturate" / "manifest" / "ids-part-9999999999999-000001-deadbeef.parquet"
-    pq.write_table(pa.Table.from_pylist([{"id": "lost-row", "error": None}]), orphan)
-    assert ParquetSink(str(tmp_path)).existing_ids() == {"durable"}
-    assert "ignoring 1 orphan manifest" in caplog.text
+    assert "resume: reading 1001 part files" in err and "flush_every" in err
 
 
 def test_struct_field_first_seen_null_fills_in_later(tmp_path):
@@ -1852,7 +1831,7 @@ def test_a_struct_with_a_repeated_field_name_is_an_error_row(tmp_path):
 
 
 def _finished_output(tmp_path):
-    """An output with every kind of file a run writes: parts, manifests, a marker, stats and
+    """An output with every kind of file a run writes: parts, errors, a marker, stats and
     telemetry."""
     from saturate import ParquetSink
 
@@ -1889,33 +1868,6 @@ def test_a_declared_output_loads_with_load_dataset_and_read_table(tmp_path):
     assert pq.read_table(str(tmp_path)).num_rows == 4
     assert ds.dataset(str(tmp_path), format="parquet").count_rows() == 4
     assert dict(read_errors(str(tmp_path))) == {"bad": "HTTP 400"}
-
-
-def test_an_output_in_the_old_layout_resumes(tmp_path):
-    """Outputs written before 0.3 keep their manifests in _manifest/: resume still reads them."""
-    from saturate import ParquetSink
-
-    _finished_output(tmp_path)
-    (tmp_path / "__saturate" / "manifest").rename(tmp_path / "_manifest")
-    resumed = ParquetSink(str(tmp_path))
-    assert resumed.existing_ids() == {"r0", "r1", "r2", "r3", "bad"}
-    assert resumed.existing_ids(retry_errors=True) == {"r0", "r1", "r2", "r3"}
-
-
-def test_an_output_with_manifests_in_both_layouts_resumes(tmp_path):
-    """An old output resumed by 0.5 holds manifests in _manifest/ and __saturate/manifest/."""
-    from saturate import ParquetSink
-
-    _finished_output(tmp_path)
-    old = tmp_path / "_manifest"
-    old.mkdir()
-    moved = sorted((tmp_path / "__saturate" / "manifest").glob("ids-*.parquet"))[:1]
-    for path in moved:
-        path.rename(old / path.name)
-    assert moved and list((tmp_path / "__saturate" / "manifest").glob("ids-*.parquet"))
-    resumed = ParquetSink(str(tmp_path))
-    assert resumed.existing_ids() == {"r0", "r1", "r2", "r3", "bad"}
-    assert resumed.existing_ids(retry_errors=True) == {"r0", "r1", "r2", "r3"}
 
 
 def test_an_inferred_schema_that_grows_is_read_whole_by_read_output_only(tmp_path):
@@ -1957,25 +1909,6 @@ def test_an_output_in_a_subdirectory_loads_with_data_dir(tmp_path):
     assert loaded["id"] == ["r0"]
 
 
-def test_a_resumed_old_output_writes_its_sidecars_in_the_new_layout(tmp_path):
-    """0.3 never writes the old locations and never moves or deletes the old files."""
-    from saturate import ParquetSink
-
-    old = _finished_output(tmp_path)
-    (tmp_path / "__saturate" / "manifest").rename(tmp_path / "_manifest")
-    (tmp_path / "__saturate" / "completions").rename(tmp_path / "completions")
-    old_manifests = sorted(p.name for p in (tmp_path / "_manifest").iterdir())
-    resumed = ParquetSink(str(tmp_path), flush_every=1)
-    assert "r0" in resumed.existing_ids()
-    resumed.append({"id": "r9", "text": "row 9", "error": None})
-    resumed.write_marker((0, 1))
-    assert sorted(p.name for p in (tmp_path / "_manifest").iterdir()) == old_manifests
-    assert (tmp_path / "completions" / "shard-0.done").exists()  # left in place
-    assert (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
-    assert len(list((tmp_path / "__saturate" / "manifest").glob("ids-*.parquet"))) == 1
-    assert old.rows_written == 5
-
-
 def test_a_remote_style_output_round_trips(tmp_path):
     """Object stores have no directories: a glob of a missing prefix returns nothing, and the
     nested __saturate/ paths need no makedirs. memory:// behaves that way."""
@@ -1991,13 +1924,14 @@ def test_a_remote_style_output_round_trips(tmp_path):
     sink.write_marker((0, 1))
     fs = fsspec.filesystem("memory")
     root = out.removeprefix("memory://")
-    assert fs.glob(f"{root}/__saturate/manifest/ids-*.parquet")
+    assert fs.glob(f"{root}/part-*.parquet")
+    assert not fs.glob(f"{root}/__saturate/manifest/*")
     assert fs.glob(f"{root}/__saturate/telemetry/telemetry-*.jsonl")
     assert ParquetSink(out).existing_ids() == {"r0"}
 
 
 def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
-    """hf://buckets flushes upload part + manifest in one batch_bucket_files() call using
+    """hf://buckets flushes upload part + errors in one batch_bucket_files() call using
     in-memory parquet bytes and invalidate the HfFileSystem cache."""
     import huggingface_hub
 
@@ -2030,22 +1964,18 @@ def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
         sink.append({"id": "r1", "text": None, "error": "http 400"})
         assert len(batch_calls) == 1
         bucket_id, add, delete = batch_calls[0]
-        assert bucket_id == "owner/buck" and delete is None and len(add) == 3
-        (part_bytes, part_key), (man_bytes, man_key), (err_bytes, err_key) = add
+        assert bucket_id == "owner/buck" and delete is None and len(add) == 2
+        (part_bytes, part_key), (err_bytes, err_key) = add
         assert part_key.startswith(f"{expected_prefix}part-") and part_key.endswith(".parquet")
         part_name = part_key.rsplit("/", 1)[-1]
-        assert man_key == f"{expected_prefix}__saturate/manifest/ids-{part_name}"
         assert err_key.startswith(f"{expected_prefix}__saturate/errors/err-") and err_key.endswith(".jsonl")
         err_name = err_key.rsplit("/", 1)[-1]
         part_table = pq.read_table(pa.BufferReader(part_bytes))
-        man_table = pq.read_table(pa.BufferReader(man_bytes))
         assert part_table.column_names == ["id", "text"]
         assert part_table.to_pylist() == [{"id": "r0", "text": "a"}]
-        assert man_table.column_names == ["id"]
-        assert man_table.to_pylist() == [{"id": "r0"}]
         assert err_bytes == b'{"id":"r1","error":"http 400"}\n'
         assert invalidated == [
-            f"{sink.root}/__saturate/manifest/ids-{part_name}",
+            f"{sink.root}/{part_name}",
             f"{sink.root}/__saturate/errors/{err_name}",
         ]
         assert sink.rows_written == 2
@@ -2054,7 +1984,7 @@ def test_hf_bucket_flush_uses_single_batch_call(monkeypatch):
 def test_hf_bucket_flush_retries_and_cleans_up_on_failure(monkeypatch, caplog):
     """Transient bucket batch errors retry under the same keys; a persistent failure or
     non-Exception interrupt (including during retry backoff) best-effort deletes
-    [man_key, part_key] and preserves the buffered rows."""
+    uploaded keys and preserves the buffered rows."""
     import huggingface_hub
 
     import saturate.sink as sink_mod
@@ -2108,11 +2038,11 @@ def test_hf_bucket_flush_retries_and_cleans_up_on_failure(monkeypatch, caplog):
     with pytest.raises(OSError, match="partial batch failure"):
         sink.append({"id": "r0", "text": "x", "error": None})
     assert len(attempts) == 4
-    part_key, man_key = attempts[0]
+    (part_key,) = attempts[0]
     part_name = part_key.rsplit("/", 1)[-1]
-    assert deletes == [("owner/buck", [man_key, part_key])]
+    assert deletes == [("owner/buck", [part_key])]
     assert "cleanup of" in caplog.text and "cleanup 503" in caplog.text
-    assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"] and sink.rows_written == 0
+    assert invalidated == [f"{sink.root}/{part_name}"] and sink.rows_written == 0
     assert len(sink._buf) == 1 and sink.buffered_since() is not None
 
     # 3. Non-Exception interrupt during retry backoff sleep still cleans up immediately
@@ -2140,12 +2070,12 @@ def test_hf_bucket_flush_retries_and_cleans_up_on_failure(monkeypatch, caplog):
     with pytest.raises(Interrupted):
         sink.append({"id": "r0", "text": "x", "error": None})
     assert len(attempts) == 1
-    assert len(deletes) == 1 and deletes[0][1] == [attempts[0][1], attempts[0][0]]
+    assert len(deletes) == 1 and deletes[0][1] == [attempts[0][0]]
 
 
 def test_hf_dataset_flush_uses_single_create_commit(monkeypatch):
-    """hf://datasets flushes land part + manifest in one create_commit() call, building fresh
-    CommitOperationAdd instances on retry, invalidating cache, and raising on persistent failure."""
+    """hf://datasets flushes land part (+ error chunks) in one create_commit() call, building
+    fresh CommitOperationAdd instances on retry, invalidating cache, and raising on failure."""
     import huggingface_hub
     from huggingface_hub import CommitOperationAdd
 
@@ -2177,17 +2107,15 @@ def test_hf_dataset_flush_uses_single_create_commit(monkeypatch):
     repo_id, repo_type, ops_first, msg = commits[0]
     _, _, ops_second, _ = commits[1]
     assert (repo_id, repo_type) == ("owner/ds", "dataset") and msg.startswith("saturate: flush part-")
-    assert len(ops_second) == 2 and all(isinstance(op, CommitOperationAdd) for op in ops_second)
+    assert len(ops_second) == 1 and isinstance(ops_second[0], CommitOperationAdd)
     # fresh CommitOperationAdd objects on retry (huggingface_hub mutates internal upload fields)
-    assert ops_first[0] is not ops_second[0] and ops_first[1] is not ops_second[1]
+    assert ops_first[0] is not ops_second[0]
     assert ops_second[0].path_in_repo.startswith("data/part-")
     part_name = ops_second[0].path_in_repo.rsplit("/", 1)[-1]
-    assert ops_second[1].path_in_repo == f"data/__saturate/manifest/ids-{part_name}"
     assert pq.read_table(pa.BufferReader(ops_second[0].path_or_fileobj)).to_pylist() == [
         {"id": "r0", "text": "hello"}
     ]
-    assert pq.read_table(pa.BufferReader(ops_second[1].path_or_fileobj)).to_pylist() == [{"id": "r0"}]
-    assert invalidated == [f"{sink.root}/__saturate/manifest/ids-{part_name}"] and sink.rows_written == 1
+    assert invalidated == [f"{sink.root}/{part_name}"] and sink.rows_written == 1
 
     # Persistent failure exhausts retries, invalidates cache (falling back to full clear on error),
     # and leaves buffer intact
@@ -2236,7 +2164,7 @@ def test_hf_flush_falls_back_on_explicit_revision(monkeypatch):
     monkeypatch.setattr(rev_sink, "_write", lambda path, table: written.append(path))
     monkeypatch.setattr(rev_sink.fs, "makedirs", lambda *a, **k: None)
     rev_sink.append({"id": "r0", "error": None})
-    assert len(written) == 2
+    assert len(written) == 1
 
 
 def test_writer_resets_flush_timer_after_size_triggered_flush(tmp_path):
@@ -2308,8 +2236,7 @@ def test_parquet_sink_error_only_ids_initialized_before_existing_ids(tmp_path):
 
 def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
     """ParquetSink accepts any `.arrow_schema` carrier (ArrowSchemaLike) without importing
-    datasets, resolves it once at construction, preserves Arrow metadata on data parts,
-    and strips metadata from manifest sidecars."""
+    datasets, resolves it once at construction, and preserves Arrow metadata on data parts."""
     import ast
     import inspect
     from pathlib import Path
@@ -2368,11 +2295,7 @@ def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
     part_schema = pq.read_schema(parts[0])
     assert part_schema.metadata is not None
     assert part_schema.metadata.get(b"huggingface") == meta[b"huggingface"]
-
-    manifests = sorted((tmp_path / "out" / "__saturate" / "manifest").glob("ids-*.parquet"))
-    assert len(manifests) == 1
-    man_schema = pq.read_schema(manifests[0])
-    assert not (man_schema.metadata and b"huggingface" in man_schema.metadata)
+    assert not (tmp_path / "out" / "__saturate" / "manifest").exists()
     assert dict(read_errors(tmp_path / "out")) == {"r2": "http 400"}
 
     # Invalid schema carriers raise TypeError before creating the output directory.
@@ -2593,9 +2516,9 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
             direct.flush()
 
 
-def test_hf_flushes_preserve_part_metadata_and_strip_manifest_metadata(monkeypatch):
+def test_hf_flushes_preserve_part_metadata(monkeypatch):
     """Both hf://buckets and hf://datasets flushes preserve Arrow schema metadata on data
-    parts while stripping schema metadata from ids-*.parquet manifest sidecars."""
+    parts and write zero manifest sidecars."""
     import huggingface_hub
 
     meta = {b"huggingface": b'{"info": {"features": {"img": {"_type": "Image"}}}}'}
@@ -2627,20 +2550,16 @@ def test_hf_flushes_preserve_part_metadata_and_strip_manifest_metadata(monkeypat
     bsink = ParquetSink("hf://buckets/owner/buck/out", flush_every=1, schema=Carrier())
     monkeypatch.setattr(bsink.fs, "invalidate_cache", lambda path=None: None)
     bsink.append({"id": "b1", "text": "ok", "error": None})
-    (b_part, _), (b_man, _) = bucket_adds
+    ((b_part, _),) = bucket_adds
     b_part_meta = pq.read_schema(pa.BufferReader(b_part)).metadata
-    b_man_meta = pq.read_schema(pa.BufferReader(b_man)).metadata
     assert b_part_meta is not None and b_part_meta.get(b"huggingface") == meta[b"huggingface"]
-    assert not (b_man_meta and b"huggingface" in b_man_meta)
 
     dsink = ParquetSink("hf://datasets/owner/ds/out", flush_every=1, schema=Carrier())
     monkeypatch.setattr(dsink.fs, "invalidate_cache", lambda path=None: None)
     dsink.append({"id": "d1", "text": "ok", "error": None})
-    d_part_op, d_man_op = dataset_ops
+    (d_part_op,) = dataset_ops
     d_part_meta = pq.read_schema(pa.BufferReader(d_part_op.path_or_fileobj)).metadata
-    d_man_meta = pq.read_schema(pa.BufferReader(d_man_op.path_or_fileobj)).metadata
     assert d_part_meta is not None and d_part_meta.get(b"huggingface") == meta[b"huggingface"]
-    assert not (d_man_meta and b"huggingface" in d_man_meta)
 
 
 def test_parquet_sink_flush_bytes_validation_and_defaults(tmp_path):
@@ -3201,9 +3120,6 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         type(self)._heals += 1
 
     @rule(
-        drop_manifest=st.booleans(),
-        corrupt_manifest=st.booleans(),
-        plant_orphan=st.booleans(),
         plant_truncated_part=st.booleans(),
         plant_corrupt_error=st.booleans(),
         new_flush_every=st.sampled_from([3, 5, 1]),
@@ -3211,9 +3127,6 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
     )
     def crash_and_restart(
         self,
-        drop_manifest: bool,
-        corrupt_manifest: bool,
-        plant_orphan: bool,
         plant_truncated_part: bool,
         plant_corrupt_error: bool,
         new_flush_every: int,
@@ -3224,18 +3137,6 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         self.buffered.clear()
         self.sink = None
 
-        mdir = self.out / "__saturate" / "manifest"
-        if mdir.exists():
-            manifests = sorted(mdir.glob("ids-part-*.parquet"))
-            if drop_manifest and manifests:
-                manifests[0].unlink()
-                manifests = manifests[1:]
-            if corrupt_manifest and manifests:
-                manifests[-1].write_bytes(b"PAR1 truncated")
-        if plant_orphan:
-            mdir.mkdir(parents=True, exist_ok=True)
-            orphan = mdir / "ids-part-9999999999999-999999-deadbeef.parquet"
-            pq.write_table(pa.Table.from_pylist([{"id": "orphan-id"}]), orphan)
         if plant_truncated_part and self.out.exists():
             bad_name = "part-9999999999999-999999-badc0ffe.parquet"
             (self.out / bad_name).write_bytes(b"not parquet")
@@ -3472,15 +3373,13 @@ def test_parquet_schema_guards_inferred_scalars_and_legacy_footer_seed(tmp_path,
     assert sink_25.existing_ids(retry_errors=True) == {"ok"}
     assert list(read_output(out_pa25)) == [("ok", {"x": 7})]
 
-    # Legacy part written on disk with a FixedSizeList column: read-only existing_ids() succeeds
+    # Existing part written on disk with a FixedSizeList column: read-only existing_ids() succeeds
     # under PyArrow <26, while flushing a new part fails explicitly instead of committing corrupt data.
     legacy_dir = tmp_path / "legacy"
     legacy_dir.mkdir()
-    legacy_schema = pa.schema(
-        [("id", pa.string()), ("error", pa.string()), ("vec", pa.list_(pa.float32(), 2))]
-    )
+    legacy_schema = pa.schema([("id", pa.string()), ("vec", pa.list_(pa.float32(), 2))])
     pq.write_table(
-        pa.Table.from_pylist([{"id": "old", "error": None, "vec": [1.0, 2.0]}], schema=legacy_schema),
+        pa.Table.from_pylist([{"id": "old", "vec": [1.0, 2.0]}], schema=legacy_schema),
         legacy_dir / "part-0000000000000-000000-aaaaaaaa.parquet",
     )
     resumed = ParquetSink(legacy_dir, flush_every=10)
@@ -3499,7 +3398,7 @@ def test_parquet_schema_guards_inferred_scalars_and_legacy_footer_seed(tmp_path,
 
 def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(tmp_path):
     """Same-flush mixed good + error rows with FixedSizeList work cleanly on PyArrow >=26 (and
-    fail fast at construction on <26), with manifest-deleted scan fallback agreeing with
+    fail fast at construction on <26), with direct projected part scan agreeing with
     read_output(). Non-Python-materializable temporal values are caught before writing."""
     import datetime
 
@@ -3540,9 +3439,6 @@ def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(t
         got = list(read_output(out_fsl))
         assert len(got) == 1 and got[0][0] == "good"
         assert got[0][1]["vec"] == [1.0, 2.0] and got[0][1]["nested"] == {"v": [3.0, 4.0]}
-        # Removing the manifest sidecar exercises projected part scan fallback too.
-        for mf in (out_fsl / "__saturate" / "manifest").glob("ids-*.parquet"):
-            mf.unlink()
         assert ParquetSink(out_fsl, create=False).existing_ids(retry_errors=True) == {"good"}
 
     # Temporal materialization: valid datetime round-trips; out-of-range values fail before write.

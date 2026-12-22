@@ -12,10 +12,7 @@ open Saturate
 #print axioms Breaker.single_probe_mutual_exclusion
 #print axioms Breaker.no_stranded_probe_on_cancel_or_settle
 #print axioms Breaker.ready_head_acquires
-#print axioms Sink.conflicting_manifests
-#print axioms Sink.scan_fallback
 #print axioms Sink.no_split_brain_resume_reader
-#print axioms Sink.tampered_manifest_counterexample
 #print axioms Sink.skip_unrelated_keys
 #print axioms Sink.retry_skips_written
 #print axioms Sink.retry_idempotent

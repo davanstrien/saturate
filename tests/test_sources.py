@@ -791,7 +791,7 @@ def test_skip_done_accepts_path_and_preserves_pathlike_resumable_precedence(tmp_
     from saturate import ParquetSink, Stats, skip_done
 
     out = tmp_path / "done_out"
-    sink = ParquetSink(out, flush_every=1)
+    sink = ParquetSink(out, {"v": int}, flush_every=1)
     sink.append({"id": "r1", "v": 1})
     sink.append({"id": "r_err", "error": "http 422"})
     rows = [("r1", {"x": 1}), ("r_err", {"x": 2}), ("r2", {"x": 3})]

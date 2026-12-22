@@ -111,7 +111,11 @@ def test_fixed_zero_raises():
 
 
 def test_as_sink_accepts_path(tmp_path):
-    assert isinstance(as_sink(tmp_path), ParquetSink)  # a Path is a ParquetSink target, not a custom sink
+    assert isinstance(
+        as_sink(tmp_path, schema={"text": str}), ParquetSink
+    )  # a Path is a ParquetSink target, not a custom sink
+    with pytest.raises(ValueError, match="requires schema="):
+        as_sink(tmp_path)
 
 
 @pytest.mark.internals

@@ -133,6 +133,7 @@ def one_run(args, label: str, window, rep: int) -> dict:
         make_parse(args),
         endpoint=args.endpoint,
         output=out_dir,
+        schema={"dim": int} if args.kind == "embeddings" else {"out_tokens": int},
         window=window,
         route=route,
         prepare_workers=args.prepare_workers,

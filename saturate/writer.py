@@ -22,6 +22,7 @@ from saturate._protocol import (
     Shard,
     Sink,
     _LegacyLayoutError,
+    _SchemaMismatchError,
     cap_error,
     error_row,
 )
@@ -152,7 +153,6 @@ class _Writer:
         self._ended = False  # drain said there are no more rows
         self._run_failed = False
         self._oldest_unflushed: float | None = None  # monotonic time of the oldest row not yet flushed
-        self._demoted_before = self.hooks.rows_demoted()
 
     def start(self) -> None:
         self._task = asyncio.ensure_future(self._run())
@@ -252,16 +252,14 @@ class _Writer:
         self._oldest_unflushed = None
 
     def _finish(self) -> None:
-        """The last flush, and the demoted-row count. After a failure, a flush that fails too is
-        logged: the first error is the one raised."""
+        """The last flush. After a failure, a flush that fails too is logged: the first error is
+        the one raised."""
         try:
             self._flush()
         except Exception as e:
             if not self._run_failed and self.failure is None:
                 raise
             log.warning(f"flush after a failed run also failed (the first error is raised): {e!r}")
-        finally:
-            _count_demoted(self.hooks, self._demoted_before, self.stats)
 
 
 def error_class(error: str) -> str:
@@ -327,7 +325,7 @@ def _record(done: Done, probe, stats: Stats) -> dict:
     if probe is not None:
         try:  # validate against the sink's ACTUAL schema before buffering —
             probe(rec)  # a bad value must become an error row, not a flush crash
-        except _LegacyLayoutError:
+        except (_LegacyLayoutError, _SchemaMismatchError):
             raise
         except _PROBE_REJECTED as e:
             rec = error_row(done.id, e)
@@ -336,13 +334,3 @@ def _record(done: Done, probe, stats: Stats) -> dict:
             return rec
     stats.rows_processed += 1
     return rec
-
-
-def _count_demoted(hooks: SinkHooks, demoted_before: int, stats: Stats) -> None:
-    """Rows a flush demoted landed as error rows, not successes. Capped at what this drain
-    counted: rows buffered before it started were never in these stats."""
-    demoted = min(hooks.rows_demoted() - demoted_before, stats.rows_processed)
-    if demoted > 0:
-        stats.rows_processed -= demoted
-        stats.rows_failed += demoted
-        stats.error_counts["schema"] = stats.error_counts.get("schema", 0) + demoted

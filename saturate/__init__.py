@@ -57,13 +57,14 @@ from saturate.transport import (
 from saturate.writer import drain
 
 if TYPE_CHECKING:
-    import pyarrow as pa
-
     from saturate.sink import (
         ArrowSchemaLike as ArrowSchemaLike,
     )
     from saturate.sink import (
         ParquetSink as ParquetSink,
+    )
+    from saturate.sink import (
+        SchemaInput as _SchemaInput,
     )
     from saturate.sink import (
         as_sink as as_sink,
@@ -75,7 +76,7 @@ if TYPE_CHECKING:
         read_output as read_output,
     )
 
-    _SchemaArg: TypeAlias = pa.Schema | ArrowSchemaLike
+    _SchemaArg: TypeAlias = _SchemaInput
 else:
     _SchemaArg = Any
 
@@ -391,17 +392,16 @@ def pump(
     id_key: row field to use as the row id (default: content hash of the row).
     id_fn: callable row -> id, an alternative to id_key. Ids are converted to strings;
         None and the empty string are rejected at runtime.
-    schema: fixed Parquet schema for a path or URI (for a ParquetSink, pass it at construction).
-        Accepts a `pyarrow.Schema` or any object exposing `.arrow_schema` (such as
-        `datasets.Features`, preserving Arrow metadata). None infers types as fields appear.
-        Declare `id` as `pa.string()` alongside your output fields — do not include an `error`
-        column (`part-*.parquet` holds successes only, non-nullable user fields are allowed, and
-        failures land in `__saturate/errors/*.jsonl`). For example, if parse returns
-        {"text": "hello"}, use:
+    schema: fixed Parquet schema (required when `output` is a path or URI; for a ParquetSink,
+        pass it at construction). Accepts dict shorthand (`{"text": str, "score": float}` with
+        `str`/`int`/`float`/`bool`/`bytes`/`pa.DataType`), a `pyarrow.Schema`, or any object
+        exposing `.arrow_schema` (such as `datasets.Features`, preserving Arrow metadata).
+        `id` is added automatically as column 0 (and must be omitted from dict shorthand;
+        optional string `id` is tolerated in explicit `pa.Schema`/`Features`). Do not include
+        an `error` column (`part-*.parquet` holds successes only and failures live in
+        `__saturate/errors/*.jsonl`). For example:
 
-            import pyarrow as pa
-
-            schema = pa.schema([("id", pa.string()), ("text", pa.string())])
+            schema = {"text": str}
 
     prepare_workers: threads running `to_request` ahead of admission (0 = on the event loop).
         Use it when `to_request` does real work per row (image decode, PDF render, tokenising):

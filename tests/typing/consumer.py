@@ -74,12 +74,14 @@ assert_type(read_errors(out), Iterator[tuple[str, str]])
 assert_type(read_errors(out, unresolved_only=False), Iterator[tuple[str, str]])
 
 carrier: ArrowSchemaLike = FeaturesLike()
-sink = ParquetSink(out, create=False, flush_bytes=64 * 1024 * 1024, schema=carrier)
+sink = ParquetSink(out, schema=carrier, create=False, flush_bytes=64 * 1024 * 1024)
 assert_type(sink.error_only_ids, set[str])
 assert_type(sink.flush_bytes, int | None)
-ParquetSink(out, create=False, flush_bytes=None)
+ParquetSink(out, {"text": str}, create=False, flush_bytes=None)
 pump([], lambda row: row, lambda body: body, "url", out, schema=carrier)
-ParquetSink(out, create=False, flush_bytes="128m")  # type: ignore[arg-type]
+pump([], lambda row: row, lambda body: body, "url", out, schema={"text": str})
+ParquetSink(out, {"text": str}, create=False, flush_bytes="128m")  # type: ignore[arg-type]
+ParquetSink(out, create=False)  # type: ignore[call-arg]
 bad_carrier: ArrowSchemaLike = object()  # type: ignore[assignment]
 
 req_j = make_json_request("/chat/completions", {"model": "m"})

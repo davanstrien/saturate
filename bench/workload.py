@@ -201,6 +201,7 @@ def main() -> None:
         route="/embeddings" if args.kind == "embeddings" else "/chat/completions",
         endpoint=args.endpoint,
         output=out_uri,
+        schema={"dim": int} if args.kind == "embeddings" else {"reply": str},
         window=window,
         flush_every=args.flush_every,
         prepare_workers=args.prepare_workers,

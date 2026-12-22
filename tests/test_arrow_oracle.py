@@ -50,7 +50,6 @@ _SCALAR_TYPES: dict[str, pa.DataType] = {
     "timestamp": pa.timestamp("us", tz="UTC"),
 }
 _SCALAR_KINDS = tuple(_SCALAR_TYPES)
-_DICT_KINDS = ("string", "binary")
 _SCALAR_EDGE_VALUES: dict[str, tuple[Any, ...]] = {
     "int64": (0, -1, 1, 2**31, -(2**31)),
     "float64": (0.0, -1.5, 2.25, 1e6),
@@ -89,7 +88,6 @@ _KEY_POOLS: dict[str, tuple[Any, ...]] = {
 @dataclasses.dataclass(frozen=True)
 class ScalarSpec:
     kind: str
-    dictionary: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -147,9 +145,7 @@ def _field_node(name: str, field: FieldSpec) -> Node:
 
 def _node_from_spec(name: str, nullable: bool, spec: Spec) -> Node:
     if isinstance(spec, ScalarSpec):
-        base = _SCALAR_TYPES[spec.kind]
-        dtype = pa.dictionary(pa.int32(), base) if spec.dictionary else base
-        return Node(name, nullable, spec, dtype)
+        return Node(name, nullable, spec, _SCALAR_TYPES[spec.kind])
     if isinstance(spec, StructSpec):
         children = tuple(_field_node(f"f{i}", field) for i, field in enumerate(spec.fields))
         return Node(name, nullable, spec, pa.struct([_arrow_field(child) for child in children]), children)
@@ -179,14 +175,8 @@ def _declared_schema(nodes: tuple[Node, ...], *, include_id: bool = True) -> pa.
     return pa.schema(payload_fields)
 
 
-def _scalar_spec_strategy(*, dictionary: bool | None = None) -> st.SearchStrategy[ScalarSpec]:
-    plain = st.builds(ScalarSpec, kind=st.sampled_from(_SCALAR_KINDS), dictionary=st.just(False))
-    if dictionary is False:
-        return plain
-    wrapped = st.builds(ScalarSpec, kind=st.sampled_from(_DICT_KINDS), dictionary=st.just(True))
-    if dictionary is True:
-        return wrapped
-    return st.one_of(plain, wrapped)
+def _scalar_spec_strategy() -> st.SearchStrategy[ScalarSpec]:
+    return st.builds(ScalarSpec, kind=st.sampled_from(_SCALAR_KINDS))
 
 
 def _spec_strategy(depth: int) -> st.SearchStrategy[Spec]:
@@ -202,7 +192,7 @@ def _spec_strategy(depth: int) -> st.SearchStrategy[Spec]:
     list_spec = st.builds(ListSpec, item=field, large=st.booleans())
     map_spec = st.builds(
         MapSpec,
-        key=_scalar_spec_strategy(dictionary=False),
+        key=_scalar_spec_strategy(),
         item=field,
         keys_sorted=st.booleans(),
     )
@@ -256,7 +246,7 @@ def _gen_value(node: Node, variant: int, *, force_present: bool = False) -> Any:
     if isinstance(spec, MapSpec):
         key_node, item_node = node.children
         if not force_present and variant % 5 == 1:
-            return []
+            return {}
         assert isinstance(key_node.spec, ScalarSpec)
         pool = _KEY_POOLS[key_node.spec.kind]
         n = 1 if force_present else min(1 + (variant % 3), len(pool))
@@ -271,7 +261,7 @@ def _gen_value(node: Node, variant: int, *, force_present: bool = False) -> Any:
             entries.sort(key=lambda pair: pair[0])
         elif variant % 2 == 0 and len(entries) > 1:
             entries.reverse()
-        return entries
+        return dict(entries)
     raise TypeError(f"unknown node spec: {spec!r}")
 
 
@@ -295,15 +285,16 @@ def _set_at(
         return value
     if isinstance(spec, MapSpec):
         key_node, item_node = node.children
-        key, item = value[0]
+        items = list(value.items())
+        key, item = items[0]
         if step == "map_k":
             key = _set_at(key, key_node, rest, mutator)
         elif step == "map_v":
             item = _set_at(item, item_node, rest, mutator)
         else:
             raise AssertionError(f"bad map step {step!r}")
-        value[0] = (key, item)
-        return value
+        items[0] = (key, item)
+        return dict(items)
     raise AssertionError(f"cannot descend into {node.dtype} with step {step!r}")
 
 
@@ -381,6 +372,28 @@ def _declared_violations(
             lambda _n, value: {**value, "undeclared_field": 1},
         )
         violations.append((f"undeclared-struct-{i}", payload, f"undeclared nested struct key at {path}"))
+    if struct_targets:
+        _node, steps, path = struct_targets[0]
+        violations.append(
+            (
+                "exotic-struct-tuple",
+                _mutated_payload(
+                    base_payload, nodes, steps, lambda n, v: tuple(v[c.name] for c in n.children)
+                ),
+                f"positional-tuple struct at {path}",
+            )
+        )
+
+    map_targets = [target for target in targets if isinstance(target[0].spec, MapSpec)]
+    if map_targets:
+        _node, steps, path = map_targets[0]
+        violations.append(
+            (
+                "exotic-map-pairs",
+                _mutated_payload(base_payload, nodes, steps, lambda _n, v: list(v.items())),
+                f"list-form map at {path}",
+            )
+        )
 
     nonnull_targets = [target for target in targets if not target[0].nullable]
     for i, (_node, steps, path) in enumerate(_pick_spread(nonnull_targets, 4)):
@@ -431,7 +444,7 @@ def _declared_violations(
             )
         )
 
-    # Strict str <-> binary rejection (including dictionary-encoded string/binary!).
+    # Strict str <-> binary rejection.
     binary_targets = [
         target
         for target in targets
@@ -480,18 +493,31 @@ def _declared_violations(
     return violations
 
 
-def _assert_exact_value(expected: Any, actual: Any, path: str) -> None:
+def _assert_exact_value(expected: Any, actual: Any, path: str, node: Node | None = None) -> None:
+    if node is not None and isinstance(node.spec, MapSpec) and expected is not None:
+        assert isinstance(actual, list), (
+            f"{path}: expected list of pairs from Arrow map, got {type(actual).__name__}"
+        )
+        exp_items = list(expected.items())
+        assert len(actual) == len(exp_items), f"{path}: map length {len(actual)} != {len(exp_items)}"
+        key_node, item_node = node.children
+        for i, ((ek, ev), (ak, av)) in enumerate(zip(exp_items, actual, strict=True)):
+            _assert_exact_value(ek, ak, f"{path}[{i}].k", key_node)
+            _assert_exact_value(ev, av, f"{path}[{i}].v", item_node)
+        return
     if isinstance(expected, dict):
         assert isinstance(actual, dict), f"{path}: expected dict, got {type(actual).__name__}"
         assert set(actual) == set(expected), f"{path}: keys {set(actual)} != {set(expected)}"
+        child_by_name = {c.name: c for c in node.children} if node is not None else {}
         for key, value in expected.items():
-            _assert_exact_value(value, actual[key], f"{path}.{key}")
+            _assert_exact_value(value, actual[key], f"{path}.{key}", child_by_name.get(key))
         return
     if isinstance(expected, list):
         assert isinstance(actual, list), f"{path}: expected list, got {type(actual).__name__}"
         assert len(actual) == len(expected), f"{path}: length {len(actual)} != {len(expected)}"
+        item_node = node.children[0] if node is not None and node.children else None
         for i, (exp_item, act_item) in enumerate(zip(expected, actual, strict=True)):
-            _assert_exact_value(exp_item, act_item, f"{path}[{i}]")
+            _assert_exact_value(exp_item, act_item, f"{path}[{i}]", item_node)
         return
     assert actual == expected, f"{path}: expected {expected!r}, got {actual!r}"
 
@@ -514,8 +540,10 @@ def _assert_schema_matches(declared: pa.Schema, actual: pa.Schema) -> None:
 
 
 def _assert_buffer_invariants(sink: ParquetSink) -> None:
-    assert len(sink._buf_weights) == len(sink._buf)
-    assert sum(sink._buf_weights) == sink._buf_bytes
+    if not sink._buf or sink.flush_bytes is None:
+        assert sink._buf_bytes == 0
+    else:
+        assert sink._buf_bytes > 0
 
 
 def _assert_error_sidecar(out: str, expected_ids: set[str]) -> None:
@@ -636,8 +664,11 @@ def test_declared_schema_differential_oracle(
             f"false rejections {sorted(set(expected_valid) - set(got))}; "
             f"unexpected successes {sorted(set(got) - set(expected_valid))}"
         )
+        node_by_name = {node.name: node for node in nodes}
         for rid, expected_payload in expected_valid.items():
-            _assert_exact_value(expected_payload, got[rid], rid)
+            assert set(got[rid]) == set(expected_payload)
+            for col, exp_val in expected_payload.items():
+                _assert_exact_value(exp_val, got[rid][col], f"{rid}.{col}", node_by_name[col])
 
         _assert_error_sidecar(out, rejected_ids)
 
@@ -715,6 +746,25 @@ def test_dict_shorthand_and_optional_id_roundtrip(tmp_path: Path) -> None:
         "r2": {"text": None, "n": None, "score": 2.0, "ok": False, "blob": None, "tags": []},
     }
     assert pq.read_table(out).num_rows == 2
+
+
+def test_explicit_dictionary_schemas_rejected_upfront(tmp_path: Path) -> None:
+    """Explicit Arrow dictionary types (top-level or nested) are rejected upfront with
+    guidance to declare the underlying value type instead."""
+    cases = [
+        ("top", {"label": pa.dictionary(pa.int8(), pa.string())}, "string"),
+        ("struct", {"st": pa.struct([("k", pa.dictionary(pa.int32(), pa.binary()))])}, "binary"),
+        ("list", {"tags": pa.list_(pa.dictionary(pa.int16(), pa.string()))}, "string"),
+        ("map", {"m": pa.map_(pa.string(), pa.dictionary(pa.int32(), pa.string()))}, "string"),
+    ]
+    for name, schema, value_type in cases:
+        out = tmp_path / f"dict-{name}"
+        with pytest.raises(
+            ValueError,
+            match=rf"explicit Arrow dictionary type.*declare the underlying value type.*{value_type}",
+        ):
+            ParquetSink(out, schema=schema)
+        assert not out.exists()
 
 
 # ---------------------------------------------------------------------------

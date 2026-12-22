@@ -1656,30 +1656,12 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
 
 
 def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tmp_path):
-    """Fixed-size lists, list views, pair-list/tuple structs, and map dicts/pairs in declared
-    schemas must reject undeclared nested struct keys; duplicate nested struct names are
-    rejected at ParquetSink construction."""
-    from saturate.schema import outside_declared, pyarrow_version
+    """Fixed-size lists, list views, nested structs, and dict-form maps in declared schemas
+    reject undeclared nested struct keys and exotic container shapes; duplicate nested struct
+    names are rejected at ParquetSink construction."""
+    from saturate.schema import pyarrow_version
 
     dup_nested = pa.struct([("x", pa.struct([("a", pa.int64())])), ("x", pa.int64())])
-    full_schema = pa.schema(
-        [
-            ("id", pa.string()),
-            ("error", pa.string()),
-            ("fixed", pa.list_(pa.struct([("k", pa.string())]), 1)),
-            ("view", pa.list_view(pa.struct([("k", pa.string())]))),
-            ("nested_tup", pa.struct([("inner", pa.struct([("a", pa.int64())]))])),
-            ("dup_struct", dup_nested),
-            ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
-        ]
-    )
-    assert outside_declared(
-        {"id": "b3dup", "dup_struct": ({"a": 1, "extra": 2}, 0), "error": None}, full_schema
-    ) == ["dup_struct.x.extra"]
-    assert outside_declared(
-        {"id": "b3pair", "dup_struct": [("x", {"a": 1, "extra": 2}), ("x", 0)], "error": None}, full_schema
-    ) == ["dup_struct.x.extra"]
-
     dup_out = tmp_path / "dup_out"
     with pytest.raises(ValueError, match="repeated field name"):
         ParquetSink(dup_out, schema=pa.schema([("id", pa.string()), ("dup", dup_nested)]))
@@ -1688,12 +1670,12 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
     ver = pyarrow_version()
     fields: list[tuple[str, pa.DataType]] = [
         ("id", pa.string()),
-        ("nested_tup", pa.struct([("inner", pa.struct([("a", pa.int64())]))])),
+        ("nested", pa.struct([("inner", pa.struct([("a", pa.int64())]))])),
         ("mapped", pa.map_(pa.string(), pa.struct([("k", pa.string())]))),
     ]
     good_rec: dict[str, Any] = {
         "id": "ok",
-        "nested_tup": ({"a": 1},),
+        "nested": {"inner": {"a": 1}},
         "mapped": {"x": {"k": "b"}},
         "error": None,
     }
@@ -1708,39 +1690,20 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
         return {**good_rec, **overrides}
 
     bad_cases: list[tuple[str, dict[str, Any]]] = [
-        (r"nested_tup\.inner\.extra", _with({"id": "b3", "nested_tup": ({"a": 1, "extra": 2},)})),
+        (r"nested\.inner\.extra", _with({"id": "b1", "nested": {"inner": {"a": 1, "extra": 2}}})),
+        (r"nested: expected dict", _with({"id": "b2", "nested": ({"a": 1},)})),
+        (r"nested: expected dict", _with({"id": "b3", "nested": [("inner", {"a": 1})]})),
         (r"mapped\[\]\.value\.extra", _with({"id": "b4", "mapped": {"x": {"k": "b", "extra": 1}}})),
-        (r"mapped\[\]\.value\.extra", _with({"id": "b5", "mapped": [("x", {"k": "b", "extra": 1})]})),
-        (
-            r"mapped\[\]\.value\.extra",
-            _with({"id": "b6", "mapped": [{"key": "x", "value": {"k": "b", "extra": 1}}]}),
-        ),
-        (
-            r"mapped\[\]\.extra",
-            _with({"id": "b7", "mapped": [{"key": "x", "value": {"k": "b"}, "extra": 99}]}),
-        ),
-        (
-            r"mapped\[\]\.value\.extra",
-            _with({"id": "b8", "mapped": [[("key", "x"), ("value", {"k": "b", "extra": 1})]]}),
-        ),
-        (
-            r"mapped\[\]\.extra",
-            _with({"id": "b9", "mapped": [[("key", "x"), ("value", {"k": "b"}), ("extra", 99)]]}),
-        ),
-        (
-            r"mapped\[\]\.key",
-            _with({"id": "b10", "mapped": [[("key", "x"), ("value", {"k": "b"}), ("key", "dup")]]}),
-        ),
+        (r"mapped: expected dict", _with({"id": "b5", "mapped": [("x", {"k": "b"})]})),
+        (r"mapped: expected dict", _with({"id": "b6", "mapped": [{"key": "x", "value": {"k": "b"}}]})),
     ]
     if ver >= (25, 0):
         bad_cases.append((r"view\[\]\.extra", _with({"id": "b1v", "view": [{"k": "a", "extra": 1}]})))
     if ver >= (26, 0):
         bad_cases.extend(
             [
-                (r"fixed\[\]\.extra", _with({"id": "b1", "fixed": [{"k": "a", "extra": 1}]})),
-                (r"fixed\[\]\.extra", _with({"id": "b2", "fixed": [[("k", "a"), ("extra", 42)]]})),
-                (r"fixed\[\]\.k", _with({"id": "b2dup", "fixed": [[("k", "first"), ("k", "second")]]})),
-                (r"fixed\[\]\[1\]", _with({"id": "b2raw", "fixed": [[("k", "first"), "surplus"]]})),
+                (r"fixed\[\]\.extra", _with({"id": "b1f", "fixed": [{"k": "a", "extra": 1}]})),
+                (r"fixed\[\]: expected dict", _with({"id": "b2f", "fixed": [[("k", "a")]]})),
             ]
         )
 
@@ -1844,15 +1807,13 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     exact = ParquetSink(exact_dir, {"blob": bytes}, flush_every=100, flush_bytes=weight)
     exact.append(rec)
     assert len(list(exact_dir.glob("part-*.parquet"))) == 1
-    assert exact._buf_bytes == 0 and exact._buf_weights == [] and exact.buffered_since() is None
+    assert exact._buf_bytes == 0 and exact.buffered_since() is None
 
     above_dir = tmp_path / "above"
     above = ParquetSink(above_dir, {"blob": bytes}, flush_every=100, flush_bytes=weight + 1)
     above.append(rec)
     assert len(list(above_dir.glob("part-*.parquet"))) == 0
-    assert (
-        above._buf_bytes == weight and above._buf_weights == [weight] and above.buffered_since() is not None
-    )
+    assert above._buf_bytes == weight and above.buffered_since() is not None
 
     # 2. Two-phase flush reset.
     two_dir = tmp_path / "two_phase"
@@ -1861,7 +1822,7 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     assert len(list(two_dir.glob("part-*.parquet"))) == 0
     sink.append({"id": "p1-b", "blob": b"b" * 1200, "error": None})
     assert len(list(two_dir.glob("part-*.parquet"))) == 1
-    assert sink._buf_bytes == 0 and sink._buf_weights == [] and sink.buffered_since() is None
+    assert sink._buf_bytes == 0 and sink.buffered_since() is None
 
     sink.append({"id": "p2-small", "blob": b"c" * 100, "error": None})
     assert len(list(two_dir.glob("part-*.parquet"))) == 1
@@ -1877,20 +1838,20 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     monkeypatch.setattr(flaky, "_write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         flaky.append({"id": "f1", "blob": b"z" * 600, "error": None})
-    assert len(flaky._buf) == 1 and len(flaky._buf_weights) == 1
-    assert flaky._buf_bytes == flaky._buf_weights[0] >= 600 and flaky.buffered_since() is not None
+    assert len(flaky._buf) == 1
+    assert flaky._buf_bytes >= 600 and flaky.buffered_since() is not None
     with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
         flaky.append({"id": "f2", "blob": b"y" * 100, "error": None})
     monkeypatch.setattr(flaky, "_write", real_write)
     flaky.flush()
-    assert len(flaky._buf) == 0 and flaky._buf_weights == [] and flaky._buf_bytes == 0
+    assert len(flaky._buf) == 0 and flaky._buf_bytes == 0
     assert flaky.buffered_since() is None and flaky.existing_ids() == {"f1"}
 
     # 4. flush_bytes=None disables byte flushing and keeps _buf_bytes at 0.
     off_dir = tmp_path / "disabled"
     off = ParquetSink(off_dir, {"blob": bytes}, flush_every=10, flush_bytes=None)
     off.append({"id": "n1", "blob": b"x" * 50_000, "error": None})
-    assert len(list(off_dir.glob("part-*.parquet"))) == 0 and off._buf_bytes == 0 and off._buf_weights == [0]
+    assert len(list(off_dir.glob("part-*.parquet"))) == 0 and off._buf_bytes == 0
     off.flush()
     assert off.existing_ids() == {"n1"}
 
@@ -2140,18 +2101,14 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
     @invariant()
     def sink_invariants(self) -> None:
         assert self.sink is not None
-        assert len(self.sink._buf_weights) == len(self.sink._buf)
-        assert sum(self.sink._buf_weights) == self.sink._buf_bytes
-        if self.sink.flush_bytes is None:
-            assert all(w == 0 for w in self.sink._buf_weights)
-        else:
-            assert all(w > 0 for w in self.sink._buf_weights)
         if not self.buffered:
             assert self.sink.buffered_since() is None
             assert self.sink._buf_bytes == 0
         else:
             assert self.sink.buffered_since() is not None
-            if self.sink.flush_bytes is not None:
+            if self.sink.flush_bytes is None:
+                assert self.sink._buf_bytes == 0
+            else:
                 assert self.sink._buf_bytes > 0
 
         ro = ParquetSink(self.out, self.schema_arg, create=False, read_workers=1)
@@ -2255,6 +2212,13 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
         ("ree", pa.run_end_encoded(pa.int32(), pa.int64()), "run-end"),
         ("interval", pa.month_day_nano_interval(), "interval"),
         ("zero_bin", pa.binary(0), "zero-width"),
+        ("dict_top", pa.dictionary(pa.int8(), pa.string()), "explicit Arrow dictionary type"),
+        (
+            "dict_struct",
+            pa.struct([pa.field("a", pa.dictionary(pa.int32(), pa.string()), nullable=False)]),
+            "explicit Arrow dictionary type",
+        ),
+        ("dict_list", pa.list_(pa.dictionary(pa.int16(), pa.binary())), "explicit Arrow dictionary type"),
     ]
     for name, dtype, pattern in always_bad:
         out = tmp_path / f"bad-{name}"
@@ -2280,7 +2244,7 @@ def test_parquet_schema_guards_reject_unsafe_declared_types_before_creating_dir(
         assert sat_schema.pyarrow_version() == expected
 
     monkeypatch.setattr(pa, "__version__", "26.0.0.dev0")
-    for name, dtype in (("fsl2", fsl2), ("tensor2", tensor2), ("dict_fsl2", pa.dictionary(pa.int32(), fsl2))):
+    for name, dtype in (("fsl2", fsl2), ("tensor2", tensor2)):
         out = tmp_path / f"pa25-{name}"
         schema = pa.schema([("id", pa.string()), ("col", dtype)])
         with pytest.raises(ValueError, match="<26"):
@@ -2359,24 +2323,27 @@ def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(t
     assert list(out_ts_bad.glob("part-*.parquet")) == []
 
 
-def test_fixed_schema_buffers_are_immutable_and_strict_across_maps_arrays_and_mixed_structs(tmp_path):
-    """Covers PR 2b review invariants:
-    1. Dict-form map entries reject silent float/bool->int coercions.
-    2. Arrow-compatible array objects (e.g. numpy object arrays) cannot smuggle undeclared struct keys.
-    3. Buffered rows are immutable Arrow batches: caller mutating dicts/lists after append() cannot
-       corrupt buffered rows or sneak undeclared keys in.
-    4. Mixing dict-struct and positional-tuple struct rows in one flush succeeds cleanly.
-    5. Repeat existing_ids() encountering an incompatible part invalidates _schema_checked."""
-    # 1. Dict-form map entries reject float/bool->int coercion.
+def test_fixed_schema_buffers_are_immutable_and_reject_exotic_containers(tmp_path):
+    """Covers strict Python representation and buffer immutability invariants:
+    1. Dict-form maps reject float/bool->int coercions; list-form maps are rejected with RowRejected.
+    2. Exotic sequence containers (set, dict_values, range, array-like) are rejected with RowRejected.
+    3. Positional-tuple and pair-list structs are rejected with RowRejected; caller mutating reused
+       dicts/lists after append() cannot corrupt buffered rows.
+    4. Repeat existing_ids() encountering an incompatible part invalidates _schema_checked."""
+    # 1. Dict-form maps enforce strict scalar types; list-form maps are rejected.
     map_sink = ParquetSink(
         tmp_path / "map_strict", schema={"m": pa.map_(pa.string(), pa.int64())}, flush_every=10
     )
     with pytest.raises(RowRejected, match="expected int"):
-        map_sink.append({"id": "r1", "m": [{"key": "a", "value": 2.5}]})
+        map_sink.append({"id": "r1", "m": {"a": 2.5}})
     with pytest.raises(RowRejected, match="expected int"):
-        map_sink.append({"id": "r2", "m": [{"key": "a", "value": True}]})
+        map_sink.append({"id": "r2", "m": {"a": True}})
+    with pytest.raises(RowRejected, match="expected dict"):
+        map_sink.append({"id": "r3", "m": [("a", 1)]})
+    with pytest.raises(RowRejected, match="expected dict"):
+        map_sink.append({"id": "r4", "m": [{"key": "a", "value": 1}]})
 
-    # 2. Array-like containers (__array__/tolist) cannot smuggle undeclared nested struct keys.
+    # 2. Non-list/tuple containers (array-like, set, dict_values, range) are rejected for list columns.
     class _FakeArray:
         def __init__(self, items):
             self._items = items
@@ -2392,10 +2359,21 @@ def test_fixed_schema_buffers_are_immutable_and_strict_across_maps_arrays_and_mi
         schema={"items": pa.list_(pa.struct([("k", pa.string())]))},
         flush_every=10,
     )
-    with pytest.raises(ValueError, match="outside the declared schema"):
-        arr_sink.append({"id": "r1", "items": _FakeArray([{"k": "ok", "unexpected": 42}])})
+    for bad_seq in (_FakeArray([{"k": "ok"}]), {"a"}, {"x": {"k": "ok"}}.values(), range(2)):
+        with pytest.raises(RowRejected, match="expected list or tuple"):
+            arr_sink.append({"id": "r1", "items": bad_seq})
 
-    # 3. Caller mutating reused dict & nested list after append() cannot corrupt buffered row 1.
+    # 3. Positional-tuple and pair-list structs are rejected; caller mutation cannot corrupt buffered rows.
+    st_sink = ParquetSink(
+        tmp_path / "strict_struct",
+        schema={"st": pa.struct([("a", pa.int64()), ("b", pa.string())])},
+        flush_every=10,
+    )
+    with pytest.raises(RowRejected, match="expected dict"):
+        st_sink.append({"id": "r1", "st": (2, "y")})
+    with pytest.raises(RowRejected, match="expected dict"):
+        st_sink.append({"id": "r2", "st": [("a", 2), ("b", "y")]})
+
     mut_dir = tmp_path / "mut_reuse"
     mut_sink = ParquetSink(mut_dir, schema={"tags": pa.list_(pa.string())}, flush_every=10)
     shared = {"id": "r1", "tags": ["a"]}
@@ -2410,40 +2388,7 @@ def test_fixed_schema_buffers_are_immutable_and_strict_across_maps_arrays_and_mi
     mut_sink.flush()
     assert dict(read_output(mut_dir)) == {"r1": {"tags": ["a"]}, "r2": {"tags": ["a", "b"]}}
 
-    # 4. Mixed dict-struct and tuple-struct rows in a single flush succeed cleanly, AND a
-    # nullable struct wrapping a dictionary child with None + non-null rows flushes cleanly
-    # (guards against PyArrow's multi-chunk nested-dictionary ParquetWriter IndexError/segfault).
-    st_dir = tmp_path / "mixed_struct"
-    st_sink = ParquetSink(
-        st_dir, schema={"st": pa.struct([("a", pa.int64()), ("b", pa.string())])}, flush_every=10
-    )
-    st_sink.append({"id": "r1", "st": {"a": 1, "b": "x"}})
-    st_sink.append({"id": "r2", "st": (2, "y")})
-    st_sink.flush()
-    assert dict(read_output(st_dir)) == {
-        "r1": {"st": {"a": 1, "b": "x"}},
-        "r2": {"st": {"a": 2, "b": "y"}},
-    }
-
-    nd_dir = tmp_path / "nested_dict_struct"
-    nd_sink = ParquetSink(
-        nd_dir,
-        schema={
-            "st": pa.struct([pa.field("a", pa.dictionary(pa.int32(), pa.string()), nullable=False)]),
-        },
-        flush_every=10,
-    )
-    nd_sink.append({"id": "r1", "st": None})
-    nd_sink.append({"id": "r2", "st": {"a": "hi"}})
-    nd_sink.append({"id": "r3", "st": {"a": "bye"}})
-    nd_sink.flush()
-    assert dict(read_output(nd_dir)) == {
-        "r1": {"st": None},
-        "r2": {"st": {"a": "hi"}},
-        "r3": {"st": {"a": "bye"}},
-    }
-
-    # 5. Repeat existing_ids() clears _schema_checked so a later flush cannot write past a mismatch.
+    # 4. Repeat existing_ids() clears _schema_checked so a later flush cannot write past a mismatch.
     rep_dir = tmp_path / "repeat_scan"
     rep_sink = ParquetSink(rep_dir, schema={"text": str}, flush_every=10)
     assert rep_sink.existing_ids() == set()

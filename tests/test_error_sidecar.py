@@ -1223,11 +1223,8 @@ def test_directory_permission_errors_and_operational_valueerror_propagate(tmp_pa
         monkeypatch.setattr(fsspec, "url_to_fs", real_url_to_fs)
 
 
-def test_cap_error_small_limits_and_dictionary_non_nullability():
-    """cap_error() honors arbitrary small max_bytes >= 0; check_non_nullable() enforces
-    field.nullable on decoded dictionary values while permitting unused null dictionary entries."""
-    from saturate.schema import check_non_nullable
-
+def test_cap_error_small_limits():
+    """cap_error() honors arbitrary small max_bytes >= 0 and refuses negative limits."""
     assert cap_error("abcdef", max_bytes=0) == ""
     assert cap_error("abcdef", max_bytes=3) == "..."
     assert cap_error("abcdef", max_bytes=15) == "abcdef"
@@ -1236,26 +1233,6 @@ def test_cap_error_small_limits_and_dictionary_non_nullability():
     assert cap_error("€" * 20, max_bytes=3) == "..."
     with pytest.raises(ValueError, match="max_bytes"):
         cap_error("x", max_bytes=-1)
-
-    # Dictionary: valid index 0 pointing to null dictionary entry MUST fail when nullable=False.
-    dict_type = pa.dictionary(pa.int32(), pa.string())
-    req_schema = pa.schema([("id", pa.string()), pa.field("d", dict_type, nullable=False)])
-    bad_arr = pa.DictionaryArray.from_arrays(
-        pa.array([0], type=pa.int32()), pa.array([None], type=pa.string())
-    )
-    assert bad_arr.null_count == 0
-    with pytest.raises(ValueError, match="non-nullable"):
-        check_non_nullable(pa.Table.from_arrays([pa.array(["1"]), bad_arr], schema=req_schema))
-
-    # Unused null entry in dictionary passes when nullable=False!
-    unused_null = pa.DictionaryArray.from_arrays(
-        pa.array([0], type=pa.int32()), pa.array(["ok", None], type=pa.string())
-    )
-    check_non_nullable(pa.Table.from_arrays([pa.array(["1"]), unused_null], schema=req_schema))
-
-    # Nullable dictionary field allows index pointing to null entry.
-    opt_schema = pa.schema([("id", pa.string()), pa.field("d", dict_type, nullable=True)])
-    check_non_nullable(pa.Table.from_arrays([pa.array(["1"]), bad_arr], schema=opt_schema))
 
 
 def test_error_append_order_and_chronological_mixed_history(tmp_path):

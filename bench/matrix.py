@@ -29,6 +29,8 @@ import tempfile
 import time
 import zlib
 
+import pyarrow as pa
+
 from saturate import Auto, Fixed, ParquetSink, pump
 
 WORDS = (
@@ -134,7 +136,9 @@ def one_run(args, label: str, window, rep: int) -> dict:
         endpoint=args.endpoint,
         output=ParquetSink(
             out_dir,
-            schema={"dim": int} if args.kind == "embeddings" else {"out_tokens": int},
+            schema=pa.schema([("id", pa.string()), ("dim", pa.int64())])
+            if args.kind == "embeddings"
+            else pa.schema([("id", pa.string()), ("out_tokens", pa.int64())]),
         ),
         window=window,
         route=route,

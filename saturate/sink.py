@@ -80,12 +80,10 @@ from .file_sink import (
 from .schema import (
     check_non_nullable,
     check_python_materializable,
-    check_python_types,
-    has_dictionary_leaf,
     has_non_nullable,
     has_temporal_leaf,
-    outside_declared,
     validate_parquet_schema,
+    validate_python_record,
 )
 from .settings import Setting
 
@@ -110,7 +108,7 @@ _ERR_META_RE = re.compile(r"-n(?P<count>\d+)-b(?P<nbytes>\d+)\.jsonl$")
 LOCAL_FLUSH_INTERVAL_S = 10.0  # a local output's oldest buffered row is written within this
 REMOTE_FLUSH_INTERVAL_S = 60.0  # a remote output's: each write there is a slow commit or upload
 DEFAULT_FLUSH_BYTES = 128 * 1024 * 1024  # 128 MiB soft part-size threshold (not a process RAM bound)
-_FLUSH_EVERY_SETTING = Setting("flush_every", whole=True, low=0, optional=True)
+_FLUSH_EVERY_SETTING = Setting("flush_every", whole=True, low=1, optional=True)
 _FLUSH_BYTES_SETTING = Setting("flush_bytes", whole=True, low=1, optional=True)
 _FLUSH_INTERVAL_SETTING = settings.seconds("flush_interval_s", optional=True)
 
@@ -304,6 +302,8 @@ def _resolve_schema(schema: SchemaInput) -> pa.Schema:
     # materialize via from_pylist (e.g. nested/permuted FixedShapeTensor).
     try:
         pa.Table.from_pylist([], schema=resolved)
+    except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled):
+        raise
     except (pa.ArrowException, NotImplementedError, TypeError, ValueError) as e:
         raise ValueError(f"ParquetSink: cannot materialize rows for this schema: {e}") from e
     return resolved
@@ -338,6 +338,8 @@ def _parquet_roundtrip_schema(schema: pa.Schema) -> pa.Schema:
     try:
         raw = _parquet_bytes(schema.empty_table())
         return pq.ParquetFile(pa.BufferReader(raw), pre_buffer=False).schema_arrow
+    except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled):
+        raise
     except (pa.ArrowException, NotImplementedError, TypeError, ValueError) as e:
         raise ValueError(f"ParquetSink: cannot serialize schema to Parquet: {e}") from e
 
@@ -686,6 +688,11 @@ class ParquetSink:
     flushing).
     """
 
+    retry_hint: str = (
+        "Failures are recorded in __saturate/errors/; a plain re-run skips them. "
+        "Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
+    )
+
     def __init__(
         self,
         outdir: str | Path,
@@ -741,10 +748,8 @@ class ParquetSink:
         self._payload_order: tuple[str, ...] = tuple(n for n in resolved.names if n != "id")
         self._has_non_nullable: bool = has_non_nullable(pa.schema([f for f in resolved if f.name != "id"]))
         self._has_temporal: bool = any(has_temporal_leaf(f.type) for f in resolved)
-        self._has_dictionary: bool = any(has_dictionary_leaf(f.type) for f in resolved)
         self._schema_checked: bool = False
         self._buf: list[pa.RecordBatch | tuple[str, str]] = []
-        self._buf_weights: list[int] = []  # per-row byte weights parallel to _buf
         self._buf_bytes: int = 0
         self._buf_since: float | None = None  # monotonic time of the oldest buffered row
         self._pending: _PendingFlush | None = None  # stable pending flush for idempotent retries
@@ -792,7 +797,9 @@ class ParquetSink:
         )
         self._schema_checked = True
         self.error_only_ids = error_only
-        return done if retry_errors else done | error_only
+        if not retry_errors:
+            done |= error_only
+        return done
 
     def _check_existing_schema(self) -> None:
         """Verify existing on-disk part footers match `self._parquet_schema` once before the first
@@ -835,10 +842,12 @@ class ParquetSink:
             pass
         self._schema_checked = True
 
-    def _validate_and_size(self, record: dict[str, Any]) -> tuple[pa.RecordBatch, int]:
+    def _validate_and_size(
+        self, record: dict[str, Any], *, measure_bytes: bool = True
+    ) -> tuple[pa.RecordBatch, int]:
         """Validate a success record against `self._schema` and materialize an immutable 1-row
-        Arrow `RecordBatch` plus its Arrow byte size so buffered rows are detached from caller
-        mutations and normalized before flush."""
+        Arrow `RecordBatch` plus its Arrow byte size (when `measure_bytes` is True) so buffered
+        rows are detached from caller mutations and normalized before flush."""
         id_ = record["id"]
         payload = _success_payload(record)
         missing = [name for name in self._payload_order if name not in payload]
@@ -847,21 +856,18 @@ class ParquetSink:
                 f"ParquetSink: record {id_!r} is missing declared field(s): {missing} "
                 "(explicit None is allowed for nullable fields)"
             )
-        extra = outside_declared(payload, self._schema)
-        if extra:
-            raise ValueError(
-                f"ParquetSink: fields outside the declared schema: {extra}; declare them or omit them"
-            )
-        check_python_types(payload, self._schema)
+        validate_python_record(payload, self._schema)
         try:
             table = pa.Table.from_pylist([payload], schema=self._schema)
+        except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled):
+            raise
         except (pa.ArrowException, NotImplementedError) as e:
             raise ValueError(str(e)) from e
         if self._has_non_nullable:
             check_non_nullable(table)
         if self._has_temporal:
             check_python_materializable(table)
-        return table.to_batches()[0], max(1, table.nbytes)
+        return table.to_batches()[0], max(1, table.nbytes) if measure_bytes else 0
 
     def append(self, record: dict) -> None:
         if self._pending is not None:
@@ -883,14 +889,14 @@ class ParquetSink:
         else:
             try:
                 _validate_record_keys(record)
-                stored, nbytes = self._validate_and_size(record)
+                stored, est = self._validate_and_size(record, measure_bytes=track_bytes)
+            except (MemoryError, pa.ArrowMemoryError, pa.ArrowCancelled):
+                raise
             except (ValueError, TypeError, OverflowError) as e:
                 raise RowRejected(str(e)) from e
-            est = nbytes if track_bytes else 0
         if not self._buf:
             self._buf_since = time.monotonic()
         self._buf.append(stored)
-        self._buf_weights.append(est)
         self._buf_bytes += est
         if self._flush_due():
             self.flush()
@@ -939,16 +945,7 @@ class ParquetSink:
         uid = uuid.uuid4().hex[:8]
 
         if good_batches:
-            if self._has_dictionary and len(good_batches) > 1:
-                # PyArrow's ParquetWriter / combine_chunks fails (ArrowIndexError / segfault)
-                # when unifying multi-chunk tables with nested dictionary columns under nullable
-                # structs; rebuilding from the already-normalized 1-row batches produces a single
-                # unified dictionary chunk cleanly.
-                table = pa.Table.from_pylist(
-                    [batch.to_pylist()[0] for batch in good_batches], schema=self._schema
-                )
-            else:
-                table = pa.Table.from_batches(good_batches, schema=self._schema)
+            table = pa.Table.from_batches(good_batches, schema=self._schema)
             part_name = f"part-{ms}-{seq:06d}-{uid}.parquet"
             part_bytes = _parquet_bytes(table)
 
@@ -968,7 +965,6 @@ class ParquetSink:
         assert pending is not None
         self.rows_written += pending.row_count
         self._buf.clear()
-        self._buf_weights.clear()
         self._buf_bytes = 0
         self._buf_since = None
         self._pending = None
@@ -1346,7 +1342,9 @@ def _read_existing_id_sets(out_uri: str | Path, *, read_workers: int = 16) -> tu
 def read_existing_ids(out_uri: str | Path, *, retry_errors: bool = False, read_workers: int = 16) -> set[str]:
     """Return the ids a resume skips in a Parquet output directory, without creating it."""
     done, error_only = _read_existing_id_sets(out_uri, read_workers=read_workers)
-    return done if retry_errors else done | error_only
+    if not retry_errors:
+        done |= error_only
+    return done
 
 
 def _part_durability_reason(fs, part_path: str, *, local: bool) -> str | None:

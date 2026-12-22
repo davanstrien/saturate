@@ -35,7 +35,7 @@ import random
 import threading
 import time
 from types import SimpleNamespace
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import fsspec
 import pyarrow.parquet as pq
@@ -124,23 +124,19 @@ def scaled_retry_budget(monkeypatch):
     monkeypatch.setattr(saturate.transport, "BACKOFF_BASE_S", 0.01)
 
 
-class _Gated:
+class _Gated(saturate.pipeline.Results):
     """The results, passed on, but after the first one it waits for `gate`: a consumer that is
-    busy while the pipeline keeps finishing rows behind it. Stopping and taking waiting rows go
-    straight to the real results, as drain uses them on a cancel."""
+    busy while the pipeline keeps finishing rows behind it."""
 
-    def __init__(self, results, gate: asyncio.Event):
-        self._results, self._gate, self._first = results, gate, True
-        self.stop, self.take_waiting = results.stop, results.take_waiting
+    def __init__(self, results: saturate.pipeline.Results, gate: asyncio.Event):
+        super().__init__(results._run)
+        self._gate, self._first = gate, True
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
+    async def __anext__(self) -> Done:
         if not self._first:
             await self._gate.wait()
         self._first = False
-        return await self._results.__anext__()
+        return await super().__anext__()
 
 
 async def pipeline(
@@ -667,6 +663,34 @@ def test_drain_writer_failure_stops_producer_and_restores_results_release(stub):
     asyncio.run(asyncio.wait_for(go(), timeout=5.0))
 
 
+def test_custom_async_iterable_with_failed_attr_does_not_suppress_flush_error():
+    """An arbitrary AsyncIterable[Done] carrying an unrelated `.failed` attribute must never
+    suppress a final sink.flush() failure or the Option A EOF fail_fast check."""
+
+    class CustomStream:
+        failed = 1
+
+        def __init__(self, items: list[Done]):
+            self._items = items
+
+        def __aiter__(self):
+            return self._gen()
+
+        async def _gen(self):
+            for item in self._items:
+                yield item
+
+    class FlushFailingSink(RecordingSink):
+        def flush(self):
+            raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(drain(CustomStream([Done("r0", {}, {"reply": "ok"}, None)]), FlushFailingSink()))
+
+    with pytest.raises(FatalTransportError, match="all 1 rows failed"):
+        asyncio.run(drain(CustomStream([Done("r0", {}, None, "http 500")]), RecordingSink(), fail_fast=5))
+
+
 # --- cancellation and failure edges ---------------------------------------------------------
 
 
@@ -1136,25 +1160,27 @@ def test_a_second_cancel_during_the_hand_over_detaches_and_the_rows_still_land(m
             unstuck.wait(10)
             super().append(record)
 
-    class TenWaiting:
+    class TenWaiting(saturate.pipeline.Results):
         """One row, then nothing more arrives; ten more already finished and waiting."""
 
         def __init__(self):
+            super().__init__(cast(Any, SimpleNamespace(failure=None)))
             self.first = True
 
-        def __aiter__(self):
-            return self
+        def release(self, n: int = 1) -> None:
+            pass
 
-        async def __anext__(self):
+        async def __anext__(self) -> Done:
             if self.first:
                 self.first = False
                 return Done("r0", {}, {"reply": "x"}, None)
             await asyncio.sleep(30)
+            raise StopAsyncIteration
 
-        async def stop(self):
+        async def stop(self) -> None:
             pass
 
-        def take_waiting(self):
+        def take_waiting(self) -> list[Done]:
             return [Done(f"r{i}", {}, {"reply": "x"}, None) for i in range(1, 11)]
 
     sink = Stuck()

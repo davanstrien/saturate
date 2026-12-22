@@ -34,6 +34,7 @@ from saturate._protocol import (
     sink_hooks as sink_hooks,
 )
 from saturate.core import Done
+from saturate.pipeline import Results
 from saturate.settings import Setting
 from saturate.stats import Stats
 from saturate.transport import FatalTransportError, usage_tokens
@@ -70,26 +71,25 @@ async def drain(
     fail_fast = settings.coerce("drain()", (_FAIL_FAST,), {"fail_fast": fail_fast})["fail_fast"]
     fail_fast = max(0, fail_fast)
     stats = stats if stats is not None else Stats()
-    defer = getattr(results, "defer_release", None)
-    restore = getattr(results, "restore_release", None)
-    release_fn = getattr(results, "release", None)
-    on_release: Callable[[int], None] | None = None
-    if callable(defer) and callable(release_fn):
-        defer()
-        on_release = release_fn
+    is_results = isinstance(results, Results)
+    on_release: Callable[[int], None] | None = results.release if is_results else None
     writer = _Writer(sink, stats, fail_fast=fail_fast, on_release=on_release)
-    writer.start()
     caller_error: BaseException | None = None
     holding: Done | None = None  # taken from `results`, not yet with the writer
     try:
+        if is_results:
+            results.defer_release()
+        writer.start()
         async with _closing(results):
             with anyio.CancelScope() as reading:
                 writer.on_failure = reading.cancel  # a failed write stops the reading straight away
                 try:
+                    done: Done | None = None
                     async for done in results:
                         holding = done
                         await writer.put(done)
                         holding = None
+                        done = None
                 except asyncio.CancelledError as e:
                     if reading.cancel_called:  # the writer failed: the scope ends the reading
                         raise
@@ -98,7 +98,7 @@ async def drain(
                     caller_error = e
             cancelled = isinstance(caller_error, asyncio.CancelledError)
             # one cleanup, in order: the finished rows still waiting (on a cancel), then the end
-            producer_failed = bool(getattr(results, "failed", False))
+            producer_failed = results.failed if is_results else False
             cleanup = asyncio.ensure_future(
                 _close(
                     results,
@@ -108,10 +108,11 @@ async def drain(
                     failed=caller_error is not None or producer_failed,
                 )
             )
+            holding = None
             await _wait_out(cleanup, cancelled_before=cancelled)
     finally:
-        if callable(restore):
-            restore()
+        if is_results:
+            results.restore_release()
     # The first failure is the error. A failed write stops the reading at once, so drain ends
     # without an error of its own: an error the caller hit (a cancel included) came first.
     if caller_error is not None:
@@ -127,20 +128,18 @@ async def _close(
     results: AsyncIterable[Done], writer: _Writer, holding: Done | None, hand_over: bool, failed: bool
 ) -> None:
     """Finish the writing, in order: on a cancel, stop the run and hand over every finished row
-    still waiting; on writer failure, stop the producer before releasing queued permits so no
-    extra work starts during cleanup; then tell the writer there are no more and wait."""
-    stop = getattr(results, "stop", None)
+    still waiting; on writer failure, stop the producer during cleanup; then tell the writer
+    there are no more and wait."""
+    is_results = isinstance(results, Results)
     if hand_over:
         pending_handover: list[Done] = []
         if holding is not None:
             pending_handover.append(holding)
             holding = None
         try:
-            if stop is not None:
-                await stop()
-            take_waiting = getattr(results, "take_waiting", None)
-            if take_waiting is not None:
-                pending_handover.extend(take_waiting())
+            if is_results:
+                await results.stop()
+                pending_handover.extend(results.take_waiting())
             while pending_handover:
                 await writer.put(pending_handover.pop(0))
         except Exception as e:
@@ -149,9 +148,9 @@ async def _close(
             if pending_handover:
                 writer.release(len(pending_handover))
     else:
-        if writer.failure is not None and stop is not None:
+        if writer.failure is not None and is_results:
             try:
-                await stop()
+                await results.stop()
             except Exception as e:
                 log.warning(f"stopping producer after writer failure failed: {e!r}")
         if holding is not None:
@@ -246,11 +245,13 @@ class _Writer:
         try:
             while (batch := await self._next_batch()) is not None:
                 if batch:
+                    n = len(batch)
                     try:
                         if self.failure is None:
                             await self._call(self._append, batch)
                     finally:
-                        self.release(len(batch))
+                        batch = None
+                        self.release(n)
                 elif self.failure is None and self._oldest_unflushed is not None:
                     await self._call(self._flush)
         finally:

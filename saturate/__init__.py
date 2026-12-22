@@ -16,7 +16,6 @@ import inspect
 import json
 import logging
 import os
-import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
 from decimal import Decimal
@@ -524,17 +523,7 @@ def _retry_hint(stats: Stats, sink: Sink) -> str | None:
         counts.append(f"{_row_count(stats.rows_errored_prior)} skipped with only prior errors")
     if not counts:
         return None
-    sink_mod = sys.modules.get("saturate.sink")
-    parquet_sink_cls = getattr(sink_mod, "ParquetSink", None) if sink_mod is not None else None
-    if isinstance(parquet_sink_cls, type) and isinstance(sink, parquet_sink_cls):
-        advice = (
-            "Failures are recorded in __saturate/errors/; a plain re-run skips them. "
-            "Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
-        )
-    elif isinstance(sink, FileSink):
-        advice = "Failed rows leave no file. Fix the cause, then re-run the same command to retry them."
-    else:
-        advice = "Check how your sink handles errors and retries."
+    advice = sink_hooks(sink).retry_hint or "Check how your sink handles errors and retries."
     return "; ".join(counts) + ". " + advice
 
 

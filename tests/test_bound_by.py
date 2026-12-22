@@ -276,8 +276,9 @@ def test_advisor_names_a_slow_sink():
     run = ticks("sink", 4, stage_s=1.5) + ticks("engine", 4, t0=8.0)  # 6 s of sink wait over a 16 s run
     (hint,) = advise_input(run)
     assert hint == (
-        "SINK-BOUND: the writer stalled admission for 38% of the run; raise ParquetSink(flush_every=...), "
-        "or, if writing to a dataset repo, use a bucket (hf://buckets/...) or local disk instead"
+        "SINK-BOUND: admission stalled on the backlog/writer for 38% of the run; "
+        "raise backlog= (if set small) or sink flush_every/flush_bytes, "
+        "or write to a bucket (hf://buckets/...) or local disk instead of a dataset repo"
     )
     assert advise_input(ticks("sink", 2, stage_s=1.5) + ticks("engine", 8, t0=4.0)) == []  # 20% < 30%
     assert advise_input(ticks("sink", 2, stage_s=1.5)) == []  # under three ticks: too short to diagnose

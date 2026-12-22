@@ -38,7 +38,11 @@ class FileSink:
     manifest; failed rows leave no file and retry on the next run.
     """
 
+    retry_hint: str = "Failed rows leave no file. Fix the cause, then re-run the same command to retry them."
+
     def __init__(self, outdir: str | Path, ext: str = ".txt", key: str = "text"):
+        if key in ("id", "error"):
+            raise ValueError(f"FileSink: key cannot be reserved field {key!r}")
         if (
             not ext.startswith(".")
             or len(ext) < 2

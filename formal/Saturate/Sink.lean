@@ -195,9 +195,8 @@ private theorem finish_after_retries (p : PendingFlush) (w : Publication) (masks
 
 structure Buffer where
   rows : List Row
-  weights : List Nat
 
-def Buffer.empty : Buffer := ⟨[], []⟩
+def Buffer.empty : Buffer := ⟨[]⟩
 
 /-- `_commit_pending`: appends are refused while a pending flush is unresolved,
 so committing clears the buffer completely. -/
@@ -238,23 +237,21 @@ parts would make the *entire* reader raise. Historical errors survive healing.
 Appends are refused while a pending flush is unresolved, so committing clears
 the buffer completely. -/
 theorem pending_flush_idempotent_convergence (p : PendingFlush) (fs : Disk) (masks : List Mask)
-    (clear : ¬∃ name, Blocked fs name) (weights : List Nat)
-    (aligned : weights.length = p.rowCount) :
+    (clear : ¬∃ name, Blocked fs name) :
     let partials := masks.foldl (writePending p) (startWrite fs)
     let final := writePending p partials allKeys
-    let buf : Buffer := ⟨p.rows, weights⟩
+    let buf : Buffer := ⟨p.rows⟩
     final = writePending p (startWrite fs) allKeys ∧
     (∀ k, (partials k).written = true → remaining p partials k = false ∧ final k = partials k) ∧
     (∀ k file, payload p k = some file → final k = ⟨some file, true⟩) ∧
     (∃ ids, readOutput (disk final) = .ok ids ∧ ∀ id, .success id ∈ p.rows → ids id) ∧
     (∀ id msg, .failure id msg ∈ p.rows → readErrors (disk final) false id ∧
       (¬successes (disk final) id → readErrors (disk final) true id)) ∧
-    buf.rows.length = buf.weights.length ∧
     commitPending p buf = Buffer.empty := by
   simp only
   refine ⟨finish_after_retries _ _ _, fun k => retry_skips_written _ _ _ k, ?_⟩
   rw [finish_after_retries]
-  refine ⟨?_, ⟨_, ite_eq_right (clear_after_write p fs clear), success_durable p fs⟩, ?_, aligned.symm, rfl⟩
+  refine ⟨?_, ⟨_, ite_eq_right (clear_after_write p fs clear), success_durable p fs⟩, ?_, rfl⟩
   · intro k file hf; simp [writePending, remaining, startWrite, allKeys, hf]
   · intro id msg hm
     have hist := error_durable p fs id msg hm

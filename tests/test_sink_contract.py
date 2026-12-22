@@ -3,6 +3,7 @@ plus strict FileSink binary/text/resume/snapshot tests."""
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,12 +17,14 @@ import saturate
 import saturate.file_sink
 import saturate.sink
 from saturate import (
+    Done,
     FatalTransportError,
     FileSink,
     Fixed,
     ParquetSink,
     RowRejected,
     Sink,
+    drain,
     pump,
     read_errors,
     read_output,
@@ -634,3 +637,78 @@ def test_snapshot_buffers_handles_nested_lists_tuples_dags_and_cycles():
 
     lazy_snap = _snapshot_buffers({"lazy": LazyBufs()})
     assert lazy_snap["lazy"] == {f"k{i}": f"val-k{i}".encode() for i in range(64)}
+
+
+def test_file_sink_rejects_reserved_keys(tmp_path: pathlib.Path):
+    """FileSink refuses reserved protocol keys 'id' and 'error' before creating the directory."""
+    for reserved in ("id", "error"):
+        out = tmp_path / f"bad-{reserved}"
+        with pytest.raises(ValueError, match=f"reserved field {reserved!r}"):
+            FileSink(out, ext=".txt", key=reserved)
+        assert not out.exists()
+
+
+def test_arrow_memory_and_cancel_errors_abort_drain_not_durable_schema_error(
+    tmp_path: pathlib.Path, monkeypatch
+):
+    """Arrow resource/cancellation failures (ArrowMemoryError, ArrowCancelled, MemoryError) in
+    from_pylist or temporal to_pylist must abort drain() rather than being turned into durable
+    'schema' row errors in __saturate/errors/."""
+    import datetime as dt
+
+    from saturate.schema import check_temporal_array
+
+    out = tmp_path / "oom_abort"
+    sink = ParquetSink(out, {"text": str}, flush_every=10)
+    real_from_pylist = pa.Table.from_pylist
+    calls = 0
+
+    class _TableProxy:
+        @staticmethod
+        def from_pylist(mapping, schema=None, metadata=None):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise pa.ArrowMemoryError("oom")
+            return real_from_pylist(mapping, schema=schema, metadata=metadata)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(pa.Table, name)
+
+    class _PaProxy:
+        Table = _TableProxy()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(pa, name)
+
+    monkeypatch.setattr(saturate.sink, "pa", _PaProxy())
+
+    async def rows():
+        yield Done("r1", {}, {"text": "ok"}, None)
+        yield Done("r2", {}, {"text": "boom"}, None)
+
+    with pytest.raises(pa.ArrowMemoryError, match="oom"):
+        asyncio.run(drain(rows(), sink))
+
+    assert dict(read_output(out)) == {"r1": {"text": "ok"}}
+    assert list(read_errors(out, unresolved_only=False)) == []
+
+    # check_temporal_array must also re-raise resource/cancellation failures directly.
+    class FakeTemporalArray:
+        type = pa.timestamp("us")
+
+        def __init__(self, exc: BaseException):
+            self._exc = exc
+
+        def to_pylist(self):
+            raise self._exc
+
+    for exc in (pa.ArrowMemoryError("oom"), pa.ArrowCancelled("cancelled"), MemoryError("py oom")):
+        with pytest.raises(type(exc)):
+            check_temporal_array("ts", FakeTemporalArray(exc))
+
+    # Sanity: non-resource temporal error still maps to ValueError.
+    with pytest.raises(ValueError, match="temporal value"):
+        check_temporal_array("ts", FakeTemporalArray(ValueError("out of range")))
+    # And normal temporal values still pass.
+    check_temporal_array("ts", pa.array([dt.datetime(2026, 1, 1)], type=pa.timestamp("us")))

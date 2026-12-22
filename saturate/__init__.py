@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import importlib.metadata
 import inspect
 import json
@@ -41,7 +42,7 @@ from saturate.source import (
     skip_done,
     stream,
 )
-from saturate.sources import bucket_rows, dataset_rows
+from saturate.sources import Rows, bucket_rows, dataset_rows, parquet_rows
 from saturate.stats import Stats
 from saturate.telemetry import Tick, advise_input, bound_by_counts, cut_reasons
 from saturate.transport import (
@@ -126,8 +127,10 @@ __all__ = [
     "content_id",
     "prepare_ahead",
     "FatalTransportError",
+    "Rows",
     "dataset_rows",
     "bucket_rows",
+    "parquet_rows",
 ]
 try:
     __version__ = importlib.metadata.version("saturate")
@@ -353,12 +356,11 @@ def pump(
         the rows whose id belongs to shard `rank` — `shard_of(id, world) == rank`, a hash of the
         id (CONTRACT §2) — and labels its telemetry, stats and completion marker with it. Give
         every Job the same `rows` and its own rank; the shards are disjoint and together cover
-        the input. For large objects, pass the same `shard`
-        to the source too (`bucket_rows(..., shard=)`, `dataset_rows(..., shard=)`): it then
-        skips the other shards' rows before it fetches or decodes them. A source sharded
-        differently from pump() leaves the run nothing to process. Input you split yourself
-        must be split by `shard_of` (or `shard_select`); split any other way, pass no `shard`
-        and give each Job its own output.
+        the input. For `Rows` sources (`dataset_rows`, `parquet_rows`, `bucket_rows`), pass
+        `shard` once on `pump()`: it pushes down automatically (skipping other shards before
+        fetching or decoding) and raises if the source was given a different `shard`. Input you
+        split yourself must be split by `shard_of` (or `shard_select`); split any other way,
+        pass no `shard` and give each Job its own output.
     read_timeout: seconds to wait for the next part of a response (long generations are
         legitimate). 0 or None: no read limit; None needs an explicit retry_budget_s.
     retry_budget_s: active-work budget for one row's attempts, retries and backoff included.
@@ -527,6 +529,18 @@ def _retry_hint(stats: Stats, sink: Sink) -> str | None:
     return "; ".join(counts) + ". " + advice
 
 
+class _PrecomputedDone:
+    """Carries a pre-scanned `(done_ids, error_only_ids)` snapshot into `skip_done()` so
+    `pump()` never invokes `sink.existing_ids()` more than once per run."""
+
+    def __init__(self, done_ids: set[str], error_only_ids: set[str]) -> None:
+        self._done_ids = done_ids
+        self.error_only_ids = error_only_ids
+
+    def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        return self._done_ids
+
+
 async def _pump(
     rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
@@ -556,16 +570,42 @@ async def _pump(
     hdrs = {"User-Agent": USER_AGENT + (" (agent)" if agent else ""), **(extra_headers or {})}
     t0 = time.monotonic()
 
-    pending: Iterator[tuple[str, dict[str, Any]]] = stream(rows, id_key=id_key, id_fn=id_fn)
-    if select_shard:
-        pending = shard_select(pending, *shard)
-    pending = skip_done(pending, sink, retry_errors=retry_errors, stats=stats)
+    hooks = sink_hooks(sink)
+    if isinstance(rows, Rows):
+        if id_fn is not None or id_key is not None:
+            raise TypeError(
+                "id_key/id_fn apply to dict rows, but this source yields (id, row) "
+                "pairs that already carry an id; drop id_key/id_fn or pass dicts"
+            )
+        push_shard = shard if select_shard else None
+        rows._check_pushdown_shard(push_shard)
+        if hooks.begin_run is not None:
+            hooks.begin_run(shard)  # initialize sink before scanning (preserves custom sink lifecycle)
+        done_ids = await asyncio.to_thread(functools.partial(sink.existing_ids, retry_errors=retry_errors))
+        error_only = hooks.error_only_ids() if not retry_errors else set()
+
+        def on_skip(rid: str) -> None:
+            stats.rows_total += 1
+            stats.rows_done_prior += 1
+            if rid in error_only:
+                stats.rows_errored_prior += 1
+
+        pushed = rows._pushdown(shard=push_shard, skip=done_ids, on_skip=on_skip)
+        pending: Iterator[tuple[str, dict[str, Any]]] = skip_done(
+            pushed,
+            _PrecomputedDone(done_ids, error_only),
+            retry_errors=retry_errors,
+            stats=stats,
+        )
+    else:
+        pending = stream(rows, id_key=id_key, id_fn=id_fn)
+        if select_shard:
+            pending = shard_select(pending, *shard)
+        pending = skip_done(pending, sink, retry_errors=retry_errors, stats=stats)
+        if hooks.begin_run is not None:
+            hooks.begin_run(shard)  # this run's telemetry gets its own file, whatever the last run did
     if order is not None:
         pending = _apply_order(pending, order)
-
-    hooks = sink_hooks(sink)
-    if hooks.begin_run is not None:
-        hooks.begin_run(shard)  # this run's telemetry gets its own file, whatever the last run did
 
     async with (
         _periodic_telemetry(hooks, shard) as (on_tick, flush_telemetry),

@@ -21,10 +21,27 @@ def test_top_level_and_non_parquet_exports_stay_io_free():
     _run_cold(
         "import sys; "
         "import saturate; "
-        "from saturate import FileSink, RowRejected, drain, skip_done, dataset_rows, bucket_rows; "
+        "from saturate import ("
+        "FileSink, RowRejected, Rows, drain, skip_done, dataset_rows, bucket_rows, parquet_rows"
+        "); "
         "assert issubclass(RowRejected, ValueError); "
         "assert {'ParquetSink', 'read_output', 'read_errors', 'ArrowSchemaLike'} <= set(dir(saturate)); "
+        "assert list(dataset_rows([{'text': 'hi'}])) == [('train:000000000', {'text': 'hi'})]; "
         "loaded = {'pyarrow', 'fsspec', 'datasets'} & sys.modules.keys(); "
+        "assert not loaded, f'unexpectedly imported: {sorted(loaded)}'"
+    )
+
+
+def test_bucket_rows_stays_arrow_and_datasets_free_without_schema_access(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"hello")
+    _run_cold(
+        "import sys; "
+        "from saturate import bucket_rows; "
+        f"rows = bucket_rows({str(tmp_path / '*.txt')!r}, root={str(tmp_path)!r}); "
+        "assert list(rows) == [('a.txt', {'path': "
+        + repr(str(tmp_path / "a.txt"))
+        + ", 'bytes': b'hello'})]; "
+        "loaded = {'pyarrow', 'datasets'} & sys.modules.keys(); "
         "assert not loaded, f'unexpectedly imported: {sorted(loaded)}'"
     )
 

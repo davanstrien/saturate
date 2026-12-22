@@ -26,7 +26,7 @@ from typing import Any, Literal
 
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from saturate.http import HttpClient, Reply, TransportError, multipart, resendable
+from saturate.http import HttpClient, Reply, TransportError, open_multipart, resendable
 
 log = logging.getLogger(__name__)
 
@@ -856,75 +856,79 @@ async def _send(
     before_send: Callable[[], float | None] | None = None,
     on_attempt: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
 ) -> Reply:
-    """One attempt on the wire. Reconstructs multipart bodies, then inside an isolated child task
+    """One attempt on the wire. Reconstructs multipart bodies (opening any local `Path` files
+    fresh for this attempt and closing them on exit), then inside an isolated child task
     revalidates `before_send` right before dispatch (so breaker/deadline/budget changes during
-    task scheduling are caught before posting) and arms `asyncio.timeout` via `reschedule()`.
-    Async cleanup is drained under a single cancel even on repeated caller cancellation."""
-    form = multipart(req.data, req.files or {}) if req.kind == "multipart" else None
-    loop = asyncio.get_running_loop()
-    eff_cap: float | None = cap_s
-    cm = asyncio.timeout(None)
+    multipart prep or task scheduling are caught before posting) and arms `asyncio.timeout` via
+    `reschedule()`. Async cleanup is drained under a single cancel even on repeated cancellation."""
+    form_cm = (
+        open_multipart(req.data, req.files or {}) if req.kind == "multipart" else contextlib.nullcontext(None)
+    )
+    with form_cm as form:
+        loop = asyncio.get_running_loop()
+        eff_cap: float | None = cap_s
+        cm = asyncio.timeout(None)
 
-    async def _run_post() -> Reply:
-        nonlocal eff_cap
-        if before_send is not None:
-            live_cap = before_send()
-            if live_cap is not None and math.isfinite(live_cap):
-                eff_cap = live_cap if eff_cap is None else min(eff_cap, live_cap)
-        finite = eff_cap is not None and math.isfinite(eff_cap)
-        if finite:
-            assert eff_cap is not None
-            cm.reschedule(loop.time() + max(0.0, eff_cap))
-        timeouts = client.timeouts.capped(eff_cap) if finite else None
-        with on_attempt() if on_attempt is not None else contextlib.nullcontext():
+        async def _run_post() -> Reply:
+            nonlocal eff_cap
+            if before_send is not None:
+                live_cap = before_send()
+                if live_cap is not None and math.isfinite(live_cap):
+                    eff_cap = live_cap if eff_cap is None else min(eff_cap, live_cap)
+            finite = eff_cap is not None and math.isfinite(eff_cap)
             if finite:
-                return await client.post(url, json=req.json, form=form, timeouts=timeouts)
-            return await client.post(url, json=req.json, form=form)
+                assert eff_cap is not None
+                cm.reschedule(loop.time() + max(0.0, eff_cap))
+            timeouts = client.timeouts.capped(eff_cap) if finite else None
+            with on_attempt() if on_attempt is not None else contextlib.nullcontext():
+                if finite:
+                    return await client.post(url, json=req.json, form=form, timeouts=timeouts)
+                return await client.post(url, json=req.json, form=form)
 
-    task: asyncio.Task[Reply] | None = None
-    cancel_sent = False
+        task: asyncio.Task[Reply] | None = None
+        cancel_sent = False
 
-    async def _drain() -> asyncio.CancelledError | None:
-        nonlocal cancel_sent
-        if task is None:
-            return None
-        if not task.done() and not cancel_sent:
-            cancel_sent = True
-            task.cancel()  # single cancel only: never interrupt async finally cleanup!
-        caller_cancel: asyncio.CancelledError | None = None
-        while not task.done():
-            try:
-                await asyncio.wait({task})
-            except asyncio.CancelledError as e:
-                caller_cancel = caller_cancel or e
-        return caller_cancel
+        async def _drain() -> asyncio.CancelledError | None:
+            nonlocal cancel_sent
+            if task is None:
+                return None
+            if not task.done() and not cancel_sent:
+                cancel_sent = True
+                task.cancel()  # single cancel only: never interrupt async finally cleanup!
+            caller_cancel: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError as e:
+                    caller_cancel = caller_cancel or e
+            return caller_cancel
 
-    try:
         try:
-            async with cm:
-                task = asyncio.create_task(_run_post())
-                return await asyncio.shield(task)
-        except TimeoutError:
-            if not cm.expired():
-                raise
-            caller_cancel = await _drain()
+            try:
+                async with cm:
+                    task = asyncio.create_task(_run_post())
+                    return await asyncio.shield(task)
+            except TimeoutError:
+                if not cm.expired():
+                    raise
+                caller_cancel = await _drain()
+                if caller_cancel is not None:
+                    raise caller_cancel from None
+                assert task is not None
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is None:
+                        return task.result()
+                    if isinstance(exc, (FatalTransportError, _BudgetExpired, _Reacquire)):
+                        raise exc from None
+                assert eff_cap is not None
+                raise TimeoutError(f"attempt timed out after {eff_cap:g}s") from None
+        finally:
+            caller_cancel = await _drain() if task is not None and not task.done() else None
+            if task is not None and task.done() and not task.cancelled():
+                task.exception()  # mark retrieved on every exit (incl. simultaneous finish + cancel)
             if caller_cancel is not None:
-                raise caller_cancel from None
-            assert task is not None
-            if not task.cancelled():
-                exc = task.exception()
-                if exc is None:
-                    return task.result()
-                if isinstance(exc, (FatalTransportError, _BudgetExpired, _Reacquire)):
-                    raise exc from None
-            assert eff_cap is not None
-            raise TimeoutError(f"attempt timed out after {eff_cap:g}s") from None
-    finally:
-        caller_cancel = await _drain() if task is not None and not task.done() else None
-        if task is not None and task.done() and not task.cancelled():
-            task.exception()  # mark retrieved on every exit (incl. simultaneous finish + cancel)
-        if caller_cancel is not None:
-            raise caller_cancel
+                raise caller_cancel
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:

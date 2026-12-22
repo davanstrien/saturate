@@ -1289,3 +1289,166 @@ def test_a_token_count_is_a_non_negative_int_or_zero(value, expected):
 )
 def test_usage_tokens_accepts_input_and_output_tokens(usage, expected):
     assert transport.usage_tokens({"usage": usage}) == expected
+
+
+@pytest.mark.parametrize("fail_status", [500, 429])
+def test_path_multipart_replays_full_bytes_on_retry_and_closes_fds(tmp_path, monkeypatch, fail_status):
+    """A Path upload replays full bytes cleanly after HTTP 500/429 and closes its FD after
+    every attempt (including failed attempts and task cancellation)."""
+    import builtins
+    import io
+
+    from saturate.http import HttpClient
+    from saturate.transport import make_multipart_request
+
+    payload = b"WAVE-FULL-CONTENT-" * 200
+    clip = tmp_path / "audio.wav"
+    clip.write_bytes(payload)
+
+    opened: list[io.BufferedReader] = []
+    real_open = builtins.open
+
+    def tracking_open(file, mode="r", *a, **kw):
+        f = real_open(file, mode, *a, **kw)
+        if str(file) == str(clip):
+            opened.append(f)
+        return f
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+    monkeypatch.setattr(transport, "next_wait", lambda delay, ra=None: (0.0, delay * 2))
+
+    received: list[bytes] = []
+    attempt_num = 0
+
+    async def handle(reader, writer):
+        nonlocal attempt_num
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                (
+                    int(line.split(b":")[1])
+                    for line in head.split(b"\r\n")
+                    if line.lower().startswith(b"content-length:")
+                ),
+                0,
+            )
+            body = await reader.readexactly(length)
+            received.append(body)
+            attempt_num += 1
+            if attempt_num == 1:
+                hdr = f"HTTP/1.1 {fail_status} Fail\r\nContent-Length: 4\r\n\r\nfail".encode()
+                writer.write(hdr)
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b'Content-Length: 14\r\n\r\n{"text": "ok"}'
+                )
+            await writer.drain()
+        finally:
+            writer.close()
+
+    async def run_retry():
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server, HttpClient() as client:
+            req = make_multipart_request(
+                "/audio/transcriptions",
+                {"model": "whisper"},
+                {"file": ("audio.wav", clip, "audio/wav")},
+            )
+            return await call_endpoint(
+                client,
+                f"http://127.0.0.1:{port}",
+                req,
+                Breaker(),
+                lambda _a: None,
+            )
+
+    resp, fail = asyncio.run(run_retry())
+    assert fail is None and resp is not None and resp.body == {"text": "ok"}
+    assert len(received) == 2
+    assert all(payload in body for body in received)
+    assert len(opened) == 2 and all(f.closed for f in opened)
+
+    # Task cancellation mid-request also closes the opened file handle deterministically.
+    opened.clear()
+    started = asyncio.Event()
+
+    async def hang_handle(reader, writer):
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            writer.close()
+
+    async def run_cancel():
+        server = await asyncio.start_server(hang_handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server, HttpClient() as client:
+            req = make_multipart_request("/audio/transcriptions", None, {"file": clip})
+            task = asyncio.create_task(transport._send(client, f"http://127.0.0.1:{port}/upload", req))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run_cancel())
+    assert len(opened) == 1 and opened[0].closed
+
+
+def test_missing_path_multipart_fails_as_row_error_without_tripping_breaker(tmp_path):
+    """Missing local Paths (even > Breaker.threshold) fail cleanly as non-retryable
+    client: FileNotFoundError row errors in pump() without retrying or tripping the breaker."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from saturate import Fixed, ParquetSink, make_multipart_request, pump, read_errors
+
+    class _MultipartHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MultipartHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        good = tmp_path / "good.wav"
+        good.write_bytes(b"RIFF")
+        out = tmp_path / "out"
+        rows = [{"id": "ok", "path": good}] + [
+            {"id": f"gone-{i}", "path": tmp_path / f"missing-{i}.wav"} for i in range(10)
+        ]
+
+        stats = pump(
+            rows,
+            lambda r: make_multipart_request(
+                "/audio/transcriptions", {"model": "m"}, {"file": ("a.wav", r["path"], "audio/wav")}
+            ),
+            lambda r, body: {"ok": bool(body["ok"])},
+            endpoint=f"http://127.0.0.1:{port}/v1",
+            output=ParquetSink(out, {"ok": bool}),
+            window=Fixed(2),
+            id_key="id",
+            fail_fast=0,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert (stats.rows_processed, stats.rows_failed) == (1, 10)
+    assert stats.breaker_opens == 0
+    assert stats.retries == 0
+    assert stats.error_counts == {"client: FileNotFoundError": 10}
+    errs = dict(read_errors(out))
+    assert len(errs) == 10 and all("client: FileNotFoundError" in msg for msg in errs.values())

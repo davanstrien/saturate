@@ -404,14 +404,15 @@ def pump(
     order: callable transforming the pending (id, row) stream after resume/dedup (skip_done)
         and before the run starts — e.g. a tumbling-window `sort_window` for prefix-cache
         locality or length bucketing (a recipe is in docs/guide.md). It runs lazily on the
-        reader thread, after skip_done, so resume still does one manifest scan and Stats stay
+        reader thread, after skip_done, so resume still scans the output once and Stats stay
         exact. It must yield an exact permutation of the (id, row) pairs it received: do not
         drop, duplicate, or fabricate rows. Truncated, duplicate, unknown, or dropped rows
         fail the run with RowsLostError/ValueError and write no completion marker.
     route: path appended to `endpoint` when to_request returns a plain dict.
     headers: extra HTTP headers merged over the default User-Agent.
-    retry_errors: Parquet resume skips both successes and errors by default. True retries
-        ids with only errors; an id with any success is still skipped.
+    retry_errors: Resume skips both successes and recorded errors by default (for sinks
+        implementing `ErrorSink`, e.g. `ParquetSink` and `JsonlSink`). True retries ids with
+        only errors (and skips scanning error files); an id with any success is still skipped.
     id_key: row field to use as the row id (default: content hash of the row).
     id_fn: callable row -> id, an alternative to id_key. Ids are converted to strings;
         None and the empty string are rejected at runtime.

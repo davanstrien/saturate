@@ -82,8 +82,8 @@ class JsonlSink:
         create: bool = True,
         read_workers: int = 16,
     ) -> None:
-        """`create=False` opens the output for reading only: no repo, bucket or directory is
-        created, and a missing output reads as empty."""
+        """`create=False` opens an existing output without creating a repo, bucket, or directory
+        upfront; a missing output reads as empty (`success_ids()` / `error_ids()`)."""
         checked_every, checked_bytes, checked_interval = _coerce_flush_settings(
             "JsonlSink", flush_every, flush_bytes, flush_interval_s
         )

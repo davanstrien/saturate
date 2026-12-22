@@ -52,9 +52,9 @@ _MAX_TOKEN_COUNT = 10**15  # bounds per-response accounting against int-str limi
 class FatalTransportError(RuntimeError):
     """Run-level failure: aborts the run — never a durable row error. Raised when the circuit
     breaker gives up (the shared outage outlives `max_open_s`), when a breaker-failing half-open
-    trial cannot resend a one-shot multipart request (its files are not held in memory as
-    bytes, e.g. an open file), and by `through()`/`pump()` when `fail_fast` trips or a
-    controller tick loop dies."""
+    trial cannot resend a one-shot multipart request (its files are neither bytes in memory nor
+    a local `Path`, e.g. an open file handle), when a controller tick loop dies, or by
+    `drain()`/`pump()` when `fail_fast` trips."""
 
 
 class _Reacquire(Exception):
@@ -167,7 +167,11 @@ def make_multipart_request(
     *,
     response: ResponseMode = "json",
 ) -> Request:
-    """Build a multipart POST request to `route`."""
+    """Build a multipart POST request to `route`.
+
+    Each entry in `files` is `(filename, content[, content_type])` or a bare `Path` / bytes /
+    file object. `bytes`, `bytearray`, `BytesIO`, and local `Path` entries are replayable across
+    retries and breaker recovery trials (a `Path` is opened and closed per attempt)."""
     if data is not None and not isinstance(data, Mapping):
         raise TypeError(
             f"make_multipart_request requires a mapping or None for data, got {type(data).__name__}"

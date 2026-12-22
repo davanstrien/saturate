@@ -27,8 +27,9 @@ uv run examples/classify.py --endpoint "$endpoint" --limit 4
 
 Only `r3` and `r4` need requests. Re-run after an interruption to resume. To adapt the example,
 replace `REVIEWS` with your own `id`/`text` rows and edit `LABELS` and the prompt in `to_request`.
-For large Parquet files, stream batches with
-`pq.ParquetFile(f, pre_buffer=False).iter_batches(columns=..., use_threads=False)` (see
+For large Parquet files, stream directly with
+`parquet_rows(path, columns=["text"], ids=("column", "id"), limit=args.limit)` (dropping
+`id_key="id"` on `pump()` since `parquet_rows` already yields `(id, row)` pairs — see
 [Preparing input](guide.md#preparing-input)) rather than loading the whole table into memory.
 Keep ids unique and stable. **Use a fresh `--run-name` when the model, prompt, labels or input
 snapshot changes**: resume looks only at ids, not at what you asked about them.

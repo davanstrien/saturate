@@ -1,8 +1,7 @@
 # saturate
 
-**Data → model → nicer data.** Crash-safe, self-tuning batch inference for any
-OpenAI-compatible endpoint — for your own scripts or bulk jobs run by a coding agent.
-Writes resumable Parquet you can publish.
+**Data → model → nicer data.** Crash-safe, self-tuning batch inference for any OpenAI-compatible
+endpoint — for your own scripts or bulk jobs run by a coding agent.
 
 <picture>
   <source media="(prefers-reduced-motion: no-preference)" srcset="./docs/assets/saturate.svg">
@@ -11,35 +10,37 @@ Writes resumable Parquet you can publish.
        alt="saturate cuts the parallel request limit from 5 to 3 when the OCR endpoint is busy. After an interruption it skips 4,450 saved pages and adds the remaining 550 to Parquet without duplicates.">
 </picture>
 
-Each blue lane is one request slot — if three deliver the same throughput as five, `saturate`
-prefers three. On the
-[real OCR rerun](https://github.com/davanstrien/saturate/blob/v0.3.7/spikes/RESULTS.md#L222-L226),
-it settled at 58 slots and processed only the remaining 550 pages. Works the same for
-[classification](https://github.com/davanstrien/saturate/blob/main/docs/batch-classification.md),
-[embeddings, and transcription](#other-routes).
+- **Inference core** (`AdaptiveClient`, `Auto`, `AdaptiveLimiter`, `through`) tunes concurrency
+  from delivered throughput, latency, wire occupancy, and backpressure — importing it never loads
+  `pyarrow`, `fsspec`, or `datasets`.
+- **Choose your I/O flavour:** fixed-schema `ParquetSink`, schemaless `JsonlSink`, local
+  `FileSink`, or a ~20-line custom `Sink` (SQLite, DuckDB, LanceDB, Postgres, S3).
+- **Any input:** plain Python iterables of dicts or `(id, dict)` pairs, plus typed `Rows` helpers
+  (`dataset_rows`, `parquet_rows`, `bucket_rows`, `Rows.from_iterable`).
 
 ```bash
-uv pip install saturate        # or: pip install saturate
-uv pip install 'saturate[hf]'  # adds huggingface_hub + datasets for hf:// outputs and dataset_rows
+uv pip install saturate        # core + ParquetSink, JsonlSink, FileSink, parquet_rows, bucket_rows
+uv pip install 'saturate[hf]'  # adds huggingface_hub + datasets for hf:// URIs and dataset_rows
 ```
 
-> **Experimental (0.x).** APIs can change without deprecation — pin `saturate==0.4.1` and read
+> **Experimental (0.x).** APIs can change without deprecation — pin `saturate==0.5.0` and read
 > [CHANGELOG.md](https://github.com/davanstrien/saturate/blob/main/CHANGELOG.md) before upgrading.
 
-Jump to: [Quickstart](#quickstart) · [Why saturate](#why-saturate) ·
-[Built for coding agents](#built-for-coding-agents) · [What you get](#what-you-get) ·
-[Scaling](#scaling-fan-out-to-storage) · [Composable layer](#the-composable-layer) ·
+Jump to: [Quickstart](#quickstart) · [Choose your output sink](#choose-your-output-sink) ·
+[Augment datasets](#augment-a-dataset-zero-joins) · [Custom sinks](#bring-your-own-sink-sqlite-lancedb-duckdb) ·
+[Coding agents & HF Jobs](#built-for-coding-agents-and-hf-jobs) · [Scaling](#scaling-fan-out-to-storage) ·
+[Inference core](#pure-inference-core-and-composable-layer) ·
 [Guide](https://github.com/davanstrien/saturate/blob/main/docs/guide.md)
 
 ## Quickstart
 
-Point `pump()` at any OpenAI-compatible server — vLLM, SGLang, llama.cpp, Ollama, an Inference
-Endpoint, or a hosted API — and give it two functions (`to_request` and `parse`):
+Point `pump()` at any OpenAI-compatible server (vLLM, SGLang, llama.cpp, Ollama, TEI, or a hosted
+API), pass your `to_request` and `parse` functions, and choose a sink:
 
 ```python
 import json
 
-from saturate import pump
+from saturate import ParquetSink, pump
 
 MODEL = "google/gemma-4-E4B-it"
 
@@ -68,145 +69,283 @@ def parse(row: dict, body: dict) -> dict:
     }
 
 
+sink = ParquetSink("labeled/", schema={"text": str, "label": str})
 stats = pump(
     load_tickets("tickets.jsonl"),  # any iterable of dicts — streams lazily
     to_request,
     parse,
     endpoint="http://localhost:8000/v1",  # vLLM, SGLang, llama.cpp, Ollama, …
-    output="labeled/",  # local dir, hf://datasets/..., or hf://buckets/...
+    output=sink,
 )
 ```
 
-Against a hosted API with no GPU (HF Inference Providers, OpenAI, OpenRouter), pass its URL
-and bearer token — see [Hosted APIs](#hosted-apis). For a zero-setup runnable sample against
-any running server, try
+For runnable scripts against any running server (or HF Jobs), see
 [examples/classify.py](https://github.com/davanstrien/saturate/blob/main/examples/classify.py)
-(`uv run examples/classify.py --endpoint http://localhost:8000/v1 --limit 2`).
+(`uv run examples/classify.py --endpoint http://localhost:8000/v1 --limit 2`) and
+[examples/custom_sink.py](https://github.com/davanstrien/saturate/blob/main/examples/custom_sink.py).
 
-**On Hugging Face (or no server running)?** Swap in `dataset_rows` and an `hf://` output, and
-let `Engine` boot and health-gate vLLM, SGLang, or llama.cpp in the same Job (e.g. a single GPU
-Job on HF Jobs):
+**On Hugging Face Jobs (or no server running)?** Swap in `dataset_rows` and an `hf://` output,
+and let `Engine` boot and health-gate vLLM, SGLang, or llama.cpp in the same GPU Job:
 
 ```python
-from saturate import Engine, dataset_rows, pump
+from saturate import Engine, ParquetSink, dataset_rows, pump
 
 rows = dataset_rows("you/tickets", columns=["text"])  # streams from the Hub
+sink = ParquetSink(
+    "hf://datasets/you/tickets-labeled/data",  # or hf://buckets/...
+    schema=rows.schema_with({"label": str}),
+)
 
 with Engine(MODEL, engine="vllm") as endpoint:  # needs a GPU and `vllm` on PATH
     stats = pump(
         rows,
         to_request,
-        parse,
+        lambda row, body: {**row, "label": body["choices"][0]["message"]["content"].strip()},
         endpoint,
-        output="hf://datasets/you/tickets-labeled/data",  # or hf://buckets/...
+        sink,
     )
 ```
 
-For a self-contained PEP 723 `uv` script that runs locally or on HF Jobs, see
-[examples/quickstart.py](https://github.com/davanstrien/saturate/blob/main/examples/quickstart.py):
+Run a self-contained PEP 723 script on HF Jobs (pass `-e AGENT=1` for structured 1-line JSON on
+stdout and progress on stderr — ideal for coding agents and CI):
 
 ```bash
 hf jobs uv run --image vllm/vllm-openai:v0.30.0 --flavor a10g-small \
-    --secrets HF_TOKEN examples/quickstart.py
+    -e AGENT=1 --secrets HF_TOKEN examples/quickstart.py
 ```
 
-What a run prints (example from a 20-page LightOnOCR-2-1B smoke run on an A10G):
+What you didn't have to write:
 
-```
-[pump] engine: vllm serve lightonai/LightOnOCR-2-1B --port 8000 --max-model-len 8192 …
-[pump] engine ready (health x3 + trial 200)
-[pump] done: 20 ok, 0 failed, 0.54 rows/s, 1507.9 tok/s, final window 32
-```
-
-At the end of a run, `saturate` also prints an *advisor* line when it measured that something
-other than the model limited throughput — slow input, slow request preparation, slow sink
-writes, a server cap, or responses truncated at `max_tokens` — with what to change. For full
-end-to-end recipes on HF Jobs, see the `-saturate` scripts in
-[uv-scripts/ocr](https://huggingface.co/datasets/uv-scripts/ocr) and the
-[batch classification walkthrough](https://github.com/davanstrien/saturate/blob/main/docs/batch-classification.md).
-
-What you didn't have to do:
-
-- **Pick a concurrency number.** The window tunes itself to the endpoint
+- **Concurrency tuning.** `Auto` finds the smallest window that delivers peak throughput from
+  delivered tok/s, latency efficiency, wire occupancy, and backpressure
   ([tuning guide](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#tuning-the-window)).
-  Cap it for image workloads, because in-flight images live in RAM: `window=Auto(max_limit=48)`.
-- **Write checkpointing.** `kill -9` it and re-run the same command: completed ids are skipped
-  with zero duplicates, even across separate Jobs. An id names the input row, not the prompt
-  or model — write to a new output when changing prompt or model.
-- **Add an id column.** Plain dict rows default to a stable content-hash (identical rows dedupe
-  automatically; `dataset_rows` uses row position). Or pass `id_key=` / `id_fn=`
-  ([ids guide](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#ids-and-output-paths)).
-- **Wire up Hub uploads.** Local paths, `hf://buckets/…`, and `hf://datasets/…` all work as
-  `output=`. Use a bucket when multiple Jobs write concurrently; use a dataset repo for a single
-  writer or final publish.
+  Cap it for vision/audio workloads whose payloads sit in RAM: `window=Auto(max_limit=48)`,
+  `backlog=32`.
+- **Checkpointing & resume.** Kill the process anytime and re-run the same command: completed IDs
+  are skipped with zero duplicates, even across separate Jobs. Resume keys on ID alone — use a
+  new output when changing prompt, model, or input contract.
+- **ID plumbing.** Plain dict rows default to a stable content hash; `dataset_rows` defaults to
+  row position; or pass `id_key=` / `id_fn=` / `(id, dict)` pairs
+  ([IDs guide](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#ids-and-output-paths)).
 
-## Why saturate
+## Choose your output sink
 
-Writing the 15 lines of task glue (`to_request` and `parse`) for OCR, classification,
-extraction, embeddings, or transcription is easy — especially with a coding agent. `saturate`
-owns the parts that break at 10k–1M rows, so every task script stays short and safe to re-run
-(full comparisons in [docs/why.md](https://github.com/davanstrien/saturate/blob/main/docs/why.md)).
+`pump(output=...)` takes an explicit sink (a bare path raises `TypeError`):
 
-**Why not just…**
+| Output sink | Best for | Schema | Dependencies | Durable errors? |
+|---|---|---|---|---|
+| `ParquetSink(out, schema=...)` | Augmented datasets, embeddings, OCR, classification, HF Hub publishing, DuckDB/Polars | **Fixed** (dict shorthand, `rows.schema_with(...)`, `pa.Schema`, or `datasets.Features`) | `pyarrow` + `fsspec` | Yes (`__saturate/errors/*.jsonl`) |
+| `JsonlSink(out)` | Exploratory runs, irregular/varying nested LLM JSON, zero schema setup | **None** (strict UTF-8 JSON objects) | `fsspec` only (zero `pyarrow`/`datasets`) | Yes (`__saturate/errors/*.jsonl`) |
+| `FileSink(out, ext=".md", key="text")` | One local file per row (`.md`, `.srt`, `.wav`, `.png`, `.mp4`) | **None** (`str` UTF-8 or raw `bytes`) | stdlib only | No (failed rows leave no file and retry next run) |
+| Custom `Sink` (+ optional `ErrorSink`) | SQLite, DuckDB, LanceDB, Postgres, custom object stores | Whatever your store enforces | Whatever your store uses | Optional (`error_ids` + `append_error`) |
 
-- **a semaphore loop?** You pick the number, a crash loses the work, and failed rows leave gaps.
-  `saturate` picks the number, resumes exactly, and records each failure durably in
-  `__saturate/errors/`.
-- **vLLM's offline `LLM.generate`?** That is one engine library inside one process. `saturate`
-  talks HTTP to any OpenAI-compatible server, including one that is shared or already running,
-  and resumes across separate Jobs.
-- **a provider's Batch API?** Their models, their queue, results within a day. This is your
-  endpoint, now.
-- **datatrove?** It orchestrates pipelines. `saturate` is the inference step; it can sit inside a
-  datatrove stage.
+**Why `ParquetSink` requires a fixed schema:** async responses finish in completion order, not
+input order. Inferring or evolving schemas mid-run lets an empty list or integer lock the wrong
+Arrow type and breaks `datasets.load_dataset()` / `pq.read_table()` across flushes and GPU
+shards. Declaring the 1–3 columns your `parse()` returns takes one line and guarantees every
+`part-*.parquet` has the exact same schema.
 
-**Measured on live runs** (numbers and job ids in
-[bench/](https://github.com/davanstrien/saturate/blob/main/bench/README.md) and
-[bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md)):
+## Augment a dataset (zero joins)
 
-- **Auto vs best fixed window:** across 14 engine/workload cells on HF Jobs (vLLM, SGLang,
-  llama.cpp, TEI), `Auto` reached **83–100% (97% median)** of the best `Fixed` window's rows/s
-  with zero tuning ([bench/results](https://github.com/davanstrien/saturate/tree/main/bench/results)).
-- **Crash recovery:** across four cross-job kill/resume runs — including an unplanned platform
-  SIGTERM at **4,450 / 5,000** OCR pages — identical relaunches processed only the remaining
-  rows with **0 duplicates**.
-- **Coordinator-free fan-out:** 4 independent GPU Jobs writing to one output directory produced
-  **4,000 / 4,000** unique rows with **0 duplicates** and per-shard settled windows (80/80/72/32).
+### HF Dataset → augmented HF Dataset (including multimodal `Image`/`Audio`)
 
-**Not for:** agent loops or multi-turn rollouts (one request per row), DAG authoring, or pacing
-to a hosted API's published rate limit — it backs off on saturation-shaped 429s, timeouts, and
-5xx, but does not schedule requests against a quota. It records measured tokens and latency and
-leaves dollars to you. Scaling is shards writing to storage, not a live cluster. `pump()` is
-deliberately the highest level here: task-shaped wrappers ("OCR this dataset with model X")
-belong in recipe scripts built out of `pump()`.
+Typed sources (`dataset_rows`, `parquet_rows`, `bucket_rows`) carry their payload `.arrow_schema`
+(`dataset_rows` and `parquet_rows` also preserve `b"huggingface"` `Image`/`Audio`/`ClassLabel`
+metadata). Declare only the new columns with `rows.schema_with({...})` — no manual
+`import pyarrow`, no post-run join. For image/audio columns passed straight through to Parquet,
+pass `decode=False` so rows stay as raw `{"bytes", "path"}` structs:
 
-## Built for coding agents
+```python
+import base64
 
-A coding agent can use the same `pump()` pattern across any bulk inference task and read
-structured diagnostics after each run to catch bottlenecks, truncation, and failures before
-scaling up.
+from saturate import Engine, ParquetSink, dataset_rows, pump
 
-When `AI_AGENT`, `AGENT`, or a supported coding-agent env var (`CLAUDECODE`, `CODEX_SANDBOX`,
-`CODEX_CI`, `PI_CODING_AGENT`, `ANTIGRAVITY_AGENT`, `GEMINI_CLI`, `OPENCODE_CLIENT`,
-`CURSOR_AGENT` — see `saturate.AGENT_ENV_VARS`) is set, stdout carries **one line of `Stats`
-JSON** and all human logs and hints go to stderr (unless you attach a logging handler to
-stdout). That JSON reports what actually limited or degraded the run:
+MODEL = "lightonai/LightOnOCR-2-1B"
+rows = dataset_rows("org/historical-pages", columns=["image", "page"], decode=False)
+
+
+def to_request(row: dict) -> dict:
+    b64 = base64.b64encode(row["image"]["bytes"]).decode("ascii")
+    return {
+        "model": MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    {"type": "text", "text": "Transcribe this page to Markdown."},
+                ],
+            }
+        ],
+    }
+
+
+def parse(row: dict, body: dict) -> dict:
+    return {**row, "markdown": body["choices"][0]["message"]["content"]}
+
+
+sink = ParquetSink(
+    "hf://buckets/me/ocr-out/run-01",
+    schema=rows.schema_with({"markdown": str}),
+)
+
+with Engine(MODEL, engine="vllm") as endpoint:
+    stats = pump(rows, to_request, parse, endpoint, sink, prepare_workers=4, backlog=32)
+```
+
+### Stage-2 chaining via `parquet_rows` (zero `datasets` dependency)
+
+`parquet_rows()` streams a single `.parquet` file, a directory of `*.parquet` (ignoring
+`__saturate/`), or a remote glob (`hf://buckets/.../*.parquet`, `s3://...`) using PyArrow +
+fsspec only. Pass `ids=("column", "id")` to reuse Stage 1's `"id"` column as row identity
+(automatically consumed from payload & `.arrow_schema`):
+
+```python
+from saturate import ParquetSink, parquet_rows, pump
+
+rows = parquet_rows("out/stage1", ids=("column", "id"))
+sink = ParquetSink("out/stage2", schema=rows.schema_with({"quality_score": float}))
+
+
+def parse(row: dict, body: dict) -> dict:
+    return {**row, "quality_score": float(body["choices"][0]["message"]["content"].strip())}
+
+
+stats = pump(rows, to_request, parse, endpoint, sink)
+```
+
+## Schemaless JSON (`JsonlSink`) and local files (`FileSink`)
+
+When responses have varying keys or ad-hoc nested JSON, use `JsonlSink` — zero `pyarrow` or
+`datasets` imports, strict UTF-8 JSON (`NaN`/`Infinity`, non-string dict keys, and `bytes` are
+rejected per row), full crash-safe resume, and the same `__saturate/errors/*.jsonl` sidecar
+(readable with `read_output()` / `read_errors()` or DuckDB):
+
+```python
+import json
+
+from saturate import JsonlSink, pump, read_output
+
+
+def parse(row: dict, body: dict) -> dict:
+    return {**row, "extracted": json.loads(body["choices"][0]["message"]["content"])}
+
+
+stats = pump(rows, to_request, parse, endpoint, JsonlSink("out/explore"))
+for row_id, record in read_output("out/explore"):
+    print(row_id, record["extracted"])
+```
+
+For one local file per row (`.md`, `.srt`, `.wav`, `.png`, `.mp4`), use `FileSink`. Values must
+be `str` (written UTF-8) or `bytes`/`bytearray`/`memoryview` (written raw). Because `FileSink`
+writes flat files (`{outdir}/{id}{ext}`), IDs cannot contain `/` or `\` — hash nested paths or HF
+repo IDs with `sha256` when feeding `bucket_rows` or nested paths into `FileSink`:
+
+```python
+import hashlib
+
+from saturate import FileSink, bucket_rows, pump
+
+pages = bucket_rows(
+    "hf://buckets/org/scans/**/*.png",
+    root="hf://buckets/org/scans",
+    ids=lambda rel: hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16],
+)
+stats = pump(
+    pages,
+    to_request,
+    parse,
+    endpoint,
+    FileSink("ocr-out/", ext=".md", key="markdown"),
+    backlog=16,
+)
+```
+
+## Bring your own sink (SQLite, LanceDB, DuckDB)
+
+Resume isn't tied to Parquet or JSONL. Implement the 3-method `Sink` protocol (`success_ids`,
+`append(id, row)`, `flush`) — plus the optional paired 2-method `ErrorSink` (`error_ids`,
+`append_error(id, error)`) if you want durable error tracking:
+
+- **Threading rule:** Do **not** spawn threads or add locks inside a custom sink — `saturate`
+  serializes all calls (`success_ids()`/`error_ids()`/`begin_run` complete before the writer
+  thread runs `append`/`append_error`/`flush`). For SQLite, simply pass `check_same_thread=False`.
+- **Lifecycle:** `pump()` calls `flush()`, never `close()` — open and close DB connections in
+  your own `with` block.
+- **Row rejection:** raise `RowRejected` before mutating sink state to reject one bad row (so
+  `fail_fast` catches systematic parser bugs); any other exception aborts the run.
+
+```python
+import sqlite3
+from typing import Any
+
+from saturate import RowRejected, pump
+
+
+class SqliteSink:
+    def __init__(self, path: str) -> None:
+        self.con = sqlite3.connect(path, check_same_thread=False)
+        self.con.execute("CREATE TABLE IF NOT EXISTS out (id TEXT PRIMARY KEY, reply TEXT)")
+        self.con.execute("CREATE TABLE IF NOT EXISTS err (id TEXT PRIMARY KEY, error TEXT)")
+        self.con.commit()
+
+    def success_ids(self) -> set[str]:
+        return {r[0] for r in self.con.execute("SELECT id FROM out")}
+
+    def error_ids(self) -> set[str]:
+        return {r[0] for r in self.con.execute("SELECT id FROM err")}
+
+    def append(self, id: str, row: dict[str, Any], /) -> None:
+        if not isinstance(row.get("reply"), str):
+            raise RowRejected("missing str reply")
+        self.con.execute("INSERT OR REPLACE INTO out VALUES (?, ?)", (id, row["reply"]))
+
+    def append_error(self, id: str, error: str, /) -> None:
+        self.con.execute("INSERT OR REPLACE INTO err VALUES (?, ?)", (id, error))
+
+    def flush(self) -> None:
+        self.con.commit()
+
+    def close(self) -> None:
+        self.con.commit()
+        self.con.close()
+
+
+items = [{"id": "a", "prompt": "Say hi"}, {"id": "b", "prompt": "Say bye"}]
+sink = SqliteSink("replies.sqlite")
+try:
+    stats = pump(
+        items,
+        to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["prompt"]}]},
+        parse=lambda r, body: {"reply": body["choices"][0]["message"]["content"]},
+        endpoint="http://localhost:8000/v1",
+        output=sink,
+        id_key="id",
+    )
+finally:
+    sink.close()
+```
+
+See the full runnable example in
+[examples/custom_sink.py](https://github.com/davanstrien/saturate/blob/main/examples/custom_sink.py)
+and the progressive 3-method → 5-method walkthrough in
+[docs/guide.md](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#writing-a-custom-sink-sqlite-lancedb-duckdb-s3).
+
+## Built for coding agents and HF Jobs
+
+When `AGENT=1`, `AI_AGENT=1`, or a supported coding-agent harness env var (`CLAUDECODE`,
+`CODEX_SANDBOX`, `CODEX_CI`, `PI_CODING_AGENT`, `CURSOR_AGENT`, etc. — see
+`saturate.AGENT_ENV_VARS`) is set, stdout carries **one line of `Stats` JSON** and all human logs
+and hints go to stderr (unless you attach a logging handler to stdout). On HF Jobs, pass
+`-e AGENT=1` so an agent or CI script can parse the final line directly:
 
 - **Bottleneck diagnosis (`bound_by` + `hints`):** flags `PREP-BOUND` (with measured ms/row →
-  `prepare_workers=4` or `prepare_ahead`), `SOURCE-BOUND`, `SINK-BOUND` (raise `flush_every`
-  or write to a bucket instead of a dataset repo), `LOOP-BOUND`, or `server ceiling` (when the
-  engine's running count stayed pinned under a standing queue, with the relaunch flag such as
-  `--max-num-seqs 2N`).
-- **Output quality signals (`finish_reasons` + `hints`):** flags `TRUNCATED` whenever
-  responses hit `max_tokens` (`finish_reason="length"`), so an agent can raise `max_tokens`
-  or spot output loops on a small sample before running 50k rows.
-- **Error & retry guidance (`error_counts`, `rows_errored_prior`, `hints`):** groups failures
-  by cause and emits `RETRY-ERRORS` with the exact recovery rule — for Parquet outputs, a
-  plain re-run skips saved errors, so inspect them with `read_errors(output)`, fix the cause,
-  and re-run with `retry_errors=True` (or switch to a new output directory if the prompt or
-  model changed).
-
-Illustrative excerpt of the stdout `Stats` JSON fields an agent reads back:
+  `prepare_workers=4` or `prepare_ahead`), `SOURCE-BOUND`, `SINK-BOUND` (raise `backlog=` or
+  `flush_every`/`flush_bytes`, or write to a bucket), and `LOOP-BOUND`.
+- **Output quality signals (`finish_reasons` + `hints`):** flags `TRUNCATED` whenever responses
+  hit `max_tokens` (`finish_reason="length"`).
+- **Error & retry guidance (`error_counts`, `rows_errored_prior`, `hints`):** groups failures by
+  cause and emits `RETRY-ERRORS` with the recovery rule for the active sink.
 
 ```json
 {
@@ -220,308 +359,221 @@ Illustrative excerpt of the stdout `Stats` JSON fields an agent reads back:
   "hints": [
     "PREP-BOUND: to_request took 42 ms/row on average; if it releases the GIL (Pillow, ffmpeg, I/O) set pump(prepare_workers=4), otherwise prepare rows ahead of the pump with prepare_ahead(rows, fn, executor=ProcessPoolExecutor())",
     "TRUNCATED: 6 completions stopped with finish_reason='length' (hit max_tokens); ignore if intentional, otherwise raise max_tokens or check for output loops",
-    "RETRY-ERRORS: 3 rows failed this run. Failures are recorded in __saturate/errors/; a plain re-run skips them. Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
+    "RETRY-ERRORS: 3 rows failed this run (client: ValueError: 3). Failures are recorded in __saturate/errors/; a plain re-run skips them. Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
   ]
 }
 ```
 
-That supports a safe agent loop: run a small sample first (e.g. `dataset_rows(..., limit=20)`,
-`examples/classify.py --limit 20`, or slice your iterable), inspect the JSON and `hints`, adjust
-`max_tokens`, `prepare_workers`, or parsing, then run the full dataset against the same output
-without re-paying rows that already succeeded.
+## What lands on disk
 
-## What you get
-
-What lands on disk (real rows from a live run):
-
-```
+```text
 out/
-├── part-1785318644693-000000-5b670c82.parquet   # append-only success parts (no error col)
+├── part-1785318644693-000000-5b670c82.parquet   # OR part-*.jsonl (never mixed; successes only)
 └── __saturate/                                  # saturate's own files; loaders skip them
     ├── errors/err-1785318644693-….jsonl         # failure diagnostics (omitted on clean runs)
-    ├── manifest/ids-part-…parquet               # [id] sidecar per part
-    ├── completions/shard-0.done                 # marker when a shard finishes
-    ├── completions/stats-0.json                 # the shard's exact run summary (Stats)
+    ├── completions/shard-0.done                 # advisory completion marker per shard
+    ├── completions/stats-0.json                 # exact run summary (Stats)
     └── telemetry/telemetry-shard0-….jsonl       # per-tick controller records
 ```
 
-`part-*.parquet` holds successes only (`id` plus your output columns — no `error` column).
-`read_output("out")` yields `(id, row)` pairs for successful rows, one per id (holding successes
-in memory — comfortable to ~1M rows — and raising loudly if a resume-durable part cannot be
-decoded). `read_errors("out")` yields `(id, error)` pairs for unresolved failures
-(`unresolved_only=False` streams every historical failure attempt). With a declared `schema=`
-(including `id: string` and your output fields — non-nullable fields allowed, no `error` column),
-every part has the exact same columns so `load_dataset("out")` and `pq.read_table("out")` load
-clean success rows directly (see
-[Publishing outputs](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#publishing-outputs-buckets-vs-datasets)
-for private Bucket → `push_to_hub` and dataset-card `configs:`). Without `schema=`, a column that
-first appears in a later success part can break raw loaders. Everything on disk is specified in
-[CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md): any tool that reads
-Parquet and JSONL can consume or resume `saturate` output without importing `saturate`.
+- **Manifest-free direct resume:** `ParquetSink` reads `part-*.parquet` directly (remote opens
+  use `cache_type="none"` so only footer + `"id"` byte ranges transfer) and verifies existing
+  part footers against your declared `schema=` before sending requests. `JsonlSink` validates
+  each `part-*.jsonl` atomically. Legacy pre-0.5 `_manifest/` and inline-`error` Parquet
+  directories are rejected loudly — write `0.5.0` output to a fresh directory.
+- **Unified acceptance & `fail_fast=32`:** HTTP errors, `to_request()`/`parse()` exceptions,
+  and sink rejections (`RowRejected`) share one acceptance path on the writer thread. If the
+  first 32 completed rows all fail — or a run finishes cleanly with 0 successes and >0 failures —
+  `pump()` aborts with `FatalTransportError` and writes 0 errors so a fixed re-run retries them
+  (`fail_fast=0` or `retry_errors=True` disables it).
+- **Exact resume & healing:** inspect unresolved failures with `read_errors(out_dir)` (readers
+  take the output directory path/URI, not the sink object, and work for both `ParquetSink` and
+  `JsonlSink`), fix the cause, and re-run with `retry_errors=True` (which skips scanning
+  `__saturate/errors/`, skips durable successes, and runs both previously failed and
+  never-attempted rows). New successes heal old errors: `read_output(out_dir)` returns successes
+  only and `read_errors(out_dir)` omits healed IDs.
+
+Check for unresolved errors before treating an output as complete (`pump()` returns normally
+when only some rows fail):
 
 ```python
-# a success row in part-*.parquet and a failure record in __saturate/errors/err-*.jsonl:
-{
-    "id": "c5c71ae175e872ab",
-    "instruction": "Why mobile is bad for human",
-    "response": "As an AI language model, I do not have personal opinions or …",
-    "prompt_tokens": 35,
-    "completion_tokens": 150,
-    "category": "brainstorming",
-}
-# __saturate/errors/err-….jsonl:
-{"id": "2d5c520f7b45877e", "error": "http 409: …"}
-```
+from saturate import existing_ids, read_errors
 
-A failed row is a durable record in `__saturate/errors/*.jsonl`, never a gap (one guard: by
-default `fail_fast=32` stops a misconfigured run with `FatalTransportError` and writes nothing if
-the first 32 completed rows all fail; `fail_fast=0` or `retry_errors=True` disables it). A normal
-re-run skips done ids — including prior errors — and `retry_errors=True` retries error-only ids.
-When a retry succeeds, the new success lands in `part-*.parquet` and `read_errors()` omits the
-healed id (**healing**).
-
-Except for run-fatal errors (`FatalTransportError` on `fail_fast` or a dead circuit breaker, and
-`RowsLostError` if row accounting doesn't balance), `pump()` records row failures and returns
-normally — so a zero exit does not mean every row succeeded. Check for unresolved errors before
-treating an output as complete:
-
-```python
+out_dir = "labeled/"  # output directory path or URI (not the Sink instance)
 unresolved = stats.rows_failed + stats.rows_errored_prior
 if unresolved:
     raise SystemExit(
-        f"{unresolved} unresolved error(s); inspect read_errors(output) before retrying"
+        f"{unresolved} unresolved error(s); inspect read_errors({out_dir!r}) before retrying"
     )
 # or reconcile against expected ids across runs:
-missing = expected_ids - existing_ids(output, retry_errors=True)
+missing = expected_ids - existing_ids(out_dir, retry_errors=True)
 ```
+
+Everything on disk is specified in
+[CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md).
 
 ## Scaling: fan out to storage
 
-K Jobs, one output directory, no coordinator. Give every Job the same input and its own rank:
+K Jobs, one output directory, no coordinator. Give every Job the same input and its own rank —
+for `Rows` sources (`dataset_rows`, `parquet_rows`, `bucket_rows`, `Rows.from_iterable`), pass
+`shard=` **once on `pump()`**: it pushes `shard=` down automatically (and for `bucket_rows` and
+eligible repo-loaded `dataset_rows`, also pushes the single-scan resume skip-set before
+downloading bytes or decoding media):
 
 ```python
-stats = pump(rows, to_request, parse, endpoint, output, shard=(RANK, 4))
-```
+from saturate import ParquetSink, bucket_rows, pump
 
-`shard=(rank, world)` assigns each row by hashing its id (`shard_of(id, world) == rank`), so
-shards are disjoint and stable across input order, resume, and dataset growth. Each shard adapts
-independently and writes `__saturate/completions/shard-{rank}.done` on finish (datatrove's
-marker convention — a coordinator can watch the directory).
-
-For images, audio, or large objects, pass the **same** `shard=` pair to the source: `bucket_rows`
-skips fetching other shards' files, and `dataset_rows` skips decoding other shards' rows when
-loading a repo with index/column ids and known `features` (it still streams the dataset):
-
-```python
-rows = bucket_rows("hf://buckets/org/scans/**/*.png", shard=(RANK, 4))  # fetches 1/4
-rows = dataset_rows("org/pages", shard=(RANK, 4))  # decodes 1/4 (each Job still streams all)
-stats = pump(rows, to_request, parse, endpoint, output, shard=(RANK, 4))
-```
-
-A quick check for any fan-out: total rows written across all shards must not exceed the unique
-rows in the input (if they do, shards overlap). For custom splitters, shared-endpoint caps, and
-id formatting across configs/globs, see
-[Scaling details](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#scaling-details)
-and [Ids](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#ids-that-survive-fan-out-and-resume).
-
-## The composable layer
-
-### Drop-in adaptive concurrency (`AdaptiveLimiter`)
-
-To embed only the adaptive controller in your own HTTP client and loop, `AdaptiveLimiter`
-drops in where a fixed `asyncio.Semaphore` would sit:
-
-```python
-from saturate import AdaptiveLimiter, Attempt, Auto
-
-async with AdaptiveLimiter(window=Auto()) as limiter:  # drop-in for a fixed semaphore
-    async with limiter.slot():
-        result = await your_send(payload)  # your client, unchanged
-    limiter.observe(Attempt(ok=True, tokens=n, latency_s=took))
-```
-
-Report every attempt as it ends, retries included (`retry=True`), and set `pressure=True` on a
-row's first 429/timeout only: the controller cuts on the share of rows under pressure.
-
-### Composing stages (`stream`, `skip_done`, `through`, `drain`)
-
-`pump()` is a composition of four small stages. `through()` yields a stream of completed results;
-Parquet is just the default sink:
-
-```python
-from datasets import load_dataset
-
-from saturate import AdaptiveClient, Auto, drain, read_output, skip_done, stream, through
-
-rows = stream(load_dataset("...", split="train", streaming=True))  # (id, row) pairs, lazy
-rows = skip_done(rows, sink)  # exact resume filter
-
-async with AdaptiveClient(endpoint, window=Auto()) as client:
-    async with through(client, rows, to_request, parse) as results:  # finished rows, adaptive
-        stats = await drain(results, sink)  # parquet + manifest (pump() adds markers)
-
-# chain stages through storage — read_output() applies the healing rule and yields (id, row):
-for row_id, row in read_output(stage1_out):
-    print(row_id, row["text"])
-```
-
-Two rules keep this honest: **persistence is the composition boundary** (pipe through storage
-between expensive stages so a crash doesn't re-pay stage 1), and **this is itertools, not a
-pipeline framework** (no scheduler, no DAG, no `.compute()`).
-
-### Bring your own IO — resumably
-
-Resume isn't tied to Parquet — any sink implementing `existing_ids(retry_errors=False)`,
-`append(record)`, and `flush()` gets exact resume. Alongside `ParquetSink`, `saturate` ships
-`FileSink` (defaults `ext=".txt"`, `key="text"`): one file per row, named by id. Values must be
-`str` (written as UTF-8) or `bytes`/`bytearray`/`memoryview` (written raw — e.g. `.png`, `.wav`,
-`.mp4`); other types are rejected rather than converted with `str()`. (If upgrading from an older
-release that wrote `str(bytes)` text into a binary output directory, start in a fresh directory
-because resume trusts existing filenames.) Failed rows leave no file and retry next run (there is
-no error record — that's the trade). If the first 32 rows are all unwritable (an unsafe filename
-id, missing `key`, or unsupported value type), the run stops with a `RuntimeError`: check `key=`
-and `parse()`.
-
-```python
-from saturate import FileSink
-
+rows = bucket_rows("hf://buckets/org/scans/**/*.png", root="hf://buckets/org/scans")
+# bucket_rows yields {"path": ..., "bytes": ...}; declare only what your parse() returns
+sink = ParquetSink("hf://buckets/org/ocr-out/v1", schema={"path": str, "markdown": str})
 stats = pump(
-    pages, to_request, parse, endpoint, output=FileSink("ocr-out/", ext=".md", key="markdown")
+    rows,
+    to_request,
+    lambda row, body: {"path": row["path"], "markdown": body["choices"][0]["message"]["content"]},
+    endpoint,
+    sink,
+    shard=(RANK, 4),
 )
 ```
 
-Or skip sinks and consume the `through()` stream directly (no built-in resume):
+Because every shard shares the same declared `schema=`, the combined `part-*.parquet` files load
+directly in `datasets.load_dataset()` or DuckDB with zero conversion step. See
+[Scaling details](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#scaling-details).
 
-```python
-async with through(client, rows, to_request, parse) as results:
-    async for done in results:
-        my_database.insert(done.id, done.out)
-```
+## Hosted APIs and other routes
 
-## Hosted APIs
-
-Works with HF Inference Providers, OpenAI, OpenRouter, or any OpenAI-compatible API. Pass your
+Works with HF Inference Providers, OpenAI, OpenRouter, or any OpenAI-compatible API — pass your
 bearer token in `headers=`:
 
 ```python
 import os
 
-from saturate import Auto, dataset_rows, pump
+from saturate import Auto, ParquetSink, dataset_rows, pump
 
 MODEL = "google/gemma-4-26B-A4B-it"
+rows = dataset_rows("databricks/databricks-dolly-15k", columns=["instruction"], limit=100)
+sink = ParquetSink("out/", schema=rows.schema_with({"response": str}))
 
 stats = pump(
-    dataset_rows("databricks/databricks-dolly-15k", columns=["instruction"], limit=100),
+    rows,
     to_request=lambda row: {
         "model": MODEL,
         "messages": [{"role": "user", "content": row["instruction"]}],
         "max_tokens": 128,
     },
     parse=lambda row, body: {
-        "instruction": row["instruction"],
+        **row,
         "response": body["choices"][0]["message"]["content"],
     },
     endpoint="https://router.huggingface.co/v1",
-    output="out",
+    output=sink,
     headers={"Authorization": f"Bearer {os.environ['HF_TOKEN']}"},
     window=Auto(initial=16, max_limit=64),
 )
 ```
 
-## Other routes
-
-`route=` sets the path; everything else stays the same. `to_request` returns a dict (sent as
-JSON) or a `Request` (built with `make_json_request` or `make_multipart_request`):
+Embeddings, reranking, binary TTS audio (`ResponseParser` + `response="bytes"`), and multipart
+uploads (`make_multipart_request`) use the exact same `pump()` loop:
 
 ```python
-# Embeddings (a "row" can be a pre-grouped batch of texts)
-stats = pump(
+from pathlib import Path
+
+import pyarrow as pa
+
+from saturate import ParquetSink, make_multipart_request, pump
+
+# Embeddings: mix Python primitives and PyArrow types in the dict shorthand
+embed_sink = ParquetSink("out/embeddings", schema={"embeddings": pa.list_(pa.list_(pa.float32()))})
+pump(
     batches,
     to_request=lambda b: {"model": "Qwen/Qwen3-Embedding-0.6B", "input": b["texts"]},
-    parse=parse_embeddings,
+    parse=lambda body: {"embeddings": [item["embedding"] for item in body["data"]]},
     endpoint=endpoint,
-    output=output,
+    output=embed_sink,
     route="/embeddings",
 )
 
-# Rerank / classify on vLLM (served at server root, no /v1)
-stats = pump(
-    pairs,
-    to_request=lambda r: {"model": "m", "query": r["query"], "documents": r["docs"]},
-    parse=lambda r, resp: {"scores": [d["relevance_score"] for d in resp["results"]]},
-    endpoint="http://localhost:8000",
-    output=output,
-    route="/rerank",  # or "/classify"
-)
-```
 
-Transcription (Whisper on vLLM) uses `make_multipart_request` (endpoint keeps `/v1`; load audio
-undecoded with `load_dataset(...).decode(False)` so raw bytes hash by content):
-
-```python
-from saturate import make_multipart_request
-
-
-def to_request(row):
+# Multipart upload from local files: pass Path(row["path"]), NOT a raw str!
+# Local Path entries are opened/closed deterministically per attempt and replayable across retries.
+def to_audio_request(row: dict):
+    p = Path(row["path"])
     return make_multipart_request(
         "/audio/transcriptions",
         data={"model": "openai/whisper-large-v3-turbo"},
-        files={"file": ("clip.flac", row["audio"]["bytes"], "audio/flac")},
+        files={"file": (p.name, p, "audio/flac")},
     )
 ```
 
-A multipart request whose files are bytes (or a `BytesIO`) is retried like any other; one
-holding an open file is sent once, so a closed-circuit failure (or a non-breaker trial response
-such as `422`/`429`, which closes the breaker) becomes a durable failure that `retry_errors=True`
-retries next run, while a breaker-failing open-circuit recovery trial raises
-`FatalTransportError` instead so the consumed row stays resumable.
+## Pure inference core and composable layer
 
-## Operational guide
+Importing the core (`AdaptiveClient`, `Auto`, `Fixed`, `AdaptiveLimiter`, `through`, `drain`,
+`pump`, `JsonlSink`, `FileSink`) never imports `pyarrow`, `fsspec`, or `datasets`.
 
-Deep dives live in [docs/guide.md](https://github.com/davanstrien/saturate/blob/main/docs/guide.md):
+### Drop-in adaptive concurrency (`AdaptiveLimiter`)
 
-- **[Tuning the window](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#tuning-the-window)** — `Fixed(n)`, `Auto(initial=..., max_limit=...)`, engine gauge detection (vLLM, SGLang, llama.cpp, TensorRT-LLM) and capacity auto-detection (SGLang, llama.cpp, TEI, TensorRT-LLM), `stats.final_limit`, timeouts/`retry_budget_s`/`fail_fast`/`proxy`, and route-agnostic half-open circuit-breaker recovery.
-- **[Ids and output paths](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#ids-and-output-paths)** — custom ids vs content-hash bytes, stable ids across shards/revisions, and buckets vs dataset repos.
-- **[About `Engine`](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#about-engine)** — optional server helper, `wait_for_health()`, SGLang Python discovery, `health_route=`, and workload-gated `ready_route=`/`ready_accept=`.
-- **[Preparing input](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#preparing-input)** — streaming Parquet safely without OOM or PyArrow exit hangs, `prepare_workers=`, `prepare_ahead` with `ProcessPoolExecutor` (`spawn`), and reading `bound_by` telemetry.
-- **[Notebooks, async, and logging](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#notebooks-async-and-logging)** — running inside Jupyter/Colab/`async def` via `asyncio.to_thread`, and configuring the `saturate` logger.
-- **[Lab: compile cache in a Bucket](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#lab-keep-the-engines-compile-cache-in-a-bucket)** — experimental `saturate.labs.compile_cache` helper to reuse vLLM/SGLang compiled kernels across Jobs (cold → warm boot cut 27–67%).
+```python
+from saturate import AdaptiveLimiter, Attempt, Auto
 
-## Status
+async with AdaptiveLimiter(window=Auto()) as limiter:  # drop-in for asyncio.Semaphore
+    async with limiter.slot():
+        result = await your_send(payload)
+    limiter.observe(Attempt(ok=True, tokens=n, latency_s=took))
+```
 
-Experimental (see the note at the top). Every row has a live receipt — numbers plus
-job/endpoint ids — in [bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md)
-or [bench/](https://github.com/davanstrien/saturate/blob/main/bench/README.md):
+### Direct async streaming (`through` + `drain`)
 
-| surface | live receipt |
-|---|---|
-| engines | vLLM, SGLang, llama.cpp boot templates + gauge scrapes (plus TensorRT-LLM `/prometheus/metrics` scrapes); TEI: concurrency limit, metric names the engine only |
-| compile cache (lab) | cuts cold → warm server boot 27–67% across vLLM and SGLang (e.g. 449 → 150 s on H200, 221 → 122 s on A10G); 1–3 s restore ([job ids](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#measured-startup-savings)) |
-| serving arrangements | in-process `Engine` · exposed-Job proxy · laptop→Job · Inference Endpoints **including scale-to-zero cold start** (retry ladder + breaker ride the managed-wake 5xx/409s; 100/100 after one healing re-run) |
-| routes | `/chat/completions` · `/embeddings` (micro-batch rows, `bench/RESULTS.md`) · `/audio/transcriptions` (multipart), `/rerank`, `/classify` ([bench/results/routes-*](https://github.com/davanstrien/saturate/tree/main/bench/results)) |
-| defaults | Auto vs best Fixed window across 14 engine/workload cells on HF Jobs: **83–100% of rows/s, 97% median** ([bench/results](https://github.com/davanstrien/saturate/tree/main/bench/results)) |
-| adaptivity | window self-ranged 8→376 with zero config; 1.2× delivered tok/s of a fixed-64 bare-httpx client on 10k rows (discovered 272 > 64) |
-| resume | cross-job kill/resume ×4, including unplanned SIGTERM at 4,450/5,000; 0 duplicates at 22k pages across 4 concurrent writers |
-| fan-out | 4 Jobs → one output dir, 4,000/4,000/0 dupes, per-shard settled windows (80/80/72/32), no coordinator |
-| sinks | `hf://datasets`, `hf://buckets` (both directions), local, `FileSink` |
-| real-engine checks | complete, 2048 in flight, kill+resume, engine restart: all pass on vLLM and SGLang ([bench/live_checks.py](https://github.com/davanstrien/saturate/blob/main/bench/live_checks.py)) |
+```python
+from saturate import AdaptiveClient, Auto, drain, skip_done, stream, through
 
-Not yet tested / known bounds: hosted-API **rate-limit pacing** (deliberately deferred —
-discovering a published quota by backoff is the wrong tool), live GPU **binary response**
-benchmarks on the built-in `Request(response="bytes")` transport (prior TTS receipt used the
-`AdaptiveLimiter` seam), the controller's
-**queue thresholds** (see [docs/design.md](https://github.com/davanstrien/saturate/blob/main/docs/design.md);
-they need more workload traces), and resume id-sets beyond ~10M rows in memory. On Python 3.12
-with pyarrow 26, exiting soon after an early-stopped Hub stream (`dataset_rows(limit=)`) can hit
-an upstream PyArrow shutdown bug — see the
-[workaround](https://github.com/davanstrien/saturate/blob/main/docs/guide.md#known-issue-exit-after-a-stream-stopped-early).
+pending = skip_done(stream(raw_rows), sink)
+async with AdaptiveClient(endpoint, window=Auto()) as client:
+    async with through(client, pending, to_request, parse) as results:
+        stats = await drain(results, sink, fail_fast=32)
+```
+
+Or skip sinks altogether and consume `through()` directly:
+
+```python
+async with AdaptiveClient(endpoint, window=Auto()) as client:
+    async with through(client, stream(raw_rows), to_request, parse) as results:
+        async for done in results:
+            if done.error is None:
+                my_database.insert(done.id, done.out)
+```
+
+## Why saturate
+
+Writing the 15 lines of task glue (`to_request` and `parse`) for OCR, classification, extraction,
+embeddings, or transcription is easy. `saturate` owns the parts that break at 10k–1M rows:
+self-tuning concurrency, circuit-breaker outage recovery, bounded memory (`backlog=`), exact
+crash-safe resume, and durable error tracking (full comparisons with receipts in
+[docs/why.md](https://github.com/davanstrien/saturate/blob/main/docs/why.md)).
+
+**Measured on live runs** ([bench/](https://github.com/davanstrien/saturate/blob/main/bench/README.md)
+and [bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md)):
+
+- **Auto vs best fixed window:** across 14 engine/workload cells on HF Jobs (vLLM, SGLang,
+  llama.cpp, TEI), `Auto` reached **83–100% (97% median)** of the best `Fixed` window's rows/s
+  with zero tuning ([bench/results](https://github.com/davanstrien/saturate/tree/main/bench/results)).
+- **Crash recovery:** across four cross-job kill/resume runs — including an unplanned platform
+  SIGTERM at **4,450 / 5,000** OCR pages — identical relaunches processed only the remaining
+  rows with **0 duplicates**.
+- **Coordinator-free fan-out:** 4 independent GPU Jobs writing to one output directory produced
+  **4,000 / 4,000** unique rows with **0 duplicates**.
+
+**Not for:** agent loops or multi-turn rollouts (one request per row), DAG authoring, or pacing
+to a hosted API's published rate-limit headers (it backs off on saturation-shaped 429s, timeouts,
+and 5xx, and honors `Retry-After`, but does not schedule against a published quota).
 
 ## More
 
-- [docs/batch-classification.md](https://github.com/davanstrien/saturate/blob/main/docs/batch-classification.md) — walkthrough: try a sample, extend it and retry failed rows (local or HF Jobs)
-- [docs/design.md](https://github.com/davanstrien/saturate/blob/main/docs/design.md) — the architecture
+- [docs/guide.md](https://github.com/davanstrien/saturate/blob/main/docs/guide.md) — operational guide: tuning, custom sinks, `parquet_rows`, `JsonlSink`, `Path` multipart, `Engine`, `order=`, compile cache
+- [CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md) — on-disk output format, sink protocols, and stdout JSON schema
 - [docs/pipeline.md](https://github.com/davanstrien/saturate/blob/main/docs/pipeline.md) — how a row moves through `through()` and `drain()`
+- [docs/batch-classification.md](https://github.com/davanstrien/saturate/blob/main/docs/batch-classification.md) — walkthrough: sample, resume, and retry failed rows (local or HF Jobs)
+- [docs/design.md](https://github.com/davanstrien/saturate/blob/main/docs/design.md) — architecture and `Auto` controller
 - [docs/why.md](https://github.com/davanstrien/saturate/blob/main/docs/why.md) — "why not just use X", with receipts
-- [CONTRACT.md](https://github.com/davanstrien/saturate/blob/main/CONTRACT.md) — on-disk output format and stdout JSON schema
-- [bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md) and [bench/README.md](https://github.com/davanstrien/saturate/blob/main/bench/README.md) — benchmark numbers with job ids
-- [docs/decisions.md](https://github.com/davanstrien/saturate/blob/main/docs/decisions.md) — the decision log
+- [docs/decisions.md](https://github.com/davanstrien/saturate/blob/main/docs/decisions.md) — design decision log
+- [examples/](https://github.com/davanstrien/saturate/tree/main/examples) — `quickstart.py`, `classify.py`, `custom_sink.py`
+- [bench/RESULTS.md](https://github.com/davanstrien/saturate/blob/main/bench/RESULTS.md) and [bench/README.md](https://github.com/davanstrien/saturate/blob/main/bench/README.md) — benchmark receipts

@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "saturate[hf]",
+#     "saturate[hf]>=0.5.0",
 # ]
 # ///
 """Quickstart: data -> model -> nicer data, one GPU Job.

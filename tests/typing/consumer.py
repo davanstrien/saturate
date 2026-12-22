@@ -58,7 +58,6 @@ def parse_typed(row: dict[str, Any], body: dict[str, Any]) -> ParsedRow:
 _ = sink_drain
 _ = not_a_real_export
 _rejected: ValueError = RowRejected("bad row")
-_ = _rejected
 out = Path("out")
 typed_rows: list[InputRow] = [{"text": "hello"}]
 stats = pump(

@@ -63,6 +63,8 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv python install ${{ matrix.python }}
       - run: uv sync --locked --python ${{ matrix.python }}
+      - if: matrix.python == '3.14t'
+        run: uv run python -c "import sys, pyarrow, numpy; assert not sys._is_gil_enabled(), 'GIL unexpectedly re-enabled after importing pyarrow/numpy'"
       - run: uv run pytest tests/ -q
       - name: contract suite size (the tests a refactor must pass unchanged)
         shell: bash

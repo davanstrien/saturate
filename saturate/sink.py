@@ -1682,6 +1682,11 @@ class ParquetSink:
         """Write one file atomically (local temp + os.replace) or directly (remote object stores).
         Transient I/O errors are retried under the SAME key; deterministic errors (ENOSPC, 413,
         permission denied) fail fast."""
+        self._write_file(path, data, attempts=attempts, cleanup_remote=True)
+
+    def _write_file(self, path: str, data: bytes, attempts: int = 4, *, cleanup_remote: bool = True) -> None:
+        """Shared atomic-local / retried-remote write path. Pass `cleanup_remote=False` when
+        overwriting a sticky marker so an ambiguous remote failure cannot delete an earlier one."""
         for i in range(attempts):
             try:
                 if self._local:  # a kill mid-write must not leave a truncated file under its real name
@@ -1700,7 +1705,7 @@ class ParquetSink:
                         self._write_all(f, data)
                 return
             except BaseException as e:
-                if not self._local:
+                if not self._local and cleanup_remote:
                     try:
                         self.fs.rm(path)
                     except Exception:
@@ -1807,8 +1812,11 @@ class ParquetSink:
 
     def write_marker(self, shard: Shard) -> None:
         self.fs.makedirs(f"{self.root}/{COMPLETIONS_DIR}", exist_ok=True)
-        with self.fs.open(f"{self.root}/{COMPLETIONS_DIR}/shard-{shard[0]}.done", "wb") as f:
-            f.write(b"done")
+        self._write_file(
+            f"{self.root}/{COMPLETIONS_DIR}/shard-{shard[0]}.done",
+            b"done",
+            cleanup_remote=False,
+        )
         self._telemetry_names.pop(shard[0], None)  # the marker ends a run: the next one gets a new file
 
     def write_stats(self, shard: Shard, stats_json: str) -> None:

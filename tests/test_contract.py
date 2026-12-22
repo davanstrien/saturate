@@ -1615,3 +1615,58 @@ def test_a_run_that_loses_a_row_raises_and_writes_no_marker(stub, tmp_path, monk
         fail_fast=0,
     )  # the re-run fills the gap
     assert stats.rows_processed == 1 and stats.rows_unaccounted == 0
+
+
+@pytest.mark.internals
+def test_writer_flush_due_in_returns_none_after_failure(tmp_path):
+    """Once the writer has recorded a failure, _flush_due_in() must return None (never 0.0),
+    preventing a tight CPU busy-spin loop while draining queued rows before _END."""
+    import time
+
+    from saturate import ParquetSink
+    from saturate.stats import Stats
+    from saturate.writer import _Writer
+
+    sink = ParquetSink(tmp_path / "out", flush_every=100, flush_interval_s=0.01)
+    w = _Writer(sink, Stats())
+    try:
+        w._oldest_unflushed = time.monotonic() - 10.0  # overdue
+        assert w._flush_due_in() == 0.0
+        w.failure = OSError("disk full")
+        assert w._flush_due_in() is None
+    finally:
+        w._thread.shutdown(wait=False)
+
+
+@pytest.mark.internals
+def test_duck_typed_controller_without_last_reason_runs_ticks(monkeypatch):
+    """A minimal custom controller implementing only decide(obs, limit) passes preflight and
+    runs ticks cleanly (defaulting tick reason to 'hold') instead of crashing on AttributeError."""
+    from typing import Any, cast
+
+    import saturate.core as core_mod
+    from saturate.core import AdaptiveLimiter, _check_window
+    from saturate.telemetry import Tick
+
+    seen_ticks: list[Tick] = []
+
+    class MinimalController:
+        def __init__(self):
+            self.calls = 0
+
+        def decide(self, obs, limit: int) -> int:
+            self.calls += 1
+            return limit
+
+    ctrl = MinimalController()
+    _check_window(ctrl)
+    monkeypatch.setattr(core_mod, "TICK_S", 0.01)
+
+    async def exercise():
+        async with AdaptiveLimiter(cast(Any, ctrl), on_tick=seen_ticks.append) as lim:
+            async with lim.slot():
+                await until(lambda: len(seen_ticks) >= 1, "at least one tick")
+
+    asyncio.run(exercise())
+    assert ctrl.calls >= 1
+    assert seen_ticks and all(t["reason"] == "hold" for t in seen_ticks)

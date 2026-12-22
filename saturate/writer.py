@@ -191,10 +191,10 @@ class _Writer:
 
     def _flush_due_in(self) -> float | None:
         """Seconds until the oldest buffered row reaches the sink's flush interval (None: no
-        timer, nothing buffered or no interval). A stream that slows down cannot hold a row
-        longer than the interval by trickling rows in just under it."""
+        timer, nothing buffered, no interval, or writer already failed). A stream that slows down
+        cannot hold a row longer than the interval by trickling rows in just under it."""
         interval = self.hooks.flush_interval_s
-        if interval is None or self._oldest_unflushed is None:
+        if interval is None or self._oldest_unflushed is None or self.failure is not None:
             return None
         return max(0.0, interval - (time.monotonic() - self._oldest_unflushed))
 

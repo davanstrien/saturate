@@ -462,7 +462,7 @@ class AdaptiveLimiter:
             reason = "hold:breaker"
         else:
             new_limit = self.controller.decide(obs, self.limit)
-            reason = self.controller.last_reason
+            reason = getattr(self.controller, "last_reason", "hold")
         tick_tok_s: float | None = (
             total_tok_s if (counts.token_successes > 0 or self._token_metric != "rows") else None
         )

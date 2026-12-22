@@ -553,20 +553,22 @@ def classify(status: int, retry_after: str | None = None, text: str = "") -> Out
     poison: no retry, no breaker event. 408 is a transient request timeout (retry + pressure +
     breaker fail). 429 with a positive Retry-After is a paced quota (wait, no pressure);
     429 without one (missing, 0, past date, or unparsable) is saturation pressure + backoff.
-    Other 5xx are intermittent server pressure (retry + pressure + breaker fail), honoring
-    `Retry-After` when provided."""
+    Other 5xx are intermittent server pressure (retry + pressure + breaker fail), honoring a
+    positive `Retry-After` when provided (missing, 0, past date, or unparsable falls back to
+    exponential backoff)."""
     kind = f"http {status}"
     if 300 <= status < 400:
         return Outcome(
             False, False, False, f"http {status}: endpoint redirects — use the final URL", kind=kind
         )
     if status == 408:
+        ra = _parse_retry_after(retry_after)
         return Outcome(
             True,
             True,
             True,
             f"http 408 after retries: {text[:300]}",
-            _parse_retry_after(retry_after),
+            ra if (ra is not None and ra > 0) else None,
             kind=kind,
         )
     if status == 429:
@@ -582,12 +584,13 @@ def classify(status: int, retry_after: str | None = None, text: str = "") -> Out
         )
     if (400 <= status < 500) or status in (501, 505):
         return Outcome(False, False, False, f"http {status}: {text[:300]}", kind=kind)
+    ra = _parse_retry_after(retry_after)
     return Outcome(
         True,
         True,
         True,
         f"http {status} after retries: {text[:300]}",
-        _parse_retry_after(retry_after),
+        ra if (ra is not None and ra > 0) else None,
         kind=kind,
     )
 

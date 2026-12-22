@@ -70,6 +70,17 @@ class FileSink:
         self._accepted = False
         self._rejected = 0
 
+    def _has_alias_conflict(self, name: str, dst: Path) -> bool:
+        """True when `dst` already resolves on disk to a different exact entry name
+        (e.g. case- or Unicode-normalization aliasing on APFS/Windows)."""
+        if not os.path.lexists(dst):
+            return False
+        try:
+            with os.scandir(self.dir) as entries:
+                return all(entry.name != name for entry in entries)
+        except FileNotFoundError:
+            return False
+
     def existing_ids(self, retry_errors: bool = False) -> set[str]:
         if not self.dir.is_dir():
             return set()
@@ -96,6 +107,14 @@ class FileSink:
                 id_,
                 None,
                 f"id {id_!r} is too long for a filename ({tmp_len} > {_MAX_FILENAME_BYTES} bytes)",
+            )
+        filename = f"{id_}{self.ext}"
+        if self._has_alias_conflict(filename, self.dir / filename):
+            return (
+                id_,
+                None,
+                f"id {id_!r} collides with an existing filename on this filesystem "
+                "(case or Unicode normalization); use lowercase ASCII or digest ids",
             )
         if self.key not in record or record[self.key] is None:
             return id_, None, f"parse returned no {self.key!r} value (FileSink(key={self.key!r}))"
@@ -129,20 +148,10 @@ class FileSink:
         assert isinstance(val, memoryview)
         return val.tobytes()
 
-    def probe(self, record: dict[str, Any]) -> None:
-        """Raise ValueError if this record cannot become a file: its id is not a safe filename,
-        or its `key` field is missing, None, or neither str (valid UTF-8) nor a readable
-        bytes-like buffer. drain turns that into an error row: no file is written, so the row
-        runs again on the next run. The first rejections are logged. When the first FIRST_ROWS
-        records are all rejected, the sink is misconfigured (a wrong `key=`, ids that are paths,
-        wrong output type): probe raises RuntimeError, which stops the run."""
-        _, _, reason = self._validate(record)
-        if reason is None:
-            self._accepted = True
-            return
+    def _reject(self, row_id: object, reason: str) -> None:
         self._rejected += 1
         if self._rejected <= LOGGED_REJECTIONS:
-            log.warning(f"FileSink: row {record['id']!r} not written: {reason}; it runs again next run")
+            log.warning(f"FileSink: row {row_id!r} not written: {reason}; it runs again next run")
         if not self._accepted and self._rejected >= FIRST_ROWS:
             raise RuntimeError(
                 f"FileSink: the first {FIRST_ROWS} rows could not be written "
@@ -150,25 +159,41 @@ class FileSink:
             )
         raise ValueError(f"FileSink: {reason}")
 
+    def probe(self, record: dict[str, Any]) -> None:
+        """Raise ValueError if this record cannot become a file: its id is not a safe filename,
+        collides with an existing filename via case/Unicode aliasing, or its `key` field is
+        missing, None, or neither str (valid UTF-8) nor a readable bytes-like buffer. drain turns
+        that into an error row: no file is written, so the row runs again on the next run. The
+        first rejections are logged. When the first FIRST_ROWS records are all rejected, the sink
+        is misconfigured (a wrong `key=`, ids that are paths, wrong output type): probe raises
+        RuntimeError, which stops the run."""
+        _, _, reason = self._validate(record)
+        if reason is None:
+            self._accepted = True
+            return
+        self._reject(record["id"], reason)
+
     def append(self, record: dict[str, Any]) -> None:
         if record.get("error") is not None:
             return
         id_, encoded, reason = self._validate(record)
         if reason is not None:
-            self.probe(record)  # logs, enforces FIRST_ROWS, and raises ValueError/RuntimeError
-            return
+            self._reject(record["id"], reason)
         data = encoded if encoded is not None else self._to_bytes(record[self.key])
-        self._accepted = True
         # dot-prefix + .tmp never match existing_ids; uuid keeps concurrent duplicate-id writers
-        # from colliding on the temp name (last replace wins, both files complete)
+        # from colliding on the temp name, and os.replace is atomic on the same filesystem.
         tmp = self.dir / f".{id_}.{uuid.uuid4().hex[:6]}{self.ext}.tmp"
         try:
             tmp.write_bytes(data)
-            os.replace(tmp, self.dir / f"{id_}{self.ext}")  # atomic: no truncated files on crash
+            os.replace(tmp, self.dir / f"{id_}{self.ext}")
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+        self._accepted = True
         self.rows_written += 1
 
     def flush(self) -> None:
-        pass  # write-through
+        pass
+
+    def close(self) -> None:
+        pass

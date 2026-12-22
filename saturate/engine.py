@@ -309,6 +309,10 @@ class Engine:
                     os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     return  # group empty: teardown verified
+                except PermissionError:
+                    # macOS raises EPERM on an unreaped zombie process group; stop sweeping and
+                    # warn below rather than crashing teardown or claiming verified emptiness
+                    break
                 time.sleep(0.1)
             log.warning(
                 f"engine: process group {pgid} still has members after SIGKILL sweep; "

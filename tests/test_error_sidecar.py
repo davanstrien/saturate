@@ -2105,3 +2105,92 @@ def test_hf_cache_invalidation_non_fatal_on_revision_and_retried_after_ack_inter
     assert len(uploads) == 1  # zero duplicate uploads
     assert len(inv_calls) == 2  # cache invalidation retried!
     assert sink_b._pending is None and sink_b.rows_written == 1
+
+
+def test_write_marker_is_atomic_locally_and_retried_without_deleting_sticky_marker_remotely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ParquetSink.write_marker() routes through _write() for local atomicity and remote retries,
+    without calling fs.rm() on an existing sticky remote marker on transient failure."""
+    import os
+
+    import saturate.sink as sink_mod
+
+    # Local atomic replace path:
+    local_out = tmp_path / "local_marker"
+    local_sink = ParquetSink(local_out)
+    replaces: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def spy_replace(src, dst):
+        replaces.append((str(src), str(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(sink_mod.os, "replace", spy_replace)
+    local_sink.write_marker((0, 1))
+    assert any(dst.endswith("shard-0.done") and ".tmp" in src for src, dst in replaces)
+    assert (local_out / "__saturate/completions/shard-0.done").read_bytes() == b"done"
+
+    # Remote retry path: pre-seed an existing sticky marker and verify BOTH transient recovery
+    # AND exhausted failures leave the sticky marker intact (never calling fs.rm()).
+    remote_out = tmp_path / "remote_sim"
+    remote_sink = ParquetSink(remote_out)
+    remote_sink._local = False
+    marker_path = remote_out / "__saturate/completions/shard-1.done"
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker_path.write_bytes(b"done")
+
+    rm_calls: list[str] = []
+    open_attempts = 0
+    real_open = remote_sink.fs.open
+
+    def flaky_open(path, mode="rb", *a, **kw):
+        nonlocal open_attempts
+        if str(path).endswith("shard-1.done") and "w" in mode:
+            open_attempts += 1
+            if open_attempts == 1:
+                raise OSError("transient 503")
+        return real_open(path, mode, *a, **kw)
+
+    monkeypatch.setattr(remote_sink.fs, "open", flaky_open)
+    monkeypatch.setattr(remote_sink.fs, "rm", lambda path, *a, **k: rm_calls.append(str(path)))
+    monkeypatch.setattr(sink_mod.time, "sleep", lambda _s: None)
+    remote_sink.write_marker((1, 2))
+    assert open_attempts == 2
+    assert rm_calls == []
+    assert marker_path.read_bytes() == b"done"
+
+    # Exhausted remote failure on an already-present sticky marker must NOT delete it.
+    monkeypatch.setattr(
+        remote_sink.fs,
+        "open",
+        lambda path, mode="rb", *a, **kw: (_ for _ in ()).throw(OSError("persistent 503")),
+    )
+    with pytest.raises(OSError, match="persistent 503"):
+        remote_sink.write_marker((1, 2))
+    assert rm_calls == []
+    assert marker_path.read_bytes() == b"done"
+
+
+def test_live_checks_written_counts_sidecar_errors_and_healed_rows(tmp_path: Path) -> None:
+    """bench/live_checks.py::written() reads __saturate/errors/*.jsonl via read_errors()."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "bench" / "live_checks.py"
+    spec = importlib.util.spec_from_file_location("bench_live_checks", path)
+    assert spec is not None and spec.loader is not None
+    live_checks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(live_checks)
+
+    out = tmp_path / "live_out"
+    sink = ParquetSink(out, flush_every=10)
+    sink.append({"id": "r0", "reply": "hello"})
+    sink.append({"id": "r1", "reply": ""})
+    sink.append({"id": "r2", "error": "http 422: bad"})
+    sink.flush()
+    # Heal r2 in a second flush: historical error attempt remains counted by unresolved_only=False.
+    sink.append({"id": "r2", "reply": "fixed"})
+    sink.flush()
+
+    got = live_checks.written(str(out))
+    assert got == {"rows": 3, "distinct_ids": 3, "error_rows": 1, "empty_replies": 1}

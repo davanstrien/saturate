@@ -6,7 +6,122 @@ All notable changes to saturate are listed here. The format follows
 
 saturate is experimental. Before 1.0, any minor release (0.x) can change the API, the
 defaults or the output layout, often with no deprecation period. Pin an exact version
-(for example `saturate==0.4.1`) if you depend on current behaviour.
+(for example `saturate==0.5.0`) if you depend on current behaviour.
+
+## [0.5.0] - 2026-12-22
+
+Architecture reset separating the zero-I/O inference core from pluggable storage sinks,
+moving to fixed-schema Parquet + schemaless JSONL + 3-method custom sinks, dropping `[id]`
+manifest sidecars and Prometheus `/metrics` scraping, and adding typed `Rows` sources with
+zero-join schema augmentation.
+
+### Breaking changes
+
+- **Explicit `output=sink` required on `pump()`:** passing a bare `str` or `Path` raises
+  `TypeError`, and `pump()` no longer accepts `schema=` or `flush_every=` (removed
+  `as_sink()`). Pass an explicit sink instead (#198):
+  - `0.4.x`: `pump(rows, to_req, parse, endpoint, "out/", schema=s, flush_every=500)`
+  - `0.5.0`: `pump(rows, to_req, parse, endpoint, ParquetSink("out/", schema=s, flush_every=500))`
+  - Or `JsonlSink("out/")` for schemaless JSON, or `FileSink("out/", ext=".md", key="text")`.
+- **Fixed required `schema=` on `ParquetSink` (zero schema inference or evolution):**
+  `ParquetSink(outdir, schema)` requires `schema` (`{"text": str}` dict shorthand,
+  `rows.schema_with({...})`, `pa.Schema`, or `datasets.Features`). Existing part footers on
+  disk are verified against `schema` before writing. Explicit `pa.dictionary(...)` and
+  `"error"` columns are rejected; strict Python representations are enforced (exact top-level
+  keys, plain `dict` for structs/maps, `list`/`tuple` for lists, no silent scalar coercions).
+  Use `JsonlSink(outdir)` when row shapes vary (#196, #199).
+- **Success-only parts, error sidecars, and no `[id]` manifests:** `part-*.parquet` stores
+  clean successes only (no `"error"` column) and failures live in
+  `__saturate/errors/err-*.jsonl` (#184). `[id]` manifest sidecars (`__saturate/manifest/`)
+  are removed; resume reads `part-*.parquet` directly (`cache_type="none"` remotely). Legacy
+  pre-0.5 `_manifest/` directories and inline-`error` Parquet parts are rejected loudly —
+  finish or read `0.4.x` directories with `0.4.x`, or write `0.5.0` output to a fresh
+  directory (#194).
+- **New 3-method `Sink` + optional paired `ErrorSink` protocol:** replaces
+  `existing_ids(retry_errors)` + `append(record)` + `probe()` with `Sink` (`success_ids()`,
+  payload-only `append(id, row)` raising `RowRejected` before mutating state, `flush()`) and
+  optional paired `ErrorSink` (`error_ids()`, `append_error(id, error)` — implement both or
+  neither; partial implementations raise `TypeError`). `FileSink` also moves to
+  `success_ids()` / `append(id, row)` and removes `FIRST_ROWS` (#197, #202).
+- **Writer-owned Option A `fail_fast` moved from `through()` to `drain()`:** `through()` is
+  pure streaming (no `fail_fast=` parameter); `drain(..., fail_fast=...)` holds failures
+  (HTTP, `to_request()`, `parse()`, and `RowRejected`) until the first accepted success and
+  aborts with `FatalTransportError` and 0 stored errors at `N` consecutive failures before any
+  success **or** at normal EOF with `> 0` failures and `0` successes (#197).
+- **Dropped Prometheus `/metrics` scraping and startup engine introspection:** removed
+  `saturate/signals.py`, `AdaptiveClient(signal_source=...)`, `Auto(target_waiting=...,
+  step=...)`, TEI per-input admission budgeting (each request now acquires one admission slot,
+  including under `Fixed`), and engine-specific `cut:kv`/`cut:queue` decisions. `Auto` now runs
+  purely from client-observed throughput, latency efficiency, wire occupancy, and backpressure
+  (#186, #187).
+- **Dropped legacy `post()` introspection in `through()`:** custom clients passed to
+  `through()` must implement `send(request, route, on_admit=...) -> (Response | None,
+  Failure | None)` (#198).
+- **Minimum Python raised to 3.11** (dropped Python 3.10) (#181).
+
+### Added
+
+- **`JsonlSink` and zero-`pyarrow` shared storage (`saturate/_store.py`,
+  `saturate/jsonl_sink.py`):** strict UTF-8 `part-*.jsonl` + shared
+  `__saturate/errors/*.jsonl` with zero `pyarrow`/`datasets` imports, format-agnostic
+  `read_output()`, `read_errors()`, and `existing_ids()` (refusing mixed Parquet+JSONL
+  directories) (#201).
+- **Typed `Rows` input sources (`dataset_rows`, `parquet_rows`, `bucket_rows`,
+  `Rows.from_iterable`):** lazy `.arrow_schema`, pure `.schema_with({...})` for zero-join
+  dataset augmentation (filtering `b"huggingface"` metadata and guarding against decoded media
+  columns), zero-`datasets` `parquet_rows()` (file, directory, or glob with `cache_type="none"`
+  and multi-file schema validation), automatic single-`shard=` pushdown across all `Rows`
+  sources, and single-scan resume skip-set pushdown for `bucket_rows` and eligible repo-loaded
+  `dataset_rows` (#200).
+- **`pump(order=...)`, `dataset_rows(decode=False)`, `ids=("column", name)`, and
+  `Engine(env=...)`:** lazy permutation-checked stream reordering (for prefix caching and
+  length bucketing), pre-decode media loading and `"id"` column consumption, and child-only
+  server environments (#183, #200).
+- **Replayable local `Path` multipart uploads:** `make_multipart_request()` accepts
+  `(filename, Path, content_type)` (or bare `Path`), opening and closing files
+  deterministically per attempt so retries and breaker recovery trials replay cleanly (#200).
+- **`RowRejected`, `Sink`, `ErrorSink`, `read_errors()`:** exported from top-level
+  `saturate`; `examples/custom_sink.py` demonstrates a runnable SQLite `Sink` + `ErrorSink`
+  (#184, #197, #202).
+- **Cold-import core/I/O boundary:** importing core inference (`AdaptiveClient`, `Auto`,
+  `Fixed`, `AdaptiveLimiter`, `through`, `drain`, `pump`, `JsonlSink`, `FileSink`) never
+  imports `pyarrow`, `fsspec`, or `datasets` (`ParquetSink` and `ArrowSchemaLike` are lazy
+  exports) (#195).
+- **Lean 4 state-machine proofs & DES fuzz suite:** machine-checked transition proofs for
+  `Auto`, `Breaker`, and Parquet/JSONL crash/restart/resume convergence in `formal/`, plus a
+  Hypothesis discrete-event simulation fuzz suite (`tests/des_sim.py`,
+  `tests/test_des_fuzz.py`) (#189, #192).
+
+### Changed
+
+- **Sans-I/O `Auto` controller:** refactored to flat 9-step `step()` with controller-owned RNG,
+  separating admitted `inflight` slots from active on-wire POSTs (`active`, `peak_active`,
+  `oldest_active_s`, `active_retries`), adding dt-weighted throughput metrics, p50/p90
+  latency efficiency gating, `hold:parked` for quota/backoff sleeps, `trial:inconclusive`,
+  and honest tick telemetry (`dt_s`, `next_limit`, `active`, `breaker_open`, `source_n`)
+  (#182, #187, #190).
+- **Unified `backlog=`:** single row-count cap downstream of `order=` shared from feeder
+  admission through writer acceptance (`Results.defer_release()`), with the reader thread
+  separately capped at `min(64, backlog)` rows of read-ahead (#198).
+- **Python 3.11 `Breaker` & transport:** stdlib `asyncio.Lock` + `asyncio.timeout` half-open
+  FIFO breaker and `remaining_s` active row budget accounting (#185).
+- **Idempotent pending-flush retry & strict `read_output()`:** failed flushes retry under
+  stable keys without duplicating successes (no append-behind-pending), and `read_output()`
+  enforces no-split-brain against resume (#184, #201, #202).
+
+### Fixed
+
+- Fixed trailing-slash directory-only semantics in `_strict_glob_detail` and `bucket_rows`
+  (#202), `bucket_rows(root=...)` symlink/traversal containment and root-relative callable
+  IDs (#200), pre-0.5 audit bugs and Arrow schema edge cases (#199), and 117 controller
+  mutation-testing gaps (#190).
+
+### Removed
+
+- Removed `saturate/signals.py`, `[id]` manifest sidecars (`__saturate/manifest/`), legacy
+  pre-0.5 `_manifest/` and inline-`error` Parquet readers, dynamic schema inference /
+  `_salvage` / `rows_demoted`, `sink.probe()`, `FileSink.FIRST_ROWS`, `as_sink()`, and
+  legacy `post()` introspection in `through()`.
 
 ## [0.4.1] - 2026-12-20
 
@@ -726,6 +841,7 @@ what to do.
 - The `LOOP-BOUND` hint no longer names sink writes or `flush_every`: sink writes run on
   the writer thread (#84).
 
-[Unreleased]: https://github.com/davanstrien/saturate/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/davanstrien/saturate/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/davanstrien/saturate/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/davanstrien/saturate/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/davanstrien/saturate/compare/v0.3.7...v0.4.0

@@ -14,10 +14,14 @@ downstream resume/dedup are only as good as that promise (CONTRACT §2).
 The one thing this module enforces is loudness: a strategy that produces no
 id (None/empty) raises instead of silently colliding rows on "None".
 
-Both sources take `shard=(rank, world)` and select the rows of that shard as
-early as they can: before an object is fetched, before an example is decoded.
+All three sources (`dataset_rows`, `parquet_rows`, `bucket_rows`) return a
+`Rows` handle and take `shard=(rank, world)` (or accept pushdown from
+`pump(shard=...)`) to select rows of that shard as early as they can: before
+an object is fetched, before an example is decoded.
 
-Needs `datasets` (the [hf] extra); the import is lazy so the core never pays.
+`dataset_rows` needs `datasets` (the [hf] extra), `parquet_rows` needs only
+`pyarrow` + `fsspec`, and `bucket_rows` needs only `fsspec`; all heavy imports
+are lazy so the core never pays.
 """
 
 from __future__ import annotations
@@ -1058,7 +1062,7 @@ def bucket_rows(
 
     `skip` filters paths BEFORE any bytes are read — id-first resume for
     buckets: pass `existing_ids(output)` and a re-run pays listing only, not
-    transfer (and `pump()` pushes down `existing_ids()` and `shard=`
+    transfer (and `pump()` pushes down the sink's resume skip-set and `shard=`
     automatically). `shard=(rank, world)` keeps only the paths whose id belongs
     to that shard (`shard_of`, CONTRACT §2), also before any read: each shard
     lists the whole glob and fetches only its own objects. `limit` keeps the

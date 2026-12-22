@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 from saturate import _logs, settings
 from saturate._protocol import Resumable as Resumable
-from saturate._protocol import Shard, Sink, SinkHooks, sink_hooks
+from saturate._protocol import RowRejected, Shard, Sink, SinkHooks, sink_hooks
 from saturate.controller import Auto, Fixed, Obs
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
@@ -127,6 +127,7 @@ __all__ = [
     "read_output",
     "read_errors",
     "ArrowSchemaLike",
+    "RowRejected",
     "Sink",
     "sink_hooks",
     "ParquetSink",
@@ -410,10 +411,13 @@ def pump(
         if the work releases the GIL (PIL, numpy, IO); `parse` always stays on the loop.
         For pure-Python CPU work, or to own the pool, prepare rows before the pump instead:
         `pump(prepare_ahead(rows, fn, executor=ProcessPoolExecutor()), ...)`.
-    fail_fast: stop the run if the first N completed rows all fail (a wrong model name, a
-        bad token, a parse bug), before any of them is stored, so a fixed re-run retries
-        them. 0 disables the check. Off when retry_errors=True: that input is mostly rows that
-        already failed, and some rows fail for good.
+    fail_fast: stop the run with `FatalTransportError` and 0 stored errors if the first N
+        completed rows all fail OR if the entire run finishes with 0 successes and at least
+        one failure — covering HTTP errors, `to_request()`/`parse()` exceptions, and sink
+        rejections (`RowRejected`, e.g. schema/type mismatch or wrong `FileSink(key=...)`) —
+        so a fixed re-run retries them. 0 or less disables the check. Off when
+        `retry_errors=True`: that input is mostly rows that already failed, and some rows fail
+        for good.
 
     A setting outside its range (read_timeout=-1, prepare_workers=2.5, ...) raises ValueError
     before the run starts, naming the setting and the range it needs.
@@ -609,10 +613,15 @@ async def _pump(
             parse,
             route=route,
             prepare_workers=prepare_workers,
-            fail_fast=0 if retry_errors else max(0, fail_fast),  # pump() allows <=0 as disabled
             _keep_row=False,
         ) as results:
-            await drain(results, sink, shard=shard, stats=stats)
+            await drain(
+                results,
+                sink,
+                shard=shard,
+                stats=stats,
+                fail_fast=0 if retry_errors else max(0, fail_fast),  # pump() allows <=0 as disabled
+            )
         limiter = client.limiter
         stats.breaker_opens = client.breaker.opens
     if stats.rows_unaccounted:  # a lost row is a bug: the run must not certify itself complete

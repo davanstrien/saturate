@@ -15,14 +15,15 @@ import logging
 import time
 from collections.abc import AsyncIterable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import anyio
 
+from saturate import settings
 from saturate._protocol import (
+    RowRejected,
     Shard,
     Sink,
-    _LegacyLayoutError,
-    _SchemaMismatchError,
     cap_error,
     error_row,
 )
@@ -33,21 +34,25 @@ from saturate._protocol import (
     sink_hooks as sink_hooks,
 )
 from saturate.core import Done
+from saturate.settings import Setting
 from saturate.stats import Stats
-from saturate.transport import usage_tokens
+from saturate.transport import FatalTransportError, usage_tokens
 
 log = logging.getLogger(__name__)
 
-# Storage-neutral row rejection errors a sink's probe() may raise (sinks translate backend
-# exceptions like ArrowInvalid into ValueError/TypeError inside probe()).
-_PROBE_REJECTED = (TypeError, ValueError, OverflowError)
+_FAIL_FAST = Setting("fail_fast", whole=True)
 
 WRITER_QUEUE = 256  # finished rows waiting for the writer; a full queue makes drain wait
 _END = object()  # sentinel put in the writer's queue after the last row (the queue is never closed)
 
 
 async def drain(
-    results: AsyncIterable[Done], sink: Sink, shard: Shard = (0, 1), stats: Stats | None = None
+    results: AsyncIterable[Done],
+    sink: Sink,
+    shard: Shard = (0, 1),
+    stats: Stats | None = None,
+    *,
+    fail_fast: int = 0,
 ) -> Stats:
     """Write every finished row to the sink; returns the run's Stats.
 
@@ -55,9 +60,17 @@ async def drain(
     stops the run, takes the finished rows still waiting, and waits for them to be written
     before the cancellation goes on (a second cancel stops waiting; the writing goes on by
     itself). If writing fails, drain stops reading at once and raises the write error.
-    Completion markers are pump()'s job."""
+    Completion markers are pump()'s job.
+
+    When `fail_fast > 0`, failures (HTTP, `parse()`, or `RowRejected` from `sink.append()`)
+    are held in memory until the first row succeeds. If `fail_fast` rows fail before any
+    succeeds, or if the stream ends cleanly with 0 successes and at least one failure, drain
+    raises `FatalTransportError` without storing any held errors so a fixed re-run retries
+    them. Non-positive values disable the check."""
+    fail_fast = settings.coerce("drain()", (_FAIL_FAST,), {"fail_fast": fail_fast})["fail_fast"]
+    fail_fast = max(0, fail_fast)
     stats = stats if stats is not None else Stats()
-    writer = _Writer(sink, stats)
+    writer = _Writer(sink, stats, fail_fast=fail_fast)
     writer.start()
     caller_error: BaseException | None = None
     holding: Done | None = None  # taken from `results`, not yet with the writer
@@ -77,8 +90,15 @@ async def drain(
                 caller_error = e
         cancelled = isinstance(caller_error, asyncio.CancelledError)
         # one cleanup, in order: the finished rows still waiting (on a cancel), then the end
+        producer_failed = bool(getattr(results, "failed", False))
         cleanup = asyncio.ensure_future(
-            _close(results, writer, holding, hand_over=cancelled, failed=caller_error is not None)
+            _close(
+                results,
+                writer,
+                holding,
+                hand_over=cancelled,
+                failed=caller_error is not None or producer_failed,
+            )
         )
         await _wait_out(cleanup, cancelled_before=cancelled)
     # The first failure is the error. A failed write stops the reading at once, so drain ends
@@ -141,11 +161,14 @@ class _Writer:
     flush interval, the writer calls `flush()` itself. The queue is never closed: `finish()`
     puts the `_END` sentinel after the last row."""
 
-    def __init__(self, sink: Sink, stats: Stats):
+    def __init__(self, sink: Sink, stats: Stats, *, fail_fast: int = 0):
         self.sink, self.stats = sink, stats
         self.hooks = sink_hooks(sink)
         self.failure: BaseException | None = None
         self.on_failure: Callable[[], None] = lambda: None
+        self._fail_fast: int = fail_fast
+        self._succeeded: bool = fail_fast == 0
+        self._held: list[tuple[str, str, str]] = []
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=WRITER_QUEUE)
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="saturate-writer")
         self._task: asyncio.Task | None = None
@@ -237,11 +260,55 @@ class _Writer:
 
     # --- in the writer thread ------------------------------------------------------------------
 
-    def _append(self, batch: list[Done]) -> None:
+    def _append_to_sink(self, rec: dict[str, Any]) -> None:
+        self.sink.append(rec)
         if self._oldest_unflushed is None:
             self._oldest_unflushed = time.monotonic()
+
+    def _store_error(self, row_id: str, capped_err: str, kind: str) -> None:
+        self.stats.rows_failed += 1
+        self.stats.error_counts[kind] = self.stats.error_counts.get(kind, 0) + 1
+        self._append_to_sink({"id": row_id, "error": capped_err})
+
+    def _handle_failure(self, row_id: str, capped_err: str, kind: str) -> None:
+        if self._succeeded:
+            self._store_error(row_id, capped_err, kind)
+            return
+        self._held.append((row_id, capped_err, kind))
+        if len(self._held) >= self._fail_fast:
+            first = self._held[0][1]
+            self._held.clear()
+            raise FatalTransportError(
+                f"the first {self._fail_fast} rows all failed, so the run stopped without storing "
+                f"them. First error: {first}. Fix the cause and re-run (these rows will be retried), "
+                "or pass fail_fast=0 to disable this check"
+            )
+
+    def _append(self, batch: list[Done]) -> None:
         for done in batch:
-            self.sink.append(_record(done, self.hooks.probe, self.stats))
+            # tokens and finish reasons were spent on any response the server returned,
+            # even when parse() raised or the sink rejected the output
+            _record_usage(done, self.stats)
+            if done.error is not None:
+                kind = done.error_kind if done.error_kind is not None else error_class(done.error)
+                self._handle_failure(done.id, cap_error(done.error), kind)
+                continue
+            assert done.out is not None  # a row without an error has an output
+            # id/error are reserved columns and ALWAYS win over parse output —
+            # a parse returning e.g. the OpenAI response id must not break resume
+            rec = {**done.out, "id": done.id, "error": None}
+            try:
+                self._append_to_sink(rec)
+            except RowRejected as e:
+                self._handle_failure(done.id, error_row(done.id, e)["error"], "schema")
+                continue
+            self.stats.rows_processed += 1
+            if not self._succeeded:
+                self._succeeded = True
+                held = self._held
+                self._held = []
+                for hid, herr, hkind in held:
+                    self._store_error(hid, herr, hkind)
         if self.hooks.buffered_since is not None:
             # ParquetSink checks flush_every, flush_bytes and flush_interval_s inside append():
             # mirror its real buffer clock so the quiet-buffer timer does not fire early.
@@ -252,8 +319,19 @@ class _Writer:
         self._oldest_unflushed = None
 
     def _finish(self) -> None:
-        """The last flush. After a failure, a flush that fails too is logged: the first error is
-        the one raised."""
+        """The last flush. Under fail_fast, a clean end with 0 successes discards held failures
+        and raises FatalTransportError; a failed or cancelled run discards held failures silently.
+        After a failure, a flush that fails too is logged: the first error is the one raised."""
+        if not self._succeeded and self._held:
+            if not self._run_failed and self.failure is None:
+                count, first = len(self._held), self._held[0][1]
+                self._held.clear()
+                raise FatalTransportError(
+                    f"all {count} rows failed (0 succeeded), so the run stopped without storing "
+                    f"them. First error: {first}. Fix the cause and re-run (these rows will be "
+                    "retried), or pass fail_fast=0 to disable this check"
+                )
+            self._held.clear()
         try:
             self._flush()
         except Exception as e:
@@ -306,31 +384,3 @@ def _record_usage(done: Done, stats: Stats) -> None:
     stats.completion_tokens += completion
     for reason in done.finish_reasons:
         stats.finish_reasons[reason] = stats.finish_reasons.get(reason, 0) + 1
-
-
-def _record(done: Done, probe, stats: Stats) -> dict:
-    """The record one finished row leaves in the sink, with its counts added to `stats`."""
-    # tokens and finish reasons were spent on any response the server returned,
-    # even when parse() raised or the sink rejected the output
-    _record_usage(done, stats)
-    if done.error is not None:
-        stats.rows_failed += 1
-        kind = done.error_kind if done.error_kind is not None else error_class(done.error)
-        stats.error_counts[kind] = stats.error_counts.get(kind, 0) + 1
-        return {"id": done.id, "error": cap_error(done.error)}
-    assert done.out is not None  # a row without an error has an output
-    # id/error are reserved columns and ALWAYS win over parse output —
-    # a parse returning e.g. the OpenAI response id must not break resume
-    rec = {**done.out, "id": done.id, "error": None}
-    if probe is not None:
-        try:  # validate against the sink's ACTUAL schema before buffering —
-            probe(rec)  # a bad value must become an error row, not a flush crash
-        except (_LegacyLayoutError, _SchemaMismatchError):
-            raise
-        except _PROBE_REJECTED as e:
-            rec = error_row(done.id, e)
-            stats.rows_failed += 1
-            stats.error_counts["schema"] = stats.error_counts.get("schema", 0) + 1
-            return rec
-    stats.rows_processed += 1
-    return rec

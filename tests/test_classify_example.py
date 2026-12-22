@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from stub_server import StubServer
 
-from saturate import read_errors, read_output
+from saturate import FatalTransportError, read_errors, read_output
 
 SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "classify.py"
 
@@ -105,9 +105,10 @@ def test_retry_keeps_the_fourth_row_in_scope(classify, capsys):
 def test_classify_malformed_answer_is_not_a_label(classify, body):
     with StubServer() as stub:
         stub.body_for = lambda req: body
-        with pytest.raises(SystemExit, match="r1"):
+        with pytest.raises(FatalTransportError, match="all 1 rows failed"):
             classify("--endpoint", stub.endpoint, "--limit", "1")
         assert list(read_output("saturate-reviews-v1")) == []
+        assert list(read_errors("saturate-reviews-v1")) == []
 
 
 @pytest.mark.parametrize("private", [False, None])

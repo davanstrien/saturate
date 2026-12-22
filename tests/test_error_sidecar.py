@@ -485,7 +485,6 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
                     [("long-err-row", {"id": "long-err-row"})],
                     lambda r: {"model": "stub", "messages": [{"role": "user", "content": "hi"}]},
                     lambda r, b: (_ for _ in ()).throw(ValueError("E" * 30_000)),
-                    fail_fast=0,
                 ) as results:
                     return [d async for d in results]
 
@@ -1001,13 +1000,13 @@ def test_resume_and_readers_propagate_ambiguous_io_and_resource_errors(tmp_path,
 
 
 def test_non_string_record_keys_cannot_reintroduce_inline_error_column(tmp_path):
-    """Non-string top-level keys (such as b'error') are rejected at probe()/append() so they
-    never normalize into an inline Arrow 'error' column."""
+    """Non-string top-level keys (such as b'error') are rejected with RowRejected at append()
+    so they never normalize into an inline Arrow 'error' column."""
+    from saturate import RowRejected
+
     sink = ParquetSink(tmp_path / "direct", {"v": int}, flush_every=1)
     for bad_key in (b"error", b"id", 123, None):
-        with pytest.raises(TypeError, match="record keys must be str"):
-            sink.probe({"id": "x", bad_key: "val"})
-        with pytest.raises(TypeError, match="record keys must be str"):
+        with pytest.raises(RowRejected, match="record keys must be str"):
             sink.append({"id": "x", bad_key: "val"})
     assert list((tmp_path / "direct").glob("part-*.parquet")) == []
 

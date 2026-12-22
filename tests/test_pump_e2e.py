@@ -611,7 +611,7 @@ def test_agent_reports_unresolved_errors_until_healed(stub, tmp_path, monkeypatc
     monkeypatch.setattr(logging.getLogger(), "handlers", [])  # default [pump] logging to stderr
     stub.status_for = lambda req: 200 if req["messages"][0]["content"] == "row 0" else 400
 
-    def run(n, failed, prior, counts, retry=False):
+    def run(n, failed, prior, counts, retry=False, fail_fast=32):
         stats = pump(
             rows(n),
             to_request,
@@ -619,6 +619,7 @@ def test_agent_reports_unresolved_errors_until_healed(stub, tmp_path, monkeypatc
             stub.endpoint,
             ParquetSink(tmp_path, PARSE_SCHEMA),
             retry_errors=retry,
+            fail_fast=fail_fast,
         )
         out, err = capsys.readouterr()
         assert out == stats.to_json() + "\n"
@@ -647,7 +648,7 @@ def test_agent_reports_unresolved_errors_until_healed(stub, tmp_path, monkeypatc
 
     run(2, 1, 0, "1 row failed this run")
     run(2, 0, 1, "1 row skipped with only prior errors")
-    run(4, 2, 1, "2 rows failed this run; 1 row skipped with only prior errors")
+    run(4, 2, 1, "2 rows failed this run; 1 row skipped with only prior errors", fail_fast=0)
     run(4, 3, 0, "3 rows failed this run", retry=True)
     stub.status_for = lambda req: 200
     run(4, 0, 0, None, retry=True)
@@ -667,7 +668,7 @@ def test_custom_sink_retry_hint_does_not_assume_parquet(stub, monkeypatch, caplo
             pass
 
     monkeypatch.setenv("AI_AGENT", "1")
-    stats = pump(rows(2), to_request, bad_parse, stub.endpoint, CustomSink(), id_key="text")
+    stats = pump(rows(2), to_request, bad_parse, stub.endpoint, CustomSink(), id_key="text", fail_fast=0)
     (hint,) = [h for h in stats.hints if h.startswith("RETRY-ERRORS:")]
     assert "1 row failed this run" in hint and "1 row skipped" in hint
     assert "how your sink handles errors and retries" in hint
@@ -1077,7 +1078,13 @@ def test_non_agent_mixed_failures_log_advisor_and_keep_stdout_empty(
     pump(rows(2), to_request, parse, stub.endpoint, ParquetSink(tmp_path, PARSE_SCHEMA), window=Fixed(2))
     caplog.clear()
     stats = pump(
-        rows(4), to_request, parse, stub.endpoint, ParquetSink(tmp_path, PARSE_SCHEMA), window=Fixed(2)
+        rows(4),
+        to_request,
+        parse,
+        stub.endpoint,
+        ParquetSink(tmp_path, PARSE_SCHEMA),
+        window=Fixed(2),
+        fail_fast=0,
     )
     assert capsys.readouterr().out == ""
     assert (stats.rows_failed, stats.rows_errored_prior) == (2, 1)

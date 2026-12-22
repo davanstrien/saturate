@@ -45,6 +45,9 @@ from ._protocol import (
     Resumable as Resumable,
 )
 from ._protocol import (
+    RowRejected as RowRejected,
+)
+from ._protocol import (
     Shard as Shard,
 )
 from ._protocol import (
@@ -67,9 +70,6 @@ from ._protocol import (
 )
 from ._protocol import (
     sink_hooks as sink_hooks,
-)
-from .file_sink import (
-    FIRST_ROWS as FIRST_ROWS,
 )
 from .file_sink import (
     LOGGED_REJECTIONS as LOGGED_REJECTIONS,
@@ -859,28 +859,29 @@ class ParquetSink:
             check_python_materializable(table)
         return table.to_batches()[0], max(1, table.nbytes)
 
-    def probe(self, record: dict) -> None:
-        """Raise (TypeError/ValueError/OverflowError) if `record` cannot serialize into this
-        sink's declared schema."""
-        _, err = _validate_record_keys(record)
-        if err is not None:
-            return
-        self._validate_and_size(record)
-
     def append(self, record: dict) -> None:
         if self._pending is not None:
             raise RuntimeError(
                 "ParquetSink has an unacknowledged failed flush; "
                 "call flush() to retry before appending more rows"
             )
-        id_, err = _validate_record_keys(record)
+        if not isinstance(record, dict):
+            raise TypeError(f"ParquetSink: record must be a dict, got {type(record).__name__}")
+        err = record.get("error")
+        if err is not None and not isinstance(err, str):
+            raise TypeError(f"ParquetSink: record error must be str or None, got {type(err).__name__}")
         track_bytes = self.flush_bytes is not None
         if err is not None:
+            id_, _ = _validate_record_keys(record)
             capped = cap_error(err)
             stored: pa.RecordBatch | tuple[str, str] = (id_, capped)
             est = _safe_error_record_bytes(id_, capped) if track_bytes else 0
         else:
-            stored, nbytes = self._validate_and_size(record)
+            try:
+                _validate_record_keys(record)
+                stored, nbytes = self._validate_and_size(record)
+            except (ValueError, TypeError, OverflowError) as e:
+                raise RowRejected(str(e)) from e
             est = nbytes if track_bytes else 0
         if not self._buf:
             self._buf_since = time.monotonic()

@@ -20,7 +20,17 @@ from hypothesis.stateful import (
     run_state_machine_as_test,
 )
 
-from saturate import FileSink, ParquetSink, Stats, existing_ids, read_errors, read_output, skip_done
+from saturate import (
+    FatalTransportError,
+    FileSink,
+    ParquetSink,
+    RowRejected,
+    Stats,
+    existing_ids,
+    read_errors,
+    read_output,
+    skip_done,
+)
 
 
 def iter_async(items):
@@ -74,7 +84,7 @@ def _filesink_pump(rows, parse, out):
             to_request,
             parse,
             endpoint=stub.endpoint,
-            output=FileSink(out),
+            output=out if isinstance(out, FileSink) else FileSink(out),
             window=Fixed(2),
             id_key="id",
         )
@@ -105,31 +115,36 @@ def test_filesink_unwritable_rows_become_error_rows_through_pump(tmp_path, caplo
 
 
 def test_filesink_with_a_wrong_key_stops_the_run(tmp_path):
-    """A wrong key= rejects every record: the first 32 rejected with none accepted stop the
-    run, instead of spending requests on the whole input for no files."""
+    """A wrong key= rejects every record with RowRejected: unified writer fail_fast=32 stops
+    the run with FatalTransportError instead of spending requests on the whole input for no files."""
     rows = [{"id": f"r{i}"} for i in range(200)]
-    with pytest.raises(RuntimeError, match="the first 32 rows could not be written"):
+    with pytest.raises(FatalTransportError, match="the first 32 rows all failed"):
         _filesink_pump(rows, lambda row, body: {"markdown": "x"}, tmp_path / "out")
     assert FileSink(tmp_path / "out").existing_ids() == set()
 
 
-def test_filesink_first_rows_check_starts_again_each_run(tmp_path):
-    """One FileSink across two pump() runs: a success in the first run does not switch the
-    check off for the second, and the first run's rejections do not count in the second."""
+def test_filesink_begin_run_resets_rejection_log_cap_and_fail_fast_runs_per_run(tmp_path, caplog):
+    """One FileSink reused across two pump() runs: a success in the first run does not disable
+    fail_fast for the second run, and begin_run() resets the rejection warning cap."""
+    import logging
+
     sink = FileSink(tmp_path / "out")
-    sink.begin_run((0, 1))
-    sink.probe({"id": "a", "text": "x"})
-    for i in range(31):
-        with pytest.raises(ValueError):
-            sink.probe({"id": f"bad{i}"})
-    sink.begin_run((0, 1))
-    with pytest.raises(ValueError):  # one rejection in the new run: not yet 32
-        sink.probe({"id": "b"})
-    for i in range(30):
-        with pytest.raises(ValueError):
-            sink.probe({"id": f"c{i}"})
-    with pytest.raises(RuntimeError, match="first 32 rows"):
-        sink.probe({"id": "d"})
+    stats = _filesink_pump([{"id": "ok"}], lambda row, body: {"text": "x"}, sink)
+    assert stats.rows_processed == 1
+    assert sink.existing_ids() == {"ok"}
+
+    # Second run on the same sink with wrong key trips fail_fast=32 and logs up to LOGGED_REJECTIONS.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="saturate.file_sink"):
+        with pytest.raises(FatalTransportError, match="the first 32 rows all failed"):
+            _filesink_pump(
+                [{"id": f"bad{i}"} for i in range(40)],
+                lambda row, body: {"wrong_key": "x"},
+                sink,
+            )
+    assert sink.existing_ids() == {"ok"}
+    logged = [r for r in caplog.records if r.getMessage().startswith("FileSink: row")]
+    assert len(logged) == 10
 
 
 def test_filesink_rejects_unsafe_ext(tmp_path):
@@ -306,31 +321,26 @@ def test_declared_schema_rejects_duplicate_field_names(tmp_path, fields, dup):
 def test_exact_top_level_keys_and_strict_python_type_checks(tmp_path):
     """Missing declared keys (even nullable) are rejected; explicit None is allowed for
     nullable fields; extra keys and silent PyArrow coercions (str<->binary, bool->number,
-    float->int) are rejected cleanly in both probe() and append()."""
+    float->int) are rejected cleanly with RowRejected in append()."""
     sink = ParquetSink(
         tmp_path,
         {"text": str, "count": int, "score": float, "raw": bytes, "flag": bool},
         flush_every=10,
     )
     valid = {"id": "ok", "text": None, "count": 1, "score": 2, "raw": None, "flag": True}
-    sink.probe(valid)
     sink.append(valid)
 
-    # Missing declared nullable key -> ValueError naming the missing field.
+    # Missing declared nullable key -> RowRejected naming the missing field.
     missing_rec = {"id": "m", "text": "hi", "count": 1, "score": 1.0, "flag": True}
-    with pytest.raises(ValueError, match=r"missing declared field.*raw"):
-        sink.probe(missing_rec)
-    with pytest.raises(ValueError, match=r"missing declared field.*raw"):
+    with pytest.raises(RowRejected, match=r"missing declared field.*raw"):
         sink.append(missing_rec)
 
-    # Extra undeclared key -> ValueError naming the extra field.
+    # Extra undeclared key -> RowRejected naming the extra field.
     extra_rec = {**valid, "id": "x", "surprise": 1}
-    with pytest.raises(ValueError, match=r"outside the declared schema.*surprise"):
-        sink.probe(extra_rec)
-    with pytest.raises(ValueError, match=r"outside the declared schema.*surprise"):
+    with pytest.raises(RowRejected, match=r"outside the declared schema.*surprise"):
         sink.append(extra_rec)
 
-    # Silent PyArrow coercions rejected.
+    # Silent PyArrow coercions rejected with RowRejected.
     bad_coercions = [
         ("str->binary", {**valid, "raw": "hello"}),
         ("bytes->str", {**valid, "text": b"hello"}),
@@ -340,9 +350,7 @@ def test_exact_top_level_keys_and_strict_python_type_checks(tmp_path):
         ("integral-float->int", {**valid, "count": 2.0}),
     ]
     for _label, rec in bad_coercions:
-        with pytest.raises(TypeError, match="expected"):
-            sink.probe(rec)
-        with pytest.raises(TypeError, match="expected"):
+        with pytest.raises(RowRejected, match="expected"):
             sink.append(rec)
 
     sink.flush()
@@ -690,14 +698,12 @@ def test_parquet_sink_rejects_invalid_ids_and_error_types_at_boundary(tmp_path):
     """ParquetSink requires non-empty valid UTF-8 string ids and str|None error values."""
     sink = ParquetSink(str(tmp_path), {"score": int}, flush_every=2)
     for bad_id in (None, "", 7, "\ud800"):
-        with pytest.raises(ValueError, match="record id"):
+        with pytest.raises(RowRejected, match="record id"):
             sink.append({"id": bad_id, "score": 3, "error": None})
         with pytest.raises(ValueError, match="record id"):
-            sink.probe({"id": bad_id, "score": 3, "error": None})
+            sink.append({"id": bad_id, "error": "boom"})
     with pytest.raises(TypeError, match="record error"):
         sink.append({"id": "b", "error": 123})
-    with pytest.raises(TypeError, match="record error"):
-        sink.probe({"id": "b", "error": 123})
     assert sink.existing_ids() == set()
 
 
@@ -1168,9 +1174,9 @@ def test_a_declared_schema_rejects_undeclared_nested_keys(tmp_path):
     stats = asyncio.run(drain(iter_async(rows), sink))
     assert (stats.rows_processed, stats.rows_failed) == (1, 2)
     assert sink.existing_ids(retry_errors=True) == {"ok"}
-    with pytest.raises(ValueError, match=r"m\.b"):
-        sink.probe({"id": "x", "m": {"a": 1, "b": "lost"}, "items": None, "error": None})
-    with pytest.raises(ValueError, match=r"items\[\]\.z"):
+    with pytest.raises(RowRejected, match=r"m\.b"):
+        sink.append({"id": "x", "m": {"a": 1, "b": "lost"}, "items": None, "error": None})
+    with pytest.raises(RowRejected, match=r"items\[\]\.z"):
         sink.append({"id": "y", "m": None, "items": [{"k": "x", "z": 2}], "error": None})
 
 
@@ -1659,10 +1665,8 @@ def test_parquet_sink_datasets_features_roundtrip(tmp_path):
         loaded_mixed = datasets.load_dataset(str(fixed_out), split="train")
         assert loaded_mixed.to_list() == [{"id": "ok-1", "fixed_items": [{"k": "v"}]}]
 
-        with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
-            fixed_sink.probe({"id": "p", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
         direct = ParquetSink(tmp_path / "direct_fixed", fixed_features, flush_every=10)
-        with pytest.raises(ValueError, match=r"fixed_items\[\]\.unexpected"):
+        with pytest.raises(RowRejected, match=r"fixed_items\[\]\.unexpected"):
             direct.append({"id": "d", "fixed_items": [{"k": "v", "unexpected": 1}], "error": None})
 
 
@@ -1757,7 +1761,6 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
 
     schema = pa.schema(fields)
     sink = ParquetSink(tmp_path / "out", schema, flush_every=10)
-    sink.probe(good_rec)
     sink.append(good_rec)
     sink.append({"id": "err", "error": "http 500"})
     sink.flush()
@@ -1765,10 +1768,8 @@ def test_declared_schema_rejects_undeclared_keys_in_fixed_size_lists_and_maps(tm
     assert set(dict(read_output(tmp_path / "out"))) == {"ok"}
 
     for pattern, rec in bad_cases:
-        with pytest.raises(ValueError, match=pattern):
-            sink.probe(rec)
         direct = ParquetSink(tmp_path / f"direct-{rec['id']}", schema, flush_every=10)
-        with pytest.raises(ValueError, match=pattern):
+        with pytest.raises(RowRejected, match=pattern):
             direct.append(rec)
 
 
@@ -2010,16 +2011,15 @@ class _ParquetCrashResumeMachine(RuleBasedStateMachine):
         assert self.sink is not None
         rec: dict[str, Any] = {**fields, "id": rid, "error": None}
         payload: dict[str, Any] | None = {k: v for k, v in fields.items()}
-        try:
-            self.sink.probe(rec)
-        except (TypeError, ValueError, OverflowError) as exc:
-            rec = error_row(rid, exc)
-            payload = None
-
         written_before = self.sink.rows_written
         buf_len_before = len(self.buffered)
+        try:
+            self.sink.append(rec)
+        except RowRejected as exc:
+            payload = None
+            self.sink.append(error_row(rid, exc))
+
         self.buffered.append((rid, payload))
-        self.sink.append(rec)
         if self.sink.rows_written > written_before:
             if self.sink.flush_bytes is not None and buf_len_before + 1 < self.sink.flush_every:
                 type(self)._byte_flushes += 1
@@ -2345,7 +2345,6 @@ def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(t
             "list_vec": [[5.0, 6.0]],
             "tensor": [7.0, 8.0],
         }
-        sink.probe(good)
         sink.append(good)
         sink.append({"id": "bad", "error": "http 500"})
         sink.flush()
@@ -2360,9 +2359,8 @@ def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(t
     out_ts = tmp_path / "ts_declared"
     ts_sink = ParquetSink(out_ts, ts_schema, flush_every=10)
     ok_dt = datetime.datetime(2026, 12, 20, 12, 0, 0)
-    ts_sink.probe({"id": "ok", "error": None, "ts": ok_dt})
-    with pytest.raises(ValueError, match="temporal value"):
-        ts_sink.probe({"id": "bad", "error": None, "ts": 10**18})
+    with pytest.raises(RowRejected, match="temporal value"):
+        ts_sink.append({"id": "bad", "error": None, "ts": 10**18})
     ts_sink.append({"id": "ok", "error": None, "ts": ok_dt})
     ts_sink.append({"id": "err", "error": "http 500"})
     ts_sink.flush()
@@ -2370,7 +2368,7 @@ def test_parquet_same_part_mixed_fixed_size_lists_and_temporal_materialization(t
 
     out_ts_bad = tmp_path / "ts_declared_bad"
     ts_bad_sink = ParquetSink(out_ts_bad, ts_schema, flush_every=10)
-    with pytest.raises(ValueError, match="temporal value"):
+    with pytest.raises(RowRejected, match="temporal value"):
         ts_bad_sink.append({"id": "bad", "error": None, "ts": 10**18})
     ts_bad_sink.flush()
     assert list(out_ts_bad.glob("part-*.parquet")) == []
@@ -2388,9 +2386,9 @@ def test_fixed_schema_buffers_are_immutable_and_strict_across_maps_arrays_and_mi
     map_sink = ParquetSink(
         tmp_path / "map_strict", schema={"m": pa.map_(pa.string(), pa.int64())}, flush_every=10
     )
-    with pytest.raises(TypeError, match="expected int"):
+    with pytest.raises(RowRejected, match="expected int"):
         map_sink.append({"id": "r1", "m": [{"key": "a", "value": 2.5}]})
-    with pytest.raises(TypeError, match="expected int"):
+    with pytest.raises(RowRejected, match="expected int"):
         map_sink.append({"id": "r2", "m": [{"key": "a", "value": True}]})
 
     # 2. Array-like containers (__array__/tolist) cannot smuggle undeclared nested struct keys.

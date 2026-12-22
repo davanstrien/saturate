@@ -1,6 +1,6 @@
 """Independent Python + PyArrow differential oracle for fixed-schema ParquetSink.
 
-This module never asks production `sink.probe()` or `saturate.schema` helpers for an expected
+This module never asks production `saturate.schema` helpers for an expected
 verdict. Schemas and rows are generated from an explicit specification whose valid values and
 single-violation neighbors are known by construction; PyArrow's own readers/writers provide the
 independent storage checks. Compatible with PyArrow >= 21 (lowest-core) and 26.
@@ -26,7 +26,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from saturate import ParquetSink, existing_ids, read_errors, read_output
+from saturate import ParquetSink, RowRejected, existing_ids, read_errors, read_output
 from saturate.schema import pyarrow_version
 from saturate.sink import ERRORS_DIR, error_row
 
@@ -600,20 +600,21 @@ def test_declared_schema_differential_oracle(
             record = {**payload, "id": rid, "error": None}
             if kind == "valid":
                 try:
-                    sink.probe(record)
-                except (TypeError, ValueError, OverflowError) as exc:
+                    sink.append(record)
+                except RowRejected as exc:
                     pytest.fail(
                         f"declared schema falsely rejected known-valid row {rid}: {exc}; "
                         f"schema={input_schema}; payload={payload!r}"
                     )
-                sink.append(record)
             else:
+                buf_len_before = len(sink._buf)
+                buf_bytes_before = sink._buf_bytes
                 try:
-                    sink.probe(record)
-                except (TypeError, ValueError, OverflowError) as exc:
-                    # Direct append() must also reject the bad row immediately without buffering.
-                    with pytest.raises((TypeError, ValueError, OverflowError)):
-                        sink.append(record)
+                    sink.append(record)
+                except RowRejected as exc:
+                    # Rejected rows must leave sink buffer state untouched before recording the error.
+                    assert len(sink._buf) == buf_len_before
+                    assert sink._buf_bytes == buf_bytes_before
                     sink.append(error_row(rid, exc))
                 else:
                     pytest.fail(

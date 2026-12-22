@@ -16,7 +16,8 @@ from stub_server import StubServer
 
 import saturate
 import saturate.core
-from saturate import AdaptiveClient, Fixed, pump, through
+from saturate import AdaptiveClient, Fixed, drain, pump, through
+from saturate.core import Done
 from saturate.http import Timeouts
 
 
@@ -242,10 +243,6 @@ def test_adaptive_client_coerces_timeouts_and_keeps_omitted_defaults():
         (dict(prepare_workers=-1), "prepare_workers >= 0, a whole number, not -1"),
         (dict(prepare_workers=4.0), "prepare_workers"),
         (dict(prepare_workers=True), "prepare_workers"),
-        (dict(fail_fast=2.5), "fail_fast, a whole number"),
-        (dict(fail_fast=True), "fail_fast, a whole number"),
-        (dict(fail_fast=math.nan), "fail_fast, a whole number"),
-        (dict(fail_fast="32"), "fail_fast, a whole number"),
         (dict(backlog=0), "backlog >= 1, a whole number or None, not 0"),
         (dict(backlog=-1), "backlog >= 1, a whole number or None, not -1"),
         (dict(backlog=2.5), "backlog >= 1, a whole number or None"),
@@ -267,21 +264,56 @@ def test_through_refuses_settings_outside_their_range(settings, words):
         asyncio.run(go())
 
 
+@pytest.mark.parametrize("bad_fail_fast", [2.5, True, math.nan, "32"])
+def test_drain_refuses_invalid_fail_fast(bad_fail_fast):
+    class NullSink:
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
+        def append(self, record: dict[str, Any]) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+    async def empty():
+        if False:
+            yield Done("x", {}, {}, None)
+
+    with pytest.raises(ValueError, match=r"^drain\(\).*fail_fast, a whole number"):
+        asyncio.run(drain(empty(), NullSink(), fail_fast=cast(Any, bad_fail_fast)))
+
+
 @pytest.mark.parametrize("fail_fast", [0, -1])
-def test_through_treats_non_positive_fail_fast_as_disabled(fail_fast):
-    """0.4.x compatibility: through(fail_fast <= 0) disables the check, as pump() does."""
+def test_drain_treats_non_positive_fail_fast_as_disabled(fail_fast):
+    """drain(fail_fast <= 0) disables fail_fast, storing all failures just as pump() does."""
+
+    class RecordingSink:
+        def __init__(self) -> None:
+            self.records: list[dict[str, Any]] = []
+
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
+        def append(self, record: dict[str, Any]) -> None:
+            self.records.append(record)
+
+        def flush(self) -> None:
+            pass
+
     with StubServer(status_for=lambda request: 400) as stub:
 
         async def go():
+            sink = RecordingSink()
             async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
                 async with through(
                     client,
                     [("r0", {"text": "row 0"}), ("r1", {"text": "row 1"})],
                     lambda row: {"messages": [{"role": "user", "content": row["text"]}]},
                     lambda row, body: {"ok": True},
-                    fail_fast=fail_fast,
                     backlog=8,
                 ) as results:
-                    return [done.id async for done in results]
+                    stats = await drain(results, sink, fail_fast=fail_fast)
+            return [r["id"] for r in sink.records], stats.rows_failed
 
-        assert asyncio.run(go()) == ["r0", "r1"]
+        assert asyncio.run(go()) == (["r0", "r1"], 2)

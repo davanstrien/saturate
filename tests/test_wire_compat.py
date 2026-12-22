@@ -911,13 +911,13 @@ def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path, monkey
     real_drain = sat_mod.drain
     drained_done_rows: list[tuple[str, dict[str, Any], str | None]] = []
 
-    async def spy_drain(results, sink, shard=(0, 1), stats=None):
+    async def spy_drain(results, sink, shard=(0, 1), stats=None, *, fail_fast=0):
         async def tap():
             async for d in results:
                 drained_done_rows.append((d.id, d.row, d.error))
                 yield d
 
-        return await real_drain(tap(), sink, shard=shard, stats=stats)
+        return await real_drain(tap(), sink, shard=shard, stats=stats, fail_fast=fail_fast)
 
     monkeypatch.setattr(sat_mod, "drain", spy_drain)
     parsed_inputs: list[bytes] = []

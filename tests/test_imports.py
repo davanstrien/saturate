@@ -11,7 +11,9 @@ def _run_cold(code: str) -> None:
 def test_core_client_and_pipeline_imports_stay_io_free():
     _run_cold(
         "import sys; "
-        "from saturate import AdaptiveClient, Auto, through; "
+        "from saturate import ("
+        "AdaptiveClient, Auto, through, JsonlSink, FileSink, read_output, read_errors, existing_ids"
+        "); "
         "loaded = {'pyarrow', 'fsspec', 'datasets'} & sys.modules.keys(); "
         "assert not loaded, f'unexpectedly imported: {sorted(loaded)}'"
     )
@@ -22,10 +24,12 @@ def test_top_level_and_non_parquet_exports_stay_io_free():
         "import sys; "
         "import saturate; "
         "from saturate import ("
-        "FileSink, RowRejected, Rows, drain, skip_done, dataset_rows, bucket_rows, parquet_rows"
+        "FileSink, JsonlSink, RowRejected, Rows, drain, skip_done, "
+        "dataset_rows, bucket_rows, parquet_rows, read_output, read_errors, existing_ids"
         "); "
         "assert issubclass(RowRejected, ValueError); "
-        "assert {'ParquetSink', 'read_output', 'read_errors', 'ArrowSchemaLike'} <= set(dir(saturate)); "
+        "assert {'ParquetSink', 'JsonlSink', 'read_output', 'read_errors', 'ArrowSchemaLike'} "
+        "<= set(dir(saturate)); "
         "assert list(dataset_rows([{'text': 'hi'}])) == [('train:000000000', {'text': 'hi'})]; "
         "loaded = {'pyarrow', 'fsspec', 'datasets'} & sys.modules.keys(); "
         "assert not loaded, f'unexpectedly imported: {sorted(loaded)}'"
@@ -84,6 +88,38 @@ def test_pump_with_file_sink_runs_cold_without_pyarrow_or_fsspec(tmp_path):
             "assert not loaded, f'unexpectedly imported: {sorted(loaded)}'\n"
         )
     assert sorted(p.name for p in out.iterdir()) == ["a.txt", "b.txt"]
+
+
+def test_pump_with_jsonl_sink_and_readers_stay_arrow_and_datasets_free(tmp_path):
+    from stub_server import StubServer
+
+    out = tmp_path / "jsonl_out"
+    with StubServer() as stub:
+        stub.status_for = lambda req: 400 if req["messages"][0]["content"] == "bad" else 200
+        _run_cold(
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from saturate import ("
+            "Fixed, JsonlSink, existing_ids, pump, read_errors, read_output, skip_done"
+            ")\n"
+            f"out = Path({str(out)!r})\n"
+            "stats = pump(\n"
+            "    [{'id': 'a', 'text': 'hi'}, {'id': 'bad', 'text': 'bad'}],\n"
+            "    lambda row: {'messages': [{'role': 'user', 'content': row['text']}]},\n"
+            "    lambda row, body: {'reply': body['choices'][0]['message']['content']},\n"
+            f"    endpoint={stub.endpoint!r},\n"
+            "    output=JsonlSink(out, flush_every=1),\n"
+            "    window=Fixed(2),\n"
+            "    id_key='id',\n"
+            ")\n"
+            "assert (stats.rows_processed, stats.rows_failed) == (1, 1)\n"
+            "assert existing_ids(out) == {'a', 'bad'}\n"
+            "assert existing_ids(out, retry_errors=True) == {'a'}\n"
+            "assert dict(read_output(out)) == {'a': {'reply': 'echo: hi'}}\n"
+            "assert set(dict(read_errors(out))) == {'bad'}\n"
+            "assert list(skip_done([('a', {}), ('bad', {}), ('c', {})], out)) == [('c', {})]\n"
+            "assert 'pyarrow' not in sys.modules and 'datasets' not in sys.modules\n"
+        )
 
 
 def test_unknown_top_level_attribute_raises_attribute_error():

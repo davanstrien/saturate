@@ -15,6 +15,7 @@ from saturate import (
     Engine,
     Failure,
     FileSink,
+    JsonlSink,
     ParquetSink,
     Request,
     Response,
@@ -66,6 +67,11 @@ sink = ParquetSink(out, schema=carrier, create=False, flush_bytes=64 * 1024 * 10
 assert_type(sink.error_only_ids, set[str])
 assert_type(sink.flush_bytes, int | None)
 ParquetSink(out, {"text": str}, create=False, flush_bytes=None)
+jsonl_sink = JsonlSink(out, flush_every=100, flush_bytes=64 * 1024 * 1024, create=False)
+assert_type(jsonl_sink.error_only_ids, set[str])
+assert_type(jsonl_sink.flush_bytes, int | None)
+JsonlSink(out, create=False, flush_bytes=None)
+JsonlSink(out, create=False, flush_bytes="128m")  # type: ignore[arg-type]
 typed_rows: list[InputRow] = [{"text": "hello"}]
 stats = pump(
     typed_rows,
@@ -77,6 +83,14 @@ stats = pump(
     timeouts=MappingProxyType({"connect": Decimal("5"), "write": Fraction(5), "pool": None}),
     backlog=4,
 )
+jsonl_stats = pump(
+    typed_rows,
+    lambda row: {"model": "m", "text": row["text"]},
+    parse_typed,
+    "url",
+    jsonl_sink,
+)
+assert_type(jsonl_stats, Stats)
 assert_type(stats, Stats)
 assert_type(stats.rows_processed, int)
 assert_type(existing_ids(out), set[str])

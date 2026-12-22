@@ -171,7 +171,7 @@ def skip_done(
         path = os.fspath(done)
         if not isinstance(path, str):
             raise TypeError(f"skip_done() expects a str path, not {type(path).__name__}")
-        from saturate.sink import _read_existing_id_sets
+        from saturate._store import _read_existing_id_sets
 
         done_ids, error_only_ids = _read_existing_id_sets(path)
         if not retry_errors:

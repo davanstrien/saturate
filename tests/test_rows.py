@@ -11,8 +11,6 @@ from typing import Any, cast
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Audio, ClassLabel, Dataset, Features, Image, IterableDataset, Json, List, Value
-from datasets import load_dataset as hf_load_dataset
 from stub_server import StubServer
 
 from saturate import (
@@ -27,6 +25,16 @@ from saturate import (
     read_output,
     shard_of,
 )
+
+try:
+    from datasets import Audio, ClassLabel, Dataset, Features, Image, IterableDataset, Json, List, Value
+    from datasets import load_dataset as hf_load_dataset
+
+    _HAS_DATASETS = True
+except ImportError:  # pragma: no cover - lowest-core CI runs without [hf]
+    _HAS_DATASETS = False
+
+_needs_datasets = pytest.mark.skipif(not _HAS_DATASETS, reason="requires datasets ([hf] extra)")
 
 
 def _write_parquet(path: Path, rows: list[dict[str, Any]], schema: pa.Schema | None = None) -> Path:
@@ -247,11 +255,12 @@ def test_schema_with_inputs_immutability_and_validation(tmp_path):
     assert s_pa.names == ["text", "n", "score"] and s_pa.field("score").type == pa.float32()
 
     # datasets.Features additions (preserves added HF feature metadata)
-    s_hf = rows.schema_with(Features({"sentiment": ClassLabel(names=["neg", "pos"])}))
-    assert s_hf.names == ["text", "n", "sentiment"]
-    assert s_hf.metadata is not None and b"huggingface" in s_hf.metadata
-    hf_info = json.loads(s_hf.metadata[b"huggingface"].decode("utf-8"))
-    assert hf_info["info"]["features"]["sentiment"]["_type"] == "ClassLabel"
+    if _HAS_DATASETS:
+        s_hf = rows.schema_with(Features({"sentiment": ClassLabel(names=["neg", "pos"])}))
+        assert s_hf.names == ["text", "n", "sentiment"]
+        assert s_hf.metadata is not None and b"huggingface" in s_hf.metadata
+        hf_info = json.loads(s_hf.metadata[b"huggingface"].decode("utf-8"))
+        assert hf_info["info"]["features"]["sentiment"]["_type"] == "ClassLabel"
 
     # Rejections
     with pytest.raises(ValueError, match="already exist"):
@@ -288,6 +297,7 @@ def test_schema_with_inputs_immutability_and_validation(tmp_path):
         plain.schema_with({"out": str})
 
 
+@_needs_datasets
 def test_hf_metadata_filtering_prevents_dropped_classlabel_resurrection(tmp_path):
     """Dropping a ClassLabel column via columns= and adding a plain int column of the same name
     with schema_with() must NOT resurrect the old ClassLabel metadata."""
@@ -318,6 +328,7 @@ def test_hf_metadata_filtering_prevents_dropped_classlabel_resurrection(tmp_path
 # --- dataset_rows() upgrades --------------------------------------------------------------
 
 
+@_needs_datasets
 def test_dataset_rows_decode_false_preserves_pre_decode_image_and_audio_metadata(tmp_path, monkeypatch):
     """dataset_rows(..., decode=False) captures features BEFORE calling decode(False), so
     Image/Audio columns keep decode=True in output Parquet metadata when reloaded."""
@@ -381,6 +392,7 @@ def test_dataset_rows_decode_false_preserves_pre_decode_image_and_audio_metadata
     assert hasattr(img_row["img"], "size") and img_row["img"].size == (2, 2)
 
 
+@_needs_datasets
 def test_dataset_rows_id_consumption_with_and_without_id_in_columns():
     """dataset_rows(..., ids=('column', 'id')) strips 'id' from both rows and arrow_schema
     identically whether 'id' is in columns= or omitted."""
@@ -396,6 +408,7 @@ def test_dataset_rows_id_consumption_with_and_without_id_in_columns():
     assert r_with.arrow_schema is not None and r_with.arrow_schema.names == ["text"]
 
 
+@_needs_datasets
 def test_dataset_rows_decoded_media_and_json_guard_for_schema_with(monkeypatch):
     """When decode=True and retained columns contain decoded media (Image/Audio/List(Image)) or
     datasets.Json(), schema_with() raises an actionable ValueError while normal iteration still
@@ -452,6 +465,7 @@ def test_dataset_rows_decoded_media_and_json_guard_for_schema_with(monkeypatch):
 # --- pump() pushdown: shard= + bucket_rows skip-before-fetch + single existing_ids() ------
 
 
+@_needs_datasets
 def test_pump_pushes_down_shard_to_dataset_parquet_and_bucket_rows(tmp_path, monkeypatch):
     """Passing shard= once on pump() pushes down into dataset_rows (activating late decode!),
     parquet_rows, and bucket_rows (opening only this shard's files); conflicting shard= raises."""
@@ -712,6 +726,7 @@ def test_parquet_rows_multifile_validation_brackets_empty_columns_and_limit_slic
     assert [r["v"] for _, r in parquet_rows(lim_file, batch_size=5, limit=6)] == [0, 1, 2, 3, 4, 5]
 
 
+@_needs_datasets
 def test_dataset_rows_lazy_schema_pre_decode_resume_skip_and_custom_sink_lifecycle(
     tmp_path: Path, monkeypatch
 ):

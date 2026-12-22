@@ -21,7 +21,7 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
 from typing import Any, NoReturn, cast
 
-from saturate.sink import Resumable, _read_existing_id_sets, sink_hooks
+from saturate._protocol import Resumable, sink_hooks
 from saturate.stats import Stats
 
 BYTE_FORMATS = ("B", "b", "c")  # memoryview formats whose items are single bytes
@@ -171,6 +171,8 @@ def skip_done(
         path = os.fspath(done)
         if not isinstance(path, str):
             raise TypeError(f"skip_done() expects a str path, not {type(path).__name__}")
+        from saturate.sink import _read_existing_id_sets
+
         done_ids, error_only_ids = _read_existing_id_sets(path)
         if not retry_errors:
             done_ids |= error_only_ids

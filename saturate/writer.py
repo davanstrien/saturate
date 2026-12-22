@@ -18,20 +18,20 @@ from concurrent.futures import ThreadPoolExecutor
 
 import anyio
 
-from saturate.core import Done
-from saturate.sink import (
+from saturate._protocol import (
     Shard,
     Sink,
     _LegacyLayoutError,
     cap_error,
     error_row,
 )
-from saturate.sink import (
+from saturate._protocol import (
     SinkHooks as SinkHooks,
 )
-from saturate.sink import (
+from saturate._protocol import (
     sink_hooks as sink_hooks,
 )
+from saturate.core import Done
 from saturate.stats import Stats
 from saturate.transport import usage_tokens
 

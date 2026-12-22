@@ -4,8 +4,8 @@
   controller.py: Obs (48-67), State and phases (96-208), occupancy and parking
   (211-237), below/above (240-245), MOVES (269), note_pause and clamp (328-351),
   patience, settle, cut, evidence (353-411), keepSamples and observe (417-530),
-  cutForBackpressure (533-545), trialInconclusive and judgeTrial (548-603),
-  openTrial (606-674), step (677-718).
+  cutForBackpressure (533-545), trialInconclusive and judgeTrial (548-599),
+  openTrial (602-670), step (673-714).
 
   Numeric abstraction: Python uses IEEE-754 floats for ticks, latencies, and throughput
   ratios. Here clocks/ticks/latencies are non-negative integer seconds (`Nat`) and ratios
@@ -53,7 +53,7 @@ inductive Reason where
   deriving DecidableEq, Repr
 
 /-- Scaled moves `MOVES = (2.0, 4.0, 0.5, 1.5, 0.75, 1.25, 0.875)` represented as
-numerators over 8.  `moveNum m % 8` is the exact factor. -/
+numerators over 8.  `moveNum m / 8` is the exact factor. -/
 def moveNum (move : Nat) : Nat :=
   match move % 7 with
   | 0 => 16   -- 2.0

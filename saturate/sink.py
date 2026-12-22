@@ -121,17 +121,19 @@ from ._store import (
     _check_no_legacy_layout,
     _check_no_other_format,
     _coerce_flush_settings,
-    _encode_error_chunks,
     _error_file_key,
+    _flush_due,
     _hf_target,
     _invalidate_hf_cache,
     _list_error_files,
     _list_parts,
+    _make_pending_flush,
     _open_part_read,
     _open_store_fs,
     _PendingFlush,
     _read_error_records,
     _safe_error_record_bytes,
+    _scan_part_ids,
     _validate_row_args,
     _write_file,
     _write_marker,
@@ -153,9 +155,6 @@ from ._store import (
 )
 from ._store import (
     _is_non_retryable_write_error as _is_non_retryable_write_error,
-)
-from ._store import (
-    _open_error_stream as _open_error_stream,
 )
 from ._store import (
     _parse_error_stream as _parse_error_stream,
@@ -260,7 +259,6 @@ def _read_file_with_retry(
     corrupt_errors: tuple[type[BaseException], ...],
     *,
     attempts: int = 3,
-    propagate_io: bool = True,
     log_prefix: str = "",
     open_fn: Callable[[str], Any] | None = None,
 ) -> Any:
@@ -270,7 +268,6 @@ def _read_file_with_retry(
         reader,
         corrupt_errors,
         attempts=attempts,
-        propagate_io=propagate_io,
         log_prefix=log_prefix,
         open_fn=open_fn,
         fatal_errors=_PARQUET_FATAL_ERRORS,
@@ -441,12 +438,14 @@ def _read_table(f: Any, columns: list[str] | None = None) -> pa.Table:
     return table
 
 
-def _validate_part_table(table: pa.Table) -> None:
-    """Validate required columns of a full Parquet part table; reject legacy `error` columns."""
-    names = table.column_names
+def _check_part_columns(schema: pa.Schema) -> None:
+    """Validate required columns of a Parquet part schema; reject duplicates and legacy `error`."""
+    names = schema.names
+    if len(set(names)) != len(names):
+        raise pa.ArrowInvalid("duplicate column names in Parquet part")
     if "id" not in names:
         raise pa.ArrowInvalid("missing required 'id' column")
-    id_type = table.schema.field("id").type
+    id_type = schema.field("id").type
     if not _is_string_type(id_type):
         raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
     if "error" in names:
@@ -462,16 +461,7 @@ def _read_part_ids_from_pf(
     """Read validated `id` values synchronously from an open `ParquetFile`, optionally checking
     the footer schema against `expected_schema` on the same open handle."""
     schema = pf.schema_arrow
-    names = schema.names
-    if len(set(names)) != len(names):
-        raise pa.ArrowInvalid("duplicate column names in Parquet part")
-    if "id" not in names:
-        raise pa.ArrowInvalid("missing required 'id' column")
-    id_type = schema.field("id").type
-    if not _is_string_type(id_type):
-        raise pa.ArrowInvalid(f"'id' column must be string, got {id_type}")
-    if "error" in names:
-        raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
+    _check_part_columns(schema)
     table = pf.read(columns=["id"], use_threads=False)
     if table.column_names != ["id"]:
         raise pa.ArrowInvalid(f"expected columns ['id'], got {table.column_names}")
@@ -610,13 +600,7 @@ class ParquetSink:
 
         def _check_footer(f, path: str) -> bool:
             schema = pq.ParquetFile(f, pre_buffer=False).schema_arrow
-            names = schema.names
-            if len(set(names)) != len(names):
-                raise pa.ArrowInvalid("duplicate column names in Parquet part")
-            if "id" not in names or not _is_string_type(schema.field("id").type):
-                raise pa.ArrowInvalid("missing or non-string 'id' column")
-            if "error" in names:
-                raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
+            _check_part_columns(schema)
             _check_part_schema(path, schema, self._parquet_schema)
             return True
 
@@ -627,7 +611,6 @@ class ParquetSink:
                 p,
                 lambda f, _p=p: _check_footer(f, _p),
                 _PARQUET_CORRUPT_ERRORS,
-                propagate_io=True,
                 log_prefix="schema-check",
                 open_fn=_open_part,
             ),
@@ -709,13 +692,15 @@ class ParquetSink:
     def _flush_due(self) -> bool:
         """Enough rows buffered, enough buffered Arrow bytes, or the oldest buffered row older
         than the flush interval (`flush_interval_s <= 0` disables age-based flushing)."""
-        if len(self._buf) >= self.flush_every:
-            return True
-        if self.flush_bytes is not None and self._buf_bytes >= self.flush_bytes:
-            return True
-        if self.flush_interval_s <= 0 or self._buf_since is None:
-            return False
-        return time.monotonic() - self._buf_since >= self.flush_interval_s
+        return _flush_due(
+            len(self._buf),
+            self._buf_bytes,
+            self._buf_since,
+            flush_every=self.flush_every,
+            flush_bytes=self.flush_bytes,
+            flush_interval_s=self.flush_interval_s,
+            clock=time.monotonic,
+        )
 
     def flush(self) -> None:
         if self._pending is None and not self._buf:
@@ -743,28 +728,22 @@ class ParquetSink:
             else:
                 errors.append(item)
 
-        part_name: str | None = None
-        part_bytes: bytes | None = None
         ms = int(time.time() * 1000)
         seq = self._seq
         self._seq += 1
         uid = uuid.uuid4().hex[:8]
-
-        if good_batches:
-            table = pa.Table.from_batches(good_batches, schema=self._schema)
-            part_name = f"part-{ms}-{seq:06d}-{uid}.parquet"
-            part_bytes = _parquet_bytes(table)
-
-        error_chunks = (
-            _encode_error_chunks(errors, ms, seq, uid, max_chunk_bytes=ERROR_CHUNK_BYTES) if errors else []
+        part_bytes = (
+            _parquet_bytes(pa.Table.from_batches(good_batches, schema=self._schema)) if good_batches else None
         )
-        label = part_name or (error_chunks[0].name if error_chunks else f"flush-{seq:06d}")
-        return _PendingFlush(
-            row_count=len(self._buf),
-            part_name=part_name,
-            part_bytes=part_bytes,
-            error_chunks=error_chunks,
-            label=label,
+        return _make_pending_flush(
+            len(self._buf),
+            part_bytes,
+            ".parquet",
+            errors,
+            ms,
+            seq,
+            uid,
+            max_chunk_bytes=ERROR_CHUNK_BYTES,
         )
 
     def _commit_pending(self) -> None:
@@ -855,31 +834,22 @@ def _scan_existing(
             return set(), set()
         _check_no_legacy_layout(fs, root)
         _check_no_other_format(fs, root, ".jsonl", "ParquetSink")
-    if len(parts) > 1000:
-        log.info(
-            f"resume: reading {len(parts)} part files "
-            "(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on ParquetSink)"
-        )
 
     def _open_part(path: str):
         return _open_part_read(fs, path, local=local)
 
-    done: set[str] = set()
-    for _path, part_ids in _parallel_map(
+    done = _scan_part_ids(
+        fs,
         parts,
-        lambda p: _read_file_with_retry(
-            fs,
-            p,
-            lambda f: _read_part_ids_from_file(f, path=p, expected_schema=expected_schema),
-            _PARQUET_CORRUPT_ERRORS,
-            propagate_io=True,
-            log_prefix="resume",
-            open_fn=_open_part,
-        ),
-        workers=read_workers,
-    ):
-        if part_ids is not None:
-            done |= part_ids
+        lambda f, p: _read_part_ids_from_file(f, path=p, expected_schema=expected_schema),
+        _PARQUET_CORRUPT_ERRORS,
+        read_workers=read_workers,
+        log_prefix="resume",
+        sink_name="ParquetSink",
+        open_fn=_open_part,
+        pmap=_parallel_map,
+        read_fn=_read_file_with_retry,
+    )
 
     if retry_errors:
         return done, set()
@@ -913,7 +883,7 @@ def _read_parquet_output(
         try:
             with fs.open(path, "rb") as f:
                 table = _read_table(f)
-                _validate_part_table(table)
+                _check_part_columns(table.schema)
                 rows = table.to_pylist()
             part_best: dict[str, dict[str, Any]] = {}
             for rec in rows:
@@ -952,13 +922,7 @@ def _read_parquet_errors(
             # No JSONL sidecars yet: inspect one valid part footer (0 columns read) so a legacy
             # 0.4.0 inline-error directory raises ValueError instead of silently yielding nothing.
             def _check_footer(f) -> bool:
-                schema = pq.ParquetFile(f, pre_buffer=False).schema_arrow
-                if (
-                    "id" in schema.names
-                    and _is_string_type(schema.field("id").type)
-                    and "error" in schema.names
-                ):
-                    raise _LegacyLayoutError(_LEGACY_ERROR_COL_MSG)
+                _check_part_columns(pq.ParquetFile(f, pre_buffer=False).schema_arrow)
                 return True
 
             for p in parts:
@@ -967,7 +931,6 @@ def _read_parquet_errors(
                     p,
                     _check_footer,
                     _PARQUET_CORRUPT_ERRORS,
-                    propagate_io=True,
                     log_prefix="read_errors",
                     open_fn=_open_part,
                 ):
@@ -980,21 +943,16 @@ def _read_parquet_errors(
         )
         return
 
-    succeeded: set[str] = set()
-    for _path, done in _parallel_map(
+    succeeded = _scan_part_ids(
+        fs,
         parts,
-        lambda p: _read_file_with_retry(
-            fs,
-            p,
-            _read_part_ids_from_file,
-            _PARQUET_CORRUPT_ERRORS,
-            propagate_io=True,
-            log_prefix="read_errors",
-            open_fn=_open_part,
-        ),
-    ):
-        if done is not None:
-            succeeded |= done
+        lambda f, _p: _read_part_ids_from_file(f),
+        _PARQUET_CORRUPT_ERRORS,
+        log_prefix="read_errors",
+        open_fn=_open_part,
+        pmap=_parallel_map,
+        read_fn=_read_file_with_retry,
+    )
 
     yield from _read_error_records(
         fs, error_files, succeeded, unresolved_only=True, parallel_map=_parallel_map

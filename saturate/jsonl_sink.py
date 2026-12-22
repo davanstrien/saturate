@@ -25,10 +25,11 @@ from ._store import (
     _check_no_legacy_layout,
     _check_no_other_format,
     _coerce_flush_settings,
-    _encode_error_chunks,
+    _flush_due,
     _hf_target,
     _invalidate_hf_cache,
     _list_jsonl_parts,
+    _make_pending_flush,
     _open_store_fs,
     _PendingFlush,
     _safe_error_record_bytes,
@@ -187,13 +188,15 @@ class JsonlSink:
         return self._buf_since
 
     def _flush_due(self) -> bool:
-        if len(self._buf) >= self.flush_every:
-            return True
-        if self.flush_bytes is not None and self._buf_bytes >= self.flush_bytes:
-            return True
-        if self.flush_interval_s <= 0 or self._buf_since is None:
-            return False
-        return time.monotonic() - self._buf_since >= self.flush_interval_s
+        return _flush_due(
+            len(self._buf),
+            self._buf_bytes,
+            self._buf_since,
+            flush_every=self.flush_every,
+            flush_bytes=self.flush_bytes,
+            flush_interval_s=self.flush_interval_s,
+            clock=time.monotonic,
+        )
 
     def flush(self) -> None:
         if self._pending is None and not self._buf:
@@ -223,27 +226,20 @@ class JsonlSink:
             else:
                 errors.append(item)
 
-        part_name: str | None = None
-        part_bytes: bytes | None = None
         ms = int(time.time() * 1000)
         seq = self._seq
         self._seq += 1
         uid = uuid.uuid4().hex[:8]
-
-        if good_lines:
-            part_name = f"part-{ms}-{seq:06d}-{uid}.jsonl"
-            part_bytes = b"".join(good_lines)
-
-        error_chunks = (
-            _encode_error_chunks(errors, ms, seq, uid, max_chunk_bytes=ERROR_CHUNK_BYTES) if errors else []
-        )
-        label = part_name or (error_chunks[0].name if error_chunks else f"flush-{seq:06d}")
-        return _PendingFlush(
-            row_count=len(self._buf),
-            part_name=part_name,
-            part_bytes=part_bytes,
-            error_chunks=error_chunks,
-            label=label,
+        part_bytes = b"".join(good_lines) if good_lines else None
+        return _make_pending_flush(
+            len(self._buf),
+            part_bytes,
+            ".jsonl",
+            errors,
+            ms,
+            seq,
+            uid,
+            max_chunk_bytes=ERROR_CHUNK_BYTES,
         )
 
     def _commit_pending(self) -> None:

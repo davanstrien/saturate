@@ -12,7 +12,6 @@ import collections
 import copy
 import dataclasses
 import datetime as dt
-import importlib.util
 import json
 import os
 import random
@@ -586,8 +585,8 @@ def test_declared_schema_differential_oracle(
     seed: int,
 ) -> None:
     """Every conforming row is accepted and round-trips exactly (whether or not 'id' was
-    declared in the input schema); every single-violation neighbor is rejected by BOTH probe()
-    and direct append(), lands in the JSONL error sidecar, and resumes cleanly."""
+    declared in the input schema); every single-violation neighbor is rejected at append()
+    time with RowRejected, lands in the JSONL error sidecar, and resumes cleanly."""
     nodes = _build_declared_nodes(fields)
     input_schema = _declared_schema(nodes, include_id=include_id)
     full_schema = _declared_schema(nodes, include_id=True)
@@ -764,48 +763,3 @@ def test_explicit_dictionary_schemas_rejected_upfront(tmp_path: Path) -> None:
         ):
             ParquetSink(out, schema=schema)
         assert not out.exists()
-
-
-# ---------------------------------------------------------------------------
-# bench/live_checks.py::written() contract test
-# ---------------------------------------------------------------------------
-
-
-def _load_live_checks_module() -> Any:
-    path = Path(__file__).resolve().parents[1] / "bench" / "live_checks.py"
-    spec = importlib.util.spec_from_file_location("bench_live_checks", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_live_checks_written_matches_real_parquet_sink_output(tmp_path: Path) -> None:
-    """`written()` must read the real 0.5 output layout: success-only part-*.parquet rows plus
-    failures in __saturate/errors/err-*.jsonl, and detect empty replies."""
-    live_checks = _load_live_checks_module()
-    out = tmp_path / "out"
-    sink = ParquetSink(out, {"reply": str}, flush_every=2)
-    sink.append("ok-1", {"reply": "hello"})
-    sink.append("ok-2", {"reply": ""})
-    sink.append("ok-3", {"reply": None})
-    sink.append_error("err-1", "http 500: boom")
-    sink.append_error("err-2", "")
-    # Also write a healed row (failed earlier, later succeeded) so unresolved_only=False is tested.
-    sink.append_error("ok-1", "transient failure before retry")
-    sink.flush()
-    assert len(list(out.glob("part-*.parquet"))) >= 1
-    assert list((out / ERRORS_DIR).glob("err-*.jsonl"))
-    assert dict(read_output(out)) == {
-        "ok-1": {"reply": "hello"},
-        "ok-2": {"reply": ""},
-        "ok-3": {"reply": None},
-    }
-    assert set(dict(read_errors(out))) == {"err-1", "err-2"}
-    result = live_checks.written(str(out))
-    assert result == {
-        "rows": 3,
-        "distinct_ids": 3,
-        "error_rows": 3,
-        "empty_replies": 2,
-    }

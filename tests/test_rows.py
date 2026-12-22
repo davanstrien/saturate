@@ -464,7 +464,7 @@ def test_dataset_rows_decoded_media_and_json_guard_for_schema_with(monkeypatch):
     assert dataset_rows(untyped).arrow_schema is None
 
 
-# --- pump() pushdown: shard= + bucket_rows skip-before-fetch + single existing_ids() ------
+# --- pump() pushdown: shard= + bucket_rows skip-before-fetch + single resume scan ------
 
 
 @_needs_datasets
@@ -589,8 +589,8 @@ def test_pump_pushes_down_shard_to_dataset_parquet_and_bucket_rows(tmp_path, mon
 
 
 def test_bucket_rows_resume_pushdown_skips_before_fetch_and_scans_existing_ids_once(tmp_path, monkeypatch):
-    """pump(bucket_rows(...)) calls sink.existing_ids() EXACTLY ONCE, skips already-done and
-    prior-errored objects BEFORE opening/downloading bytes, and keeps exact Stats."""
+    """pump(bucket_rows(...)) calls sink.success_ids() (and error_ids()) EXACTLY ONCE, skips
+    already-done and prior-errored objects BEFORE opening/downloading bytes, and keeps exact Stats."""
     from fsspec.implementations.local import LocalFileSystem
 
     bdir = tmp_path / "scans"
@@ -740,7 +740,7 @@ def test_dataset_rows_lazy_schema_pre_decode_resume_skip_and_custom_sink_lifecyc
     """Covers PR 4a review fixes:
     1. dataset_rows() does not eagerly invoke Features.arrow_schema at construction.
     2. dataset_rows() resume skips completed IDs BEFORE decode_example() (corrupt completed image skipped).
-    3. pump() calls hooks.begin_run(shard) BEFORE sink.existing_ids(retry_errors=...)."""
+    3. pump() calls hooks.begin_run(shard) BEFORE sink.success_ids() / sink.error_ids()."""
     import datasets as ds_mod
 
     # 1. Lazy Features.arrow_schema: construction must NOT access the descriptor.

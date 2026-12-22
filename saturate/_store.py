@@ -120,6 +120,29 @@ def _coerce_flush_settings(
     )
 
 
+def _flush_due(
+    buf_len: int,
+    buf_bytes: int,
+    buf_since: float | None,
+    *,
+    flush_every: int,
+    flush_bytes: int | None,
+    flush_interval_s: float,
+    now: float | None = None,
+    clock: Callable[[], float] | None = None,
+) -> bool:
+    """Enough rows buffered, enough buffered bytes, or the oldest buffered row older than
+    `flush_interval_s` (`flush_interval_s <= 0` disables age-based flushing)."""
+    if buf_len >= flush_every:
+        return True
+    if flush_bytes is not None and buf_bytes >= flush_bytes:
+        return True
+    if flush_interval_s <= 0 or buf_since is None:
+        return False
+    current = (clock() if clock is not None else time.monotonic()) if now is None else now
+    return current - buf_since >= flush_interval_s
+
+
 def _is_non_retryable_write_error(exc: Exception) -> bool:
     """True for deterministic storage failures (disk full, permission denied, HTTP 413/4xx)
     that should fail fast instead of burning retry backoff sleeps."""
@@ -319,16 +342,14 @@ def _read_file_with_retry(
     corrupt_errors: tuple[type[BaseException], ...],
     *,
     attempts: int = 3,
-    propagate_io: bool = True,
     log_prefix: str = "",
     open_fn: Callable[[str], Any] | None = None,
     fatal_errors: tuple[type[BaseException], ...] = (),
 ) -> Any:
     """Open `path` and run `reader(file)`. Demonstrably corrupt bytes (`corrupt_errors`) warn
     and return None immediately. Legacy layout, schema mismatch, and resource errors always
-    propagate. Transient operational errors retry up to `attempts`; when exhausted (or
-    non-retryable like PermissionError), either raise (`propagate_io=True` for authoritative
-    files) or warn and return None."""
+    propagate. Transient operational errors retry up to `attempts`, then raise (non-retryable
+    errors like PermissionError fail fast)."""
     prefix = f"{log_prefix}: " if log_prefix else ""
     opener = (lambda p: fs.open(p, "rb")) if open_fn is None else open_fn
     fatal = (MemoryError, _LegacyLayoutError, _SchemaMismatchError, *fatal_errors)
@@ -343,10 +364,7 @@ def _read_file_with_retry(
             return None
         except Exception as e:
             if _is_non_retryable_write_error(e) or i + 1 >= attempts:
-                if propagate_io:
-                    raise
-                log.warning(f"{prefix}skipping unreadable {path}: {e}")
-                return None
+                raise
             time.sleep(0.5 * 2**i)
     return None
 
@@ -360,23 +378,15 @@ def _error_file_key(path: str) -> tuple[int, int, int, str]:
     return (1, 0, 0, base)
 
 
-def _open_error_stream(raw_file: Any, path: str) -> Any:
-    """Suffix dispatch for error sidecar streams (reserves `.jsonl.gz` for future extension)."""
-    if path.endswith(".jsonl"):
-        return raw_file
-    raise _CorruptErrorFile(f"unsupported error sidecar format: {path}")
-
-
 def _parse_error_stream(raw_file: Any, path: str, on_record: Callable[[str, str], None]) -> None:
     """Stream one JSONL error file, validating every line and framing before returning.
 
     Raises `_CorruptErrorFile` strictly for malformed bytes, invalid JSON/fields, or framing
     mismatches; operational I/O errors from `raw_file` iteration propagate untouched."""
-    stream = _open_error_stream(raw_file, path)
     meta = _ERR_META_RE.search(path.rsplit("/", 1)[-1])
     count = 0
     total_bytes = 0
-    for raw_line in stream:
+    for raw_line in raw_file:
         if not raw_line.endswith(b"\n"):
             raise _CorruptErrorFile("missing trailing newline (truncated error file)")
         total_bytes += len(raw_line)
@@ -452,6 +462,32 @@ def _encode_error_chunks(
         count += 1
     _finish()
     return chunks
+
+
+def _make_pending_flush(
+    row_count: int,
+    part_bytes: bytes | None,
+    part_suffix: str,
+    errors: list[tuple[str, str]],
+    ms: int,
+    seq: int,
+    uid: str,
+    *,
+    max_chunk_bytes: int | None = None,
+) -> _PendingFlush:
+    """Build an immutable `_PendingFlush` with stable part and error-chunk filenames."""
+    part_name = f"part-{ms}-{seq:06d}-{uid}{part_suffix}" if part_bytes is not None else None
+    error_chunks = (
+        _encode_error_chunks(errors, ms, seq, uid, max_chunk_bytes=max_chunk_bytes) if errors else []
+    )
+    label = part_name or (error_chunks[0].name if error_chunks else f"flush-{seq:06d}")
+    return _PendingFlush(
+        row_count=row_count,
+        part_name=part_name,
+        part_bytes=part_bytes,
+        error_chunks=error_chunks,
+        label=label,
+    )
 
 
 def _reject_json_constant(val: str) -> NoReturn:
@@ -580,6 +616,28 @@ def _write_all(handle: Any, data: bytes) -> None:
         written += n
 
 
+def _with_write_retries(
+    fn: Callable[[], _T],
+    label: str,
+    *,
+    attempts: int = 4,
+    on_attempt_failed: Callable[[], None] | None = None,
+) -> _T:
+    """Retry transient write failures with 1s, 2s, 4s... backoff; fail fast on deterministic
+    storage errors (ENOSPC, 413, permission denied) and BaseExceptions."""
+    for i in range(attempts):
+        try:
+            return fn()
+        except BaseException as e:
+            if on_attempt_failed is not None:
+                on_attempt_failed()
+            if not isinstance(e, Exception) or _is_non_retryable_write_error(e) or i + 1 >= attempts:
+                raise
+            log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {label}: {e}")
+            time.sleep(2**i)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _write_file(
     fs: Any,
     local: bool,
@@ -591,33 +649,35 @@ def _write_file(
 ) -> None:
     """Shared atomic-local / retried-remote write path. Pass `cleanup_remote=False` when
     overwriting a sticky marker so an ambiguous remote failure cannot delete an earlier one."""
-    for i in range(attempts):
-        try:
-            if local:  # a kill mid-write must not leave a truncated file under its real name
-                parent, base = os.path.split(path)
-                tmp_name = f".{base}.{uuid.uuid4().hex[:8]}.tmp"
-                tmp = f"{parent}/{tmp_name}" if parent else tmp_name
-                try:
-                    with fs.open(tmp, "wb") as f:
-                        _write_all(f, data)
-                    os.replace(tmp, path)
-                finally:
-                    if fs.exists(tmp):
-                        fs.rm(tmp)
-            else:  # remote object stores publish a file only when it is closed
-                with fs.open(path, "wb") as f:
+
+    def _write_once() -> None:
+        if local:  # a kill mid-write must not leave a truncated file under its real name
+            parent, base = os.path.split(path)
+            tmp_name = f".{base}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp = f"{parent}/{tmp_name}" if parent else tmp_name
+            try:
+                with fs.open(tmp, "wb") as f:
                     _write_all(f, data)
-            return
-        except BaseException as e:
-            if not local and cleanup_remote:
-                try:
-                    fs.rm(path)
-                except Exception:
-                    pass
-            if not isinstance(e, Exception) or _is_non_retryable_write_error(e) or i + 1 == attempts:
-                raise
-            log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {path}: {e}")
-            time.sleep(2**i)
+                os.replace(tmp, path)
+            finally:
+                if fs.exists(tmp):
+                    fs.rm(tmp)
+        else:  # remote object stores publish a file only when it is closed
+            with fs.open(path, "wb") as f:
+                _write_all(f, data)
+
+    def _cleanup_remote() -> None:
+        try:
+            fs.rm(path)
+        except Exception:
+            pass
+
+    _with_write_retries(
+        _write_once,
+        path,
+        attempts=attempts,
+        on_attempt_failed=_cleanup_remote if (not local and cleanup_remote) else None,
+    )
 
 
 def _write_hf_flush(
@@ -663,32 +723,22 @@ def _write_hf_flush(
         return
 
     if kind == "buckets":
-        uploaded = False
         try:
-            for i in range(attempts):
-                if i:
-                    time.sleep(2 ** (i - 1))
-                try:
-                    api.batch_bucket_files(repo_id, add=items)
-                    uploaded = True
-                    break
-                except Exception as e:
-                    if _is_non_retryable_write_error(e) or i + 1 == attempts:
-                        raise
-                    log.warning(
-                        f"write failed, retrying ({i + 1}/{attempts - 1}): {root}/{pending.label}: {e}"
-                    )
+            _with_write_retries(
+                lambda: api.batch_bucket_files(repo_id, add=items),
+                f"{root}/{pending.label}",
+                attempts=attempts,
+            )
         except BaseException:
             # batch_bucket_files is non-transactional: clean up only when the upload did NOT
             # succeed, and reset acknowledgement flags so a subsequent retry uploads all keys.
-            if not uploaded:
-                pending.part_written = False
-                for chunk in pending.error_chunks:
-                    chunk.written = False
-                try:
-                    api.batch_bucket_files(repo_id, delete=delete_keys)
-                except Exception as cleanup_err:
-                    log.warning(f"cleanup of {delete_keys[0]} after failed flush also failed: {cleanup_err}")
+            pending.part_written = False
+            for chunk in pending.error_chunks:
+                chunk.written = False
+            try:
+                api.batch_bucket_files(repo_id, delete=delete_keys)
+            except Exception as cleanup_err:
+                log.warning(f"cleanup of {delete_keys[0]} after failed flush also failed: {cleanup_err}")
             try:
                 inv(pending)
             except Exception as inv_err:
@@ -704,36 +754,25 @@ def _write_hf_flush(
             log.warning(f"cache invalidation after bucket flush failed (non-fatal): {inv_err}")
         return
 
-    committed = False
-    ops: list[Any] = []
+    def _commit_once() -> list[Any]:
+        # fresh CommitOperationAdd objects per attempt: huggingface_hub mutates internal
+        # upload-state fields on them during create_commit()
+        ops = [CommitOperationAdd(path_in_repo=key, path_or_fileobj=payload) for payload, key in items]
+        api.create_commit(
+            repo_id=repo_id,
+            repo_type="dataset",
+            operations=ops,
+            commit_message=f"saturate: flush {pending.label}",
+        )
+        return ops
+
     try:
-        for i in range(attempts):
-            if i:
-                time.sleep(2 ** (i - 1))
-            try:
-                # fresh CommitOperationAdd objects per attempt: huggingface_hub mutates internal
-                # upload-state fields on them during create_commit()
-                ops = [
-                    CommitOperationAdd(path_in_repo=key, path_or_fileobj=payload) for payload, key in items
-                ]
-                api.create_commit(
-                    repo_id=repo_id,
-                    repo_type="dataset",
-                    operations=ops,
-                    commit_message=f"saturate: flush {pending.label}",
-                )
-                committed = True
-                break
-            except Exception as e:
-                if _is_non_retryable_write_error(e) or i + 1 == attempts:
-                    raise
-                log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {root}/{pending.label}: {e}")
+        ops = _with_write_retries(_commit_once, f"{root}/{pending.label}", attempts=attempts)
     except BaseException:
-        if not committed:
-            try:
-                inv(pending)
-            except Exception as inv_err:
-                log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
+        try:
+            inv(pending)
+        except Exception as inv_err:
+            log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
         raise
     # Map `op._should_ignore` back through the original `items` keys (not `op.path_in_repo`,
     # which huggingface_hub may normalize) because create_commit silently skips gitignored ops.
@@ -848,6 +887,46 @@ def _write_telemetry(
         f.write("\n".join(lines).encode())
 
 
+def _scan_part_ids(
+    fs: Any,
+    parts: list[str],
+    reader: Callable[[Any, str], set[str]],
+    corrupt_errors: tuple[type[BaseException], ...],
+    *,
+    read_workers: int = 16,
+    log_prefix: str = "resume",
+    sink_name: str | None = None,
+    open_fn: Callable[[str], Any] | None = None,
+    pmap: Callable[..., Generator[tuple[str, Any], None, None]] | None = None,
+    read_fn: Callable[..., Any] | None = None,
+) -> set[str]:
+    """Read and union ID sets from `parts` in parallel, skipping corrupt files and propagating
+    operational I/O failures. Logs an info hint when `sink_name` is set and `len(parts) > 1000`."""
+    resolved_pmap = _parallel_map if pmap is None else pmap
+    resolved_read = _read_file_with_retry if read_fn is None else read_fn
+    if sink_name is not None and len(parts) > 1000:
+        log.info(
+            f"{log_prefix}: reading {len(parts)} part files "
+            f"(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on {sink_name})"
+        )
+    done: set[str] = set()
+    for _path, part_ids in resolved_pmap(
+        parts,
+        lambda p: resolved_read(
+            fs,
+            p,
+            lambda f, _p=p: reader(f, _p),
+            corrupt_errors,
+            log_prefix=log_prefix,
+            open_fn=open_fn,
+        ),
+        workers=read_workers,
+    ):
+        if part_ids is not None:
+            done |= part_ids
+    return done
+
+
 def _scan_error_ids(
     fs: Any,
     root: str,
@@ -870,7 +949,6 @@ def _scan_error_ids(
             p,
             lambda f: _parse_error_stream_ids(f, p),
             (_CorruptErrorFile,),
-            propagate_io=True,
             log_prefix="resume",
         ),
         workers=read_workers,
@@ -896,27 +974,15 @@ def _scan_jsonl_success_ids(
             return set()
         _check_no_legacy_layout(fs, root)
         _check_no_other_format(fs, root, ".parquet", "JsonlSink")
-    if len(parts) > 1000:
-        log.info(
-            f"resume: reading {len(parts)} part files "
-            "(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on JsonlSink)"
-        )
-    done: set[str] = set()
-    for _path, part_ids in _parallel_map(
+    return _scan_part_ids(
+        fs,
         parts,
-        lambda p: _read_file_with_retry(
-            fs,
-            p,
-            _parse_jsonl_part_ids,
-            (_CorruptJsonlPart,),
-            propagate_io=True,
-            log_prefix="resume",
-        ),
-        workers=read_workers,
-    ):
-        if part_ids is not None:
-            done |= part_ids
-    return done
+        lambda f, _p: _parse_jsonl_part_ids(f),
+        (_CorruptJsonlPart,),
+        read_workers=read_workers,
+        log_prefix="resume",
+        sink_name="JsonlSink",
+    )
 
 
 def _scan_jsonl_existing(
@@ -988,7 +1054,6 @@ def _read_jsonl_output(fs: Any, parts: list[str]) -> Iterator[tuple[str, dict[st
             path,
             _parse_jsonl_part_records,
             (_CorruptJsonlPart,),
-            propagate_io=True,
             log_prefix="read_output",
         )
         if part_best is not None:
@@ -1048,7 +1113,6 @@ def _read_error_records(
             path,
             lambda f: _parse_error_stream_records(f, path),
             (_CorruptErrorFile,),
-            propagate_io=True,
             log_prefix="read_errors",
         )
 
@@ -1100,20 +1164,16 @@ def read_errors(out_uri: str | Path, *, unresolved_only: bool = True) -> Iterato
         yield from _read_error_records(fs, error_files, None, unresolved_only=False)
         return
 
-    succeeded: set[str] = set()
-    if fmt == "jsonl":
-        for _path, done in _parallel_map(
+    succeeded = (
+        _scan_part_ids(
+            fs,
             parts,
-            lambda p: _read_file_with_retry(
-                fs,
-                p,
-                _parse_jsonl_part_ids,
-                (_CorruptJsonlPart,),
-                propagate_io=True,
-                log_prefix="read_errors",
-            ),
-        ):
-            if done is not None:
-                succeeded |= done
+            lambda f, _p: _parse_jsonl_part_ids(f),
+            (_CorruptJsonlPart,),
+            log_prefix="read_errors",
+        )
+        if fmt == "jsonl"
+        else set()
+    )
 
     yield from _read_error_records(fs, error_files, succeeded, unresolved_only=True)

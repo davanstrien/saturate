@@ -14,7 +14,7 @@ from stub_server import StubServer
 
 import saturate.core
 import saturate.transport
-from saturate import FatalTransportError, Fixed, pump, read_errors
+from saturate import FatalTransportError, Fixed, pump, read_errors, read_output
 
 # what the server does with a row: (status of the first attempt, whether later attempts succeed)
 FAULTS = {
@@ -129,6 +129,19 @@ def test_any_mix_of_faults_ends_with_every_row_accounted_and_resumable(quick, fa
             assert sorted(ok_ids | set(err_ids)) == sorted(id_ for id_, _ in rows)  # every row, once
             for i, fault in enumerate(faults):
                 assert (f"r{i}" in ok_ids) == (fault in RECOVERS), (fault, err_ids.get(f"r{i}"))
+
+        # First-run physical multiplicity: every persisted row appears exactly once (Counter, not set).
+        ok_rows = records(out)
+        ok_counts = collections.Counter(r["id"] for r in ok_rows)
+        assert set(ok_counts) == ok_ids
+        assert all(count == 1 for count in ok_counts.values()), ok_counts
+        assert dict(read_output(out)) == {r["id"]: {k: v for k, v in r.items() if k != "id"} for r in ok_rows}
+        err_attempts = list(read_errors(out, unresolved_only=False))
+        err_counts = collections.Counter(row_id for row_id, _ in err_attempts)
+        assert set(err_counts) == set(err_ids)
+        assert all(count == 1 for count in err_counts.values()), err_counts
+        assert ok_counts.keys().isdisjoint(err_counts.keys())
+        assert dict(read_errors(out)) == dict(err_attempts)
 
         server.plan = {}  # the server is healthy again
         run(stub, out, rows, retry_errors=True)

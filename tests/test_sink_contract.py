@@ -57,7 +57,11 @@ def _file_case(tmp_path: pathlib.Path) -> Sink:
 
 def _file_read(tmp_path: pathlib.Path, _sink: Sink) -> dict[str, str]:
     out = tmp_path / "files"
-    return {p.name.removesuffix(".txt"): p.read_text(encoding="utf-8") for p in out.iterdir() if p.is_file()}
+    return {
+        p.name.removesuffix(".txt"): p.read_text(encoding="utf-8")
+        for p in out.iterdir()
+        if p.is_file() and not p.name.startswith(".")
+    }
 
 
 def _minimal_case(tmp_path: pathlib.Path) -> Sink:
@@ -371,13 +375,87 @@ def test_filesink_existing_ids_ignores_dotfiles_dirs_and_glob_metachars(tmp_path
 def test_filesink_cleans_up_temp_file_on_write_failure(tmp_path: pathlib.Path, monkeypatch):
     sink = FileSink(tmp_path / "out", ext=".bin", key="data")
 
-    def boom(src, dst):
+    def boom_replace(src, dst):
         raise OSError("replace failed")
 
-    monkeypatch.setattr(saturate.file_sink.os, "replace", boom)
+    monkeypatch.setattr(saturate.file_sink.os, "replace", boom_replace)
     with pytest.raises(OSError, match="replace failed"):
         sink.append({"id": "r1", "data": b"payload", "error": None})
     assert list((tmp_path / "out").iterdir()) == []
+
+
+def test_filesink_rejects_case_and_unicode_alias_collisions_and_allows_exact_overwrite(
+    tmp_path: pathlib.Path, monkeypatch
+):
+    """Exact same-id overwrite succeeds; case/Unicode aliasing (real folding FS + simulated on
+    Linux) is rejected in probe()/append() without clobbering existing files."""
+    import asyncio
+
+    from saturate import drain
+    from saturate.core import Done
+
+    out = tmp_path / "alias"
+    sink = FileSink(out, ext=".txt", key="text")
+    sink.append({"id": "A", "text": "upper", "error": None})
+    # Exact same-id overwrite still works atomically.
+    sink.append({"id": "A", "text": "upper-v2", "error": None})
+    assert (out / "A.txt").read_bytes() == b"upper-v2"
+
+    # Real filesystem check: on folding FS (APFS/Windows), "a" collides with "A"; on case-sensitive
+    # FS (Linux ext4), both "A" and "a" are distinct files and succeed without clobbering.
+    if (out / "a.txt").exists():
+        with pytest.raises(ValueError, match="collides with an existing filename"):
+            sink.probe({"id": "a", "text": "lower"})
+        with pytest.raises(ValueError, match="collides with an existing filename"):
+            sink.append({"id": "a", "text": "lower", "error": None})
+        assert (out / "A.txt").read_bytes() == b"upper-v2"
+        assert sink.existing_ids() == {"A"}
+    else:
+        sink.append({"id": "a", "text": "lower", "error": None})
+        assert (out / "A.txt").read_bytes() == b"upper-v2"
+        assert (out / "a.txt").read_bytes() == b"lower"
+        assert sink.existing_ids() == {"A", "a"}
+
+    # Independent Unicode NFC vs NFD check (covers case-sensitive normalization-folding FS too).
+    uni_out = tmp_path / "unicode"
+    uni_sink = FileSink(uni_out, ext=".txt", key="text")
+    uni_sink.append({"id": "\u00e9", "text": "nfc", "error": None})
+    if (uni_out / "e\u0301.txt").exists():
+        with pytest.raises(ValueError, match="collides with an existing filename"):
+            uni_sink.append({"id": "e\u0301", "text": "nfd", "error": None})
+        assert (uni_out / "\u00e9.txt").read_bytes() == b"nfc"
+
+    # Deterministic CI-runnable check (runs on Linux & macOS): "A.txt" is on disk, lexists("a.txt")
+    # simulates a folding FS, scandir lacks "a.txt" -> rejected cleanly in probe & drain.
+    det_dir = tmp_path / "det"
+    det_sink = FileSink(det_dir, ext=".txt", key="text")
+    det_sink.append({"id": "A", "text": "upper", "error": None})
+    real_lexists = saturate.file_sink.os.path.lexists
+    monkeypatch.setattr(
+        saturate.file_sink.os.path,
+        "lexists",
+        lambda p: True if pathlib.Path(p).name == "a.txt" else real_lexists(p),
+    )
+
+    async def feed(items: list[Done]):
+        for d in items:
+            yield d
+
+    stats = asyncio.run(
+        drain(
+            feed(
+                [
+                    Done("a", {}, {"text": "clobber"}, None),
+                    Done("good", {}, {"text": "kept"}, None),
+                ]
+            ),
+            det_sink,
+        )
+    )
+    assert (stats.rows_processed, stats.rows_failed) == (1, 1)
+    assert stats.error_counts == {"schema": 1}
+    assert (det_dir / "A.txt").read_bytes() == b"upper"
+    assert (det_dir / "good.txt").read_bytes() == b"kept"
 
 
 def test_pipeline_snapshots_mutable_buffers_before_writer_handoff(tmp_path: pathlib.Path):

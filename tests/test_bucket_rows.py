@@ -206,3 +206,84 @@ def test_a_root_on_another_filesystem_raises_before_listing(tmp_path):
     glob would say nothing."""
     with pytest.raises(ValueError, match="same filesystem"):
         bucket_rows(f"{tmp_path}/*.png", root="memory://scans")
+
+
+def test_root_with_callable_ids_enforces_containment_and_passes_relative_path(tmp_path):
+    """Combining root= with a callable ids= enforces true containment under root (including
+    local .. traversal, symlink escapes, distinct in-root symlinks, POSIX root='/', Windows
+    ntpath normalization, and chained zip archive roots) and passes the root-relative path."""
+    import ntpath
+    import zipfile
+
+    from saturate.sources import _local_rel_under_root
+
+    scans = make_volumes(tmp_path)
+    seen: list[str] = []
+
+    def make_id(rel: str) -> str:
+        seen.append(rel)
+        return f"id:{rel}"
+
+    got = ids_of(f"{scans}/**/*.png", root=str(scans), ids=make_id)
+    assert seen == ["vol1/p1.png", "vol1/p2.png", "vol2/p1.png", "vol2/p2.png"]
+    assert got == [f"id:{p}" for p in seen]
+
+    with pytest.raises(ValueError, match="not under root"):
+        ids_of(f"{scans}/**/*.png", root=str(scans / "vol1"), ids=make_id)
+
+    # Distinct in-root symlink preserves its own listed root-relative ID (not collapsed to target).
+    (scans / "vol1" / "alias.png").symlink_to(scans / "vol1" / "p1.png")
+    got_with_inroot_link = ids_of(f"{scans}/vol1/*.png", root=str(scans), ids=lambda rel: rel)
+    assert got_with_inroot_link == ["vol1/alias.png", "vol1/p1.png", "vol1/p2.png"]
+
+    # Local `..` lexical escape must be rejected.
+    with pytest.raises(ValueError, match="not under root"):
+        ids_of(f"{scans}/vol1/../vol2/*.png", root=str(scans / "vol1"), ids=make_id)
+
+    # Local symlink escaping root must be rejected.
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"secret")
+    (scans / "vol1" / "escape.png").symlink_to(outside)
+    with pytest.raises(ValueError, match="not under root"):
+        ids_of(f"{scans}/vol1/*.png", root=str(scans / "vol1"), ids=make_id)
+
+    # POSIX filesystem root "/" yields relative IDs with no leading slash.
+    root_slash_ids = ids_of(f"{scans}/vol2/*.png", root="/", ids=lambda rel: rel)
+    assert root_slash_ids and all(not rid.startswith("/") for rid in root_slash_ids)
+
+    # Windows ntpath semantics (tested deterministically on POSIX CI): forward-slash relative IDs,
+    # backslash normalization, and cross-drive rejection.
+    class _FakeNtPath:
+        sep = "\\"
+        commonpath = staticmethod(ntpath.commonpath)
+        relpath = staticmethod(ntpath.relpath)
+        abspath = staticmethod(ntpath.normpath)
+        realpath = staticmethod(ntpath.normpath)
+
+    assert (
+        _local_rel_under_root(
+            "C:/tmp/scans/vol1/p1.png",
+            "C:\\tmp\\scans",
+            "C:\\tmp\\scans",
+            pathmod=_FakeNtPath,
+        )
+        == "vol1/p1.png"
+    )
+    with pytest.raises(ValueError, match="not under root"):
+        _local_rel_under_root(
+            "D:/tmp/scans/vol1/p1.png",
+            "C:\\tmp\\scans",
+            "C:\\tmp\\scans",
+            pathmod=_FakeNtPath,
+        )
+
+    # Chained zip archive with empty root accepts archive-relative paths, and rejects a different zip.
+    z1 = tmp_path / "a1.zip"
+    z2 = tmp_path / "a2.zip"
+    with zipfile.ZipFile(z1, "w") as z:
+        z.writestr("a.txt", "alpha")
+    with zipfile.ZipFile(z2, "w") as z:
+        z.writestr("b.txt", "beta")
+    assert ids_of(f"zip://**/*.txt::{z1}", root=f"zip://::{z1}", ids=lambda rel: f"z:{rel}") == ["z:a.txt"]
+    with pytest.raises(ValueError, match="same filesystem"):
+        ids_of(f"zip://**/*.txt::{z1}", root=f"zip://::{z2}", ids=lambda rel: f"z:{rel}")

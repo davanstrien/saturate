@@ -43,10 +43,12 @@ class Timeouts:
     """Per-phase limits in seconds; None or 0 means no limit (as in aiohttp).
 
     `read` is the longest wait for the next part of the reply, so a long generation is one long
-    wait for its first byte. `connect` is opening a connection. `pool` is the whole wait for a
-    connection to send on: a free one from the pool, or a new one opened. `write` is sending the
-    request body; aiohttp cannot time sending on its own, so it is enforced as part of the
-    request's total limit, pool + write + read, which also means no request waits forever."""
+    wait for its first byte. `connect` is opening a socket and completing TLS (`sock_connect`).
+    `pool` is the whole wait for a connection to send on — pool wait plus DNS/TCP/TLS combined
+    (aiohttp's `connect`), so raising `connect` above `pool` also requires raising `pool` (or
+    setting `pool=None`, which also removes the request `total` limit). `write` is sending the
+    request body; aiohttp cannot time sending on its own, so when all three of `pool`, `write`,
+    and `read` are set, `total = pool + write + read` bounds the whole request."""
 
     read: float | None = 1800.0
     connect: float | None = 30.0
@@ -71,7 +73,7 @@ class Timeouts:
             limit for limit in (self.pool, self.write, self.read) if limit is not None and limit != 0
         ]  # None or 0: no limit
         total = sum(limits) if len(limits) == 3 else None  # a phase without a limit: no total
-        # aiohttp's names differ: its `connect` is our pool wait, its `sock_connect` our connect
+        # aiohttp's `connect` bounds pool wait + DNS/TCP/TLS combined; `sock_connect` bounds TCP+TLS connect
         return aiohttp.ClientTimeout(
             total=total, connect=self.pool, sock_connect=self.connect, sock_read=self.read
         )

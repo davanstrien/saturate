@@ -563,3 +563,34 @@ def test_wait_for_health_fails_fast_on_malformed_endpoint():
 
     with pytest.raises(http.client.InvalidURL):
         wait_for_health("http://127.0.0.1:1/v 1", timeout_s=60, poll_interval=1.0)
+
+
+def test_engine_exit_handles_permission_error_in_sigkill_sweep(monkeypatch, caplog):
+    """macOS raises EPERM when killpg targets a zombie process group in the final sweep;
+    Engine.__exit__ must log and exit cleanly instead of raising PermissionError."""
+    import logging
+    from typing import Any, cast
+
+    class _DummyProc:
+        pid = 424242
+
+        def poll(self):
+            return 0  # leader already exited
+
+        def wait(self, timeout=None):
+            return 0
+
+    eng = Engine(model="x", cmd=["true"])
+    eng.proc = cast(Any, _DummyProc())
+    kill_calls: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        kill_calls.append((pgid, sig))
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr("saturate.engine.os.getpgid", lambda pid: pid)
+    monkeypatch.setattr("saturate.engine.os.killpg", fake_killpg)
+    with caplog.at_level(logging.WARNING, logger="saturate.engine"):
+        eng.__exit__(None, None, None)
+    assert len(kill_calls) == 1
+    assert "still has members after SIGKILL sweep" in caplog.text

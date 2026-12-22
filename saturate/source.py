@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import numbers
+import os
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from concurrent.futures import Executor, ThreadPoolExecutor
@@ -102,13 +103,19 @@ def content_id(row: dict, keys: list[str] | None = None) -> str:
 
 
 def _string_id(id_: object, context: str = "") -> str:
-    """An id as a non-empty string, calling `str()` once: a stateful `__str__` cannot pass the
-    check and then yield a different id (or "")."""
+    """An id as a non-empty valid UTF-8 string, calling `str()` once: a stateful `__str__`
+    cannot pass the check and then yield a different id (or "")."""
     if id_ is None:  # "None" for every such row would collapse them into one
         raise ValueError(f"row id is {id_!r}{context}: every row needs a non-empty id")
     text = str(id_)
     if text == "":
         raise ValueError(f"row id is {text!r}{context}: every row needs a non-empty id")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ValueError(
+            f"row id is not valid UTF-8 ({text!r}){context}: every row needs a valid UTF-8 id"
+        ) from e
     return text
 
 
@@ -149,18 +156,21 @@ stream = normalize  # the README-facing name
 
 def skip_done(
     rows: Iterable[tuple[str, dict[str, Any]]],
-    done: Collection[str] | Resumable | str,
+    done: Collection[str] | Resumable | str | os.PathLike[str],
     retry_errors: bool = False,
     stats: Stats | None = None,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Exact resume filter + within-run dedup (first admission wins).
 
     `done` may be: a set of ids, a sink/object with existing_ids(), or an
-    output-dir string (resolved via the CONTRACT ParquetSink). Counts land on
+    output-dir string/PathLike[str] (resolved via the CONTRACT ParquetSink). Counts land on
     `stats` when given (rows_total / rows_done_prior / rows_errored_prior / rows_deduped);
     rows_errored_prior counts the skipped rows whose only record is an error."""
-    if isinstance(done, str):
-        done = ParquetSink(done, create=False)  # a resume check reads; it never creates the output
+    if not hasattr(done, "existing_ids") and isinstance(done, (str, os.PathLike)):
+        path = os.fspath(done)
+        if not isinstance(path, str):
+            raise TypeError(f"skip_done() expects a str path, not {type(path).__name__}")
+        done = ParquetSink(path, create=False)  # a resume check reads; never creates output
     error_only: set[str] = set()
     if hasattr(done, "existing_ids"):  # a sink, or anything else that can say what it holds
         sink = cast(Resumable, done)

@@ -951,6 +951,42 @@ def test_429_non_positive_or_invalid_retry_after_triggers_pressure_and_backoff(m
     assert sum(a.retry for a in observed) == 4
 
 
+@pytest.mark.parametrize("status", [408, 500, 502, 503, 504])
+@pytest.mark.parametrize(
+    "header",
+    ["0", "0.0", "-1", "Wed, 21 Oct 2015 07:28:00 GMT"],
+    ids=["zero", "zero-float", "negative", "past-date"],
+)
+def test_408_and_5xx_non_positive_retry_after_falls_back_to_backoff(monkeypatch, status, header):
+    """Non-positive Retry-After on 408/5xx falls back to None (jittered exponential backoff)
+    instead of spinning with 0.0 s sleeps, while positive Retry-After is still honored."""
+    assert classify(status, header).retry_after is None
+    assert classify(status, "5").retry_after == 5.0
+
+    waits: list[float] = []
+
+    async def record_sleep(self, seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(Breaker, "sleep", record_sleep)
+    monkeypatch.setattr(
+        transport, "next_wait", lambda delay, ra=None: (0.25 if ra is None else ra, delay * 2)
+    )
+    client = _Client(_Resp(status, {"retry-after": header}))
+    resp, fail = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, client),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            _Observed(),
+            budget_s=10.0,
+        )
+    )
+    assert resp is None and fail is not None and fail.kind == f"http {status}"
+    assert waits == [0.25, 0.25, 0.25, 0.25]
+
+
 def test_backoff_oversleep_exhausting_budget_exits_cleanly_without_phantom_retry(monkeypatch):
     """If actual backoff sleep overshoots `remaining`, the row exits on the prior error with
     zero extra POSTs, zero phantom retry telemetry, and zero extra breaker failures."""

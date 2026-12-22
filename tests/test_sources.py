@@ -727,3 +727,99 @@ def test_content_id_refuses_unpaired_surrogates():
     for row in ({"text": "\ud800"}, {"\udfff": 1}, {"text": "\ud800", "bytes": b"x"}):
         with pytest.raises(UnicodeEncodeError):
             content_id(row)
+
+
+def test_dataset_rows_limit_never_pulls_past_limit(monkeypatch):
+    """dataset_rows(limit=N) stops before pulling/decoding row N, including limit=0."""
+
+    class _ExplodingIterable:
+        def __init__(self, fail_at: int):
+            self.fail_at = fail_at
+            self.pulled = 0
+
+        def __iter__(self):
+            for i in range(self.fail_at + 2):
+                self.pulled += 1
+                if i >= self.fail_at:
+                    raise AssertionError(f"pulled row {i} beyond limit={self.fail_at}")
+                yield {"text": f"row-{i}"}
+
+    for lim in (0, 1, 2):
+        src = _ExplodingIterable(fail_at=lim)
+        got = list(dataset_rows(src, limit=lim))
+        assert len(got) == lim
+        assert src.pulled == lim
+
+    # Also verify the late-decoding sharded path (`_iter_decoding_late`) never pulls row `limit`.
+    from datasets import Features, Value
+
+    class _LateIterable:
+        features = Features({"text": Value("string")})
+        info = type("Info", (), {"config_name": "default"})()
+
+        def __init__(self, fail_at: int):
+            self.fail_at = fail_at
+            self.pulled = 0
+
+        def decode(self, flag: bool):
+            assert flag is False
+            return self
+
+        def __iter__(self):
+            for i in range(self.fail_at + 2):
+                self.pulled += 1
+                if i >= self.fail_at:
+                    raise AssertionError(f"late-decode pulled row {i} beyond limit={self.fail_at}")
+                yield {"text": f"row-{i}"}
+
+    import datasets as ds_mod
+
+    for lim in (0, 1, 2):
+        late = _LateIterable(fail_at=lim)
+        monkeypatch.setattr(ds_mod, "load_dataset", lambda *a, _l=late, **k: _l)
+        got = list(dataset_rows("org/fake", limit=lim, shard=(0, 2)))
+        assert late.pulled == lim
+        assert len(got) <= lim
+
+    # Limits larger than sys.maxsize remain valid for finite datasets (no islice ValueError).
+    import sys
+
+    assert len(list(dataset_rows([{"text": "a"}, {"text": "b"}], limit=sys.maxsize + 100))) == 2
+
+
+def test_skip_done_accepts_path_and_preserves_pathlike_resumable_precedence(tmp_path):
+    from saturate import ParquetSink, skip_done
+
+    out = tmp_path / "done_out"
+    sink = ParquetSink(out, flush_every=1)
+    sink.append({"id": "r1", "v": 1})
+    rows = [("r1", {"x": 1}), ("r2", {"x": 2})]
+    assert list(skip_done(rows, out)) == [("r2", {"x": 2})]
+
+    # A custom sink implementing BOTH existing_ids() and __fspath__() must use its own existing_ids().
+    class HybridSink:
+        def __fspath__(self) -> str:
+            return str(out)  # ParquetSink at `out` only has r1, not r2!
+
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return {"r2"}
+
+    assert list(skip_done(rows, HybridSink())) == [("r1", {"x": 1})]
+
+
+def test_source_ids_reject_lone_surrogates_upfront(tmp_path):
+    """Lone-surrogate IDs fail upfront at the source boundary under default shard=(0, 1)."""
+    bad = "bad\ud800id"
+    page = tmp_path / "p.txt"
+    page.write_bytes(b"ok")
+
+    for make_rows in (
+        lambda: list(stream([(bad, {"x": 1})])),
+        lambda: list(stream([{"k": bad}], id_key="k")),
+        lambda: list(stream([{"x": 1}], id_fn=lambda _r: bad)),
+        lambda: list(dataset_rows([{"k": bad}], ids=("column", "k"))),
+        lambda: list(dataset_rows([{"x": 1}], ids=lambda _r: bad)),
+        lambda: list(bucket_rows(f"{page}", ids=lambda _p: bad, read=False)),
+    ):
+        with pytest.raises(ValueError, match="UTF-8"):
+            make_rows()

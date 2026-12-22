@@ -77,8 +77,9 @@ query:
 - `bucket_rows` ids are the paths fsspec lists, without the scheme: `buckets/org/b/scans/p1.png`
   for `hf://buckets/org/b/scans/p1.png`, `bucket/key` for `s3://`, the absolute path for a
   local file. `vol1/*.png` and `vol2/*.png` do not share ids, and a wider glob keeps the ids a
-  narrower one gave. Pass `root=` to drop a prefix for the default path-id strategy: shorter ids, or ids that survive
-moving a local directory (`root=` does not apply to a callable `ids=`).
+  narrower one gave. Pass `root=` to enforce containment under that prefix and strip it from
+  ids (both for `ids="path"` and as the argument passed to a callable `ids=`): shorter ids, or
+  ids that survive moving a local directory.
 
 ### Choosing the output path
 

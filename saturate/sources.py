@@ -22,6 +22,8 @@ Needs `datasets` (the [hf] extra); the import is lazy so the core never pays.
 
 from __future__ import annotations
 
+import itertools
+import os
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
@@ -139,6 +141,13 @@ def _row_id(
             f"id strategy produced no id ({rid!r}) at row {i} — refusing to "
             'collide rows on "None"/""; fix the callable/column or use ids="index"'
         )
+    try:
+        rid.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ValueError(
+            f"id strategy produced invalid UTF-8 id ({rid!r}) at row {i} — "
+            "every row needs a valid UTF-8 id (CONTRACT §2)"
+        ) from e
     return rid
 
 
@@ -347,9 +356,10 @@ def _iter_dataset(
     shard: tuple[int, int] | None,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """(id, row) for each example as `dataset` yields it, keeping only shard `shard`'s rows."""
-    for i, ex in enumerate(dataset):
-        if limit is not None and i >= limit:
-            return
+    bounded: Iterable[Mapping[str, Any]] = (
+        itertools.islice(dataset, min(max(0, limit), sys.maxsize)) if limit is not None else dataset
+    )
+    for i, ex in enumerate(bounded):
         row = {k: ex[k] for k in columns} if columns is not None else dict(ex)
         rid = _row_id(ids, ex, row, i, prefix)
         if shard is not None and shard_of(rid, shard[1]) != shard[0]:
@@ -378,9 +388,9 @@ def _iter_decoding_late(
         from datasets import Features
 
         key_features = Features({col: features[col]})
-    for i, ex in enumerate(dataset.decode(False)):
-        if limit is not None and i >= limit:
-            return
+    raw_iter = dataset.decode(False)
+    bounded = itertools.islice(raw_iter, min(max(0, limit), sys.maxsize)) if limit is not None else raw_iter
+    for i, ex in enumerate(bounded):
         if key_features is not None and col is not None:
             key_ex = key_features.decode_example({col: ex[col]}, token_per_repo_id=token_per_repo_id)
             rid = _row_id(ids, key_ex, None, i, prefix)
@@ -390,6 +400,32 @@ def _iter_decoding_late(
             continue
         ex = features.decode_example(ex, token_per_repo_id=token_per_repo_id)
         yield rid, ({k: ex[k] for k in columns} if columns is not None else dict(ex))
+
+
+def _local_rel_under_root(
+    path: str,
+    real_root: str,
+    abs_root: str,
+    *,
+    pathmod: Any = os.path,
+) -> str:
+    """Validate that local `path` resolves under `real_root` (blocking `..` and symlink escapes,
+    cross-platform including Windows drives) and return a forward-slash root-relative ID that
+    preserves distinct in-root symlink paths."""
+    real_path = pathmod.realpath(path)
+    try:
+        real_under = pathmod.commonpath([real_root, real_path]) == real_root
+    except ValueError:
+        real_under = False
+    if not real_under:
+        raise ValueError(f"{path!r} is not under root {real_root!r}")
+    abs_path = pathmod.abspath(path)
+    try:
+        lex_under = pathmod.commonpath([abs_root, abs_path]) == abs_root
+    except ValueError:
+        lex_under = False
+    rel_os = pathmod.relpath(abs_path, abs_root) if lex_under else pathmod.relpath(real_path, real_root)
+    return rel_os.replace(pathmod.sep, "/")
 
 
 def bucket_rows(
@@ -417,8 +453,9 @@ def bucket_rows(
     path for a local file). The id does not depend on the glob, so vol1/*.png
     and vol2/*.png never share an id, and widening a glob to **/*.png keeps
     every id it already had. Pass `root` (a URI or path that every match lies
-    under) to drop that prefix from the ids: shorter ids, or ids that survive
-    moving a local directory. A match outside `root` raises.
+    under) to drop that prefix from the ids (and pass the root-relative path
+    to callable `ids`): shorter ids, or ids that survive moving a local
+    directory. A match outside `root` raises.
 
     `skip` filters paths BEFORE any bytes are read — id-first resume for
     buckets: pass `existing_ids(output)` and a re-run pays listing only, not
@@ -453,23 +490,41 @@ def bucket_rows(
     # never a re-parse of the original URI. Globbing, IO and URI chaining are all
     # fsspec/HfFileSystem's.
     fs, glob_path = fsspec.core.url_to_fs(pattern)
+    proto = fs.protocol if isinstance(fs.protocol, tuple) else (fs.protocol,)
+    is_local_fs = "file" in proto
     base_path = ""
+    real_root = ""
+    abs_root = ""
     if root is not None:
         root_fs, root_path = fsspec.core.url_to_fs(root)
-        if type(root_fs) is not type(fs):
+        if type(root_fs) is not type(fs) or root_fs != fs:
             raise ValueError(
                 f"root {root!r} is not on the same filesystem as {pattern!r}: "
                 "give it with the same scheme (e.g. hf://buckets/org/name/scans)"
             )
-        base_path = root_path.rstrip("/") + "/"
+        if is_local_fs:
+            real_root = os.path.realpath(root_path)
+            abs_root = os.path.abspath(root_path)
+        else:
+            cleaned = root_path.rstrip("/")
+            base_path = f"{cleaned}/" if cleaned else ("/" if root_path.startswith("/") else "")
     infos = fs.glob(glob_path, detail=True)
     paths = sorted(p for p, i in infos.items() if i.get("type") != "directory")
     if not paths:
         return iter(())
 
     def rid_of(path: str) -> str:
+        if root is not None:
+            if is_local_fs:
+                rel = _local_rel_under_root(path, real_root, abs_root)
+            else:
+                if base_path and not path.startswith(base_path):
+                    raise ValueError(f"{path!r} is not under root {base_path!r}")
+                rel = path[len(base_path) :] if base_path else path
+        else:
+            rel = path
         if callable(ids):
-            raw = ids(path)
+            raw = ids(rel)
             if raw is None:
                 raise ValueError(
                     f"id strategy produced no id ({raw!r}) for {path!r} — refusing to "
@@ -481,10 +536,16 @@ def bucket_rows(
                     f"id strategy produced no id ({rid!r}) for {path!r} — refusing to "
                     'collide rows on "None"/""; fix the callable or use ids="path"'
                 )
-            return rid
-        if not path.startswith(base_path):
-            raise ValueError(f"{path!r} is not under root {base_path!r}")
-        return path[len(base_path) :]
+        else:
+            rid = rel
+        try:
+            rid.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise ValueError(
+                f"id strategy produced invalid UTF-8 id ({rid!r}) for {path!r} — "
+                "every row needs a valid UTF-8 id (CONTRACT §2)"
+            ) from e
+        return rid
 
     if limit is not None:
         paths = paths[: max(0, limit)]  # the first `limit` objects, before shard and skip

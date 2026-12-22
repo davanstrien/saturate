@@ -1,4 +1,4 @@
-"""Parameterized Sink Contract Suite across ParquetSink, FileSink, and a minimal 3-method Sink,
+"""Parameterized Sink Contract Suite across ParquetSink, JsonlSink, FileSink, and a minimal 3-method Sink,
 plus strict FileSink binary/text/resume/snapshot tests."""
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from saturate import (
     FatalTransportError,
     FileSink,
     Fixed,
+    JsonlSink,
     ParquetSink,
     RowRejected,
     Sink,
@@ -65,6 +66,14 @@ def _parquet_read(tmp_path: pathlib.Path, _sink: Sink) -> dict[str, str]:
     return {rid: str(row["text"]) for rid, row in read_output(tmp_path / "pq")}
 
 
+def _jsonl_case(tmp_path: pathlib.Path) -> Sink:
+    return JsonlSink(tmp_path / "jsonl", flush_every=2)
+
+
+def _jsonl_read(tmp_path: pathlib.Path, _sink: Sink) -> dict[str, str]:
+    return {rid: str(row["text"]) for rid, row in read_output(tmp_path / "jsonl")}
+
+
 def _file_case(tmp_path: pathlib.Path) -> Sink:
     return FileSink(tmp_path / "files", ext=".txt", key="text")
 
@@ -89,6 +98,7 @@ def _minimal_read(tmp_path: pathlib.Path, sink: Sink) -> dict[str, str]:
 
 SINK_CASES = [
     SinkCase("ParquetSink", durable_errors=True, make=_parquet_case, read_text_map=_parquet_read),
+    SinkCase("JsonlSink", durable_errors=True, make=_jsonl_case, read_text_map=_jsonl_read),
     SinkCase("FileSink", durable_errors=False, make=_file_case, read_text_map=_file_read),
     SinkCase("MinimalSink", durable_errors=False, make=_minimal_case, read_text_map=_minimal_read),
 ]

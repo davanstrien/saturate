@@ -27,10 +27,12 @@ from typing import TYPE_CHECKING, Any
 from saturate import _logs, settings
 from saturate._protocol import Resumable as Resumable
 from saturate._protocol import RowRejected, Shard, Sink, SinkHooks, sink_hooks
+from saturate._store import read_errors, read_output
 from saturate.controller import Auto, Fixed, Obs
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.file_sink import FileSink
+from saturate.jsonl_sink import JsonlSink
 from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
 from saturate.source import (
@@ -63,14 +65,8 @@ if TYPE_CHECKING:
     from saturate.sink import (
         ParquetSink as ParquetSink,
     )
-    from saturate.sink import (
-        read_errors as read_errors,
-    )
-    from saturate.sink import (
-        read_output as read_output,
-    )
 
-_LAZY_SINK_EXPORTS = frozenset({"ArrowSchemaLike", "ParquetSink", "read_errors", "read_output"})
+_LAZY_SINK_EXPORTS = frozenset({"ArrowSchemaLike", "ParquetSink"})
 
 if not TYPE_CHECKING:
 
@@ -121,6 +117,7 @@ __all__ = [
     "Sink",
     "sink_hooks",
     "ParquetSink",
+    "JsonlSink",
     "FileSink",
     "shard_select",
     "shard_of",
@@ -177,12 +174,12 @@ def agent_mode() -> bool:
 
 
 def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:
-    """Return the ids a resume skips in a Parquet output directory, without creating it.
+    """Return the ids a resume skips in a Parquet or JSONL output directory, without creating it.
 
     By default this includes errors. `retry_errors=True` returns only ids with at least
     one success. For error-only ids use `existing_ids(out) - existing_ids(out, retry_errors=True)`.
     """
-    from saturate.sink import read_existing_ids
+    from saturate._store import read_existing_ids
 
     return read_existing_ids(out_uri, retry_errors=retry_errors)
 
@@ -221,12 +218,14 @@ def _check_sink(output: Any) -> Sink:
         raise TypeError(
             f"pump(output=...) requires an explicit sink in saturate 0.5+ (got {output!r}). "
             f"Pass output=ParquetSink({path!r}, schema={{...}}), "
+            f"output=JsonlSink({path!r}), "
             f"output=FileSink({path!r}, ext='.txt', key='text'), or a custom Sink."
         )
     raise TypeError(
         f"pump(output=...) requires a Sink implementing existing_ids, append, and flush "
         f"(missing {', '.join(missing)} on {type(output).__name__}). "
-        "Pass ParquetSink(out, schema={...}), FileSink(out, ext='.txt', key='text'), or a custom Sink."
+        "Pass ParquetSink(out, schema={...}), JsonlSink(out), "
+        "FileSink(out, ext='.txt', key='text'), or a custom Sink."
     )
 
 
@@ -349,8 +348,9 @@ def pump(
         (decoded body, case-insensitive headers, status_code). Return just your fields; pump
         supplies `id` (and reserves `id` and `error` for the sink protocol).
     endpoint: base URL of the OpenAI-compatible server, e.g. "http://host:8000/v1".
-    output: an explicit `Sink` — e.g. `ParquetSink(out, schema={...})`, `FileSink(out, ext=..., key=...)`,
-        or any custom object implementing `existing_ids`, `append`, and `flush`.
+    output: an explicit `Sink` — e.g. `ParquetSink(out, schema={...})`, `JsonlSink(out)`,
+        `FileSink(out, ext=..., key=...)`, or any custom object implementing `existing_ids`,
+        `append`, and `flush`.
     window: Auto (default) adapts concurrency to the engine; Fixed(n) pins it.
     shard: (rank, world) for a fan-out over `world` Jobs into one output. The run processes only
         the rows whose id belongs to shard `rank` — `shard_of(id, world) == rank`, a hash of the

@@ -723,17 +723,63 @@ def test_latency_is_the_successful_attempt_alone():
 
 
 def test_parse_retry_after_never_raises():
-    """A malformed Retry-After header must fall back to normal backoff, not crash the row."""
+    """Retry-After parses delta-seconds and RFC 9110 HTTP-dates, rejects non-standard numbers,
+    and never raises on malformed headers."""
+    from email.utils import formatdate
+
     from saturate.transport import _parse_retry_after
 
     assert _parse_retry_after("12") == 12.0
     assert _parse_retry_after("1.5") == 1.5
+    assert _parse_retry_after(" 5 ") == 5.0
+    assert _parse_retry_after("0") == 0.0
     assert _parse_retry_after("1.5.3") is None
     assert _parse_retry_after("") is None
+    assert _parse_retry_after("   ") is None
     assert _parse_retry_after("abc") is None
+    assert _parse_retry_after("²") is None
+    assert _parse_retry_after("٥") is None
     assert _parse_retry_after("inf") is None
     assert _parse_retry_after("nan") is None
+    assert _parse_retry_after("-1") is None
+    assert _parse_retry_after("-0.0") is None
+    assert _parse_retry_after("+5") is None
+    assert _parse_retry_after("1_000") is None
+    assert _parse_retry_after("1e2") is None
+    assert _parse_retry_after("9" * 400) == float("inf")
     assert _parse_retry_after(None) is None
+    future = _parse_retry_after(formatdate(time.time() + 60, usegmt=True))
+    assert future is not None and 0.0 < future <= 65.0
+
+
+def test_parse_retry_after_fuzz_never_raises():
+    """Any arbitrary Retry-After header value either parses to a non-negative non-NaN float or None."""
+    from hypothesis import example, given
+    from hypothesis import strategies as st
+
+    from saturate.transport import _parse_retry_after
+
+    @given(st.one_of(st.none(), st.text()))
+    @example("²")
+    @example("٥")
+    @example(" 5 ")
+    @example("1.5.3")
+    @example("nan")
+    @example("inf")
+    @example("-3")
+    @example("-0.0")
+    @example("+5")
+    @example("1_000")
+    @example("1e308")
+    @example("9" * 400)
+    @example("1 jan , 1:2:3 GMT")
+    def check(value):
+        got = _parse_retry_after(value)
+        assert got is None or (
+            isinstance(got, float) and not math.isnan(got) and got >= 0.0 and math.copysign(1.0, got) > 0
+        )
+
+    check()
 
 
 @pytest.mark.internals

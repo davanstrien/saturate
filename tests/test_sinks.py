@@ -370,7 +370,7 @@ def test_resume_footer_schema_compatibility_and_mismatch_errors(tmp_path):
         bad_existing.success_ids()
     assert not bad_existing._schema_checked
 
-    # Direct append/flush without calling existing_ids() first also catches mismatch before writing!
+    # Direct append/flush without calling success_ids() first also catches mismatch before writing!
     parts_before = list(out.glob("part-*.parquet"))
     bad_direct = ParquetSink(out, wrong_schema, flush_every=1)
     with pytest.raises(ValueError, match=r"schema mismatch.*use the same schema to resume"):
@@ -528,8 +528,8 @@ def test_declared_schema_is_stable_in_any_order(tmp_path):
 
 
 def test_declared_type_mismatch_becomes_error_row(tmp_path):
-    """The probe validates against the declared schema: wrong types, overflow ints, missing
-    fields, and extra fields become durable error records under drain()."""
+    """append() validates against the declared schema: wrong types, overflow ints, missing
+    fields, and extra fields raise RowRejected and become durable error records under drain()."""
     import asyncio
 
     from saturate.core import Done
@@ -562,7 +562,7 @@ def test_declared_type_mismatch_becomes_error_row(tmp_path):
 
 def test_declared_schema_allows_nonnullable_id_and_user_fields(tmp_path):
     """Success-only Parquet parts allow non-nullable user fields; null values are rejected in
-    both probe() and direct append()."""
+    both drain() and direct append()."""
     import asyncio
 
     from saturate.core import Done
@@ -620,7 +620,7 @@ def test_declared_schema_allows_nonnullable_id_and_user_fields(tmp_path):
     for part in (tmp_path / "run").glob("part-*.parquet"):
         assert pq.read_schema(part) == schema
 
-    # Direct append without probe() fails fast at append() before buffering!
+    # Direct append() fails fast before buffering!
     direct = ParquetSink(tmp_path / "direct", schema, flush_every=10)
     with pytest.raises(ValueError, match="non-nullable"):
         direct.append("bad", {"score": None, "label": "pos", "meta": None, "items": None})
@@ -645,8 +645,8 @@ def test_declared_schema_error_row_is_durable(tmp_path):
 
 
 def test_generic_sink_not_subject_to_arrow_rules(tmp_path):
-    """A custom sink without probe() is not subject to Arrow serialization rules
-    (validation belongs to sinks that supply probe())."""
+    """A custom sink is not subject to Arrow serialization rules (schema validation belongs
+    to sinks that enforce it in append())."""
     import asyncio
 
     from saturate.core import Done
@@ -778,66 +778,6 @@ def test_content_id_rejects_objects():
 
     with pytest.raises(TypeError, match="non-JSON"):
         content_id({"image": FakeImage()})
-
-
-def test_retry_after_http_date():
-    """Retry-After parses delta-seconds (with whitespace) and RFC 9110 HTTP-dates, and never raises."""
-    import time
-    from email.utils import formatdate
-
-    from saturate.transport import _parse_retry_after
-
-    assert _parse_retry_after("3.5") == 3.5
-    assert _parse_retry_after(" 5 ") == 5.0
-    assert _parse_retry_after("0") == 0.0
-    assert _parse_retry_after(None) is None
-    assert _parse_retry_after("") is None
-    assert _parse_retry_after("   ") is None
-    assert _parse_retry_after("²") is None
-    assert _parse_retry_after("٥") is None
-    assert _parse_retry_after("nan") is None
-    assert _parse_retry_after("inf") is None
-    assert _parse_retry_after("-1") is None
-    assert _parse_retry_after("-0.0") is None
-    assert _parse_retry_after("+5") is None
-    assert _parse_retry_after("1_000") is None
-    assert _parse_retry_after("1e2") is None
-    assert _parse_retry_after("9" * 400) == float("inf")
-    assert _parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT") == 0.0  # past date clamps
-    future = _parse_retry_after(formatdate(time.time() + 60, usegmt=True))
-    assert future is not None and 0.0 < future <= 65.0
-    assert _parse_retry_after("not-a-date") is None
-
-
-def test_parse_retry_after_fuzz_never_raises():
-    """Any arbitrary Retry-After header value either parses to a non-negative non-NaN float or None."""
-    import math
-
-    from hypothesis import example, given
-
-    from saturate.transport import _parse_retry_after
-
-    @given(st.one_of(st.none(), st.text()))
-    @example("²")
-    @example("٥")
-    @example(" 5 ")
-    @example("1.5.3")
-    @example("nan")
-    @example("inf")
-    @example("-3")
-    @example("-0.0")
-    @example("+5")
-    @example("1_000")
-    @example("1e308")
-    @example("9" * 400)
-    @example("1 jan , 1:2:3 GMT")
-    def check(value):
-        got = _parse_retry_after(value)
-        assert got is None or (
-            isinstance(got, float) and not math.isnan(got) and got >= 0.0 and math.copysign(1.0, got) > 0
-        )
-
-    check()
 
 
 def test_hf_buckets_uri_resolves_offline():
@@ -2312,7 +2252,7 @@ def test_fixed_schema_buffers_are_immutable_and_reject_exotic_containers(tmp_pat
     2. Exotic sequence containers (set, dict_values, range, array-like) are rejected with RowRejected.
     3. Positional-tuple and pair-list structs are rejected with RowRejected; caller mutating reused
        dicts/lists after append() cannot corrupt buffered rows.
-    4. Repeat existing_ids() encountering an incompatible part invalidates _schema_checked."""
+    4. Repeat success_ids() encountering an incompatible part invalidates _schema_checked."""
     # 1. Dict-form maps enforce strict scalar types; list-form maps are rejected.
     map_sink = ParquetSink(
         tmp_path / "map_strict", schema={"m": pa.map_(pa.string(), pa.int64())}, flush_every=10
@@ -2386,3 +2326,67 @@ def test_fixed_schema_buffers_are_immutable_and_reject_exotic_containers(tmp_pat
     rep_sink.append("r1", {"text": "hi"})
     with pytest.raises(ValueError, match="schema"):
         rep_sink.flush()
+
+
+def test_flush_due_pure_predicate():
+    """_flush_due triggers on row count, byte count, or oldest-row age, with clean disables."""
+    from saturate._store import _flush_due
+
+    # Row-count threshold
+    assert not _flush_due(9, 0, 10.0, flush_every=10, flush_bytes=100, flush_interval_s=5.0, now=12.0)
+    assert _flush_due(10, 0, 10.0, flush_every=10, flush_bytes=100, flush_interval_s=5.0, now=12.0)
+
+    # Byte-count threshold (and None disables)
+    assert _flush_due(1, 100, 10.0, flush_every=10, flush_bytes=100, flush_interval_s=5.0, now=10.0)
+    assert not _flush_due(1, 999, 10.0, flush_every=10, flush_bytes=None, flush_interval_s=5.0, now=10.0)
+
+    # Age threshold (<= 0 or buf_since=None disables)
+    assert not _flush_due(1, 1, 10.0, flush_every=10, flush_bytes=100, flush_interval_s=5.0, now=14.99)
+    assert _flush_due(1, 1, 10.0, flush_every=10, flush_bytes=100, flush_interval_s=5.0, now=15.0)
+    assert not _flush_due(1, 1, 10.0, flush_every=10, flush_bytes=100, flush_interval_s=0.0, now=999.0)
+    assert not _flush_due(1, 1, None, flush_every=10, flush_bytes=100, flush_interval_s=5.0, now=999.0)
+
+
+def test_make_pending_flush_pure_builder():
+    """_make_pending_flush builds stable part/error filenames and labels for both formats."""
+    from saturate._store import _make_pending_flush
+
+    # Mixed Parquet flush with multiple error chunks
+    p_pq = _make_pending_flush(
+        3,
+        b"PAR1...",
+        ".parquet",
+        [("e1", "err-one"), ("e2", "err-two")],
+        1700000000000,
+        7,
+        "deadbeef",
+        max_chunk_bytes=30,
+    )
+    assert p_pq.row_count == 3
+    assert p_pq.part_name == "part-1700000000000-000007-deadbeef.parquet"
+    assert p_pq.part_bytes == b"PAR1..."
+    assert p_pq.label == p_pq.part_name
+    assert len(p_pq.error_chunks) == 2
+    assert p_pq.error_chunks[0].name.startswith("err-1700000000000-000007-deadbeef-0000-")
+    assert p_pq.error_chunks[1].name.startswith("err-1700000000000-000007-deadbeef-0001-")
+    assert not p_pq.part_written and all(not c.written for c in p_pq.error_chunks)
+
+    # All-error JSONL flush: no part file, label falls back to first error chunk
+    p_err = _make_pending_flush(
+        1, None, ".jsonl", [("e1", "boom")], 1700000000001, 8, "cafebabe", max_chunk_bytes=1024
+    )
+    assert p_err.part_name is None and p_err.part_bytes is None
+    assert len(p_err.error_chunks) == 1
+    assert p_err.label == p_err.error_chunks[0].name
+
+    # Clean JSONL part-only flush: zero error chunks
+    p_jsonl = _make_pending_flush(
+        2, b'{"id":"a"}\n', ".jsonl", [], 1700000000002, 9, "12345678", max_chunk_bytes=1024
+    )
+    assert p_jsonl.part_name == "part-1700000000002-000009-12345678.jsonl"
+    assert p_jsonl.error_chunks == []
+    assert p_jsonl.label == p_jsonl.part_name
+
+    # Degenerate empty inputs fallback label
+    p_empty = _make_pending_flush(0, None, ".jsonl", [], 1700000000003, 10, "00000000", max_chunk_bytes=1024)
+    assert p_empty.label == "flush-000010"

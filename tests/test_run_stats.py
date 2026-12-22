@@ -229,7 +229,7 @@ def test_error_counts_covers_http_client_probe_and_flush_demotion(stub, tmp_path
         if row["kind"] == "bad-parse":
             raise ValueError("parse boom")
         if row["kind"] == "bad-probe":
-            # Declared schema expects int `val`, so a string fails probe().
+            # Declared schema expects int `val`, so a string raises RowRejected in append().
             return {"val": "not-an-int"}
         return {"val": 42}
 

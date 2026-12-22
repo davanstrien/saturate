@@ -1549,8 +1549,8 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
 
 
 def test_read_file_with_retry_propagates_memory_and_cancel_errors(tmp_path):
-    """MemoryError, ArrowMemoryError, and ArrowCancelled must propagate immediately even with
-    propagate_io=False instead of retrying or returning None."""
+    """MemoryError, ArrowMemoryError, and ArrowCancelled must propagate immediately
+    instead of retrying or returning None."""
     p = tmp_path / "f.parquet"
     p.write_bytes(b"placeholder")
     sink = ParquetSink(tmp_path, {"v": int})
@@ -1570,7 +1570,6 @@ def test_read_file_with_retry_propagates_memory_and_cancel_errors(tmp_path):
                 boom,
                 sink_mod._PARQUET_CORRUPT_ERRORS,
                 attempts=3,
-                propagate_io=False,
             )
         assert calls == 1  # propagated immediately with zero retries
 
@@ -1754,7 +1753,8 @@ def test_write_marker_is_atomic_locally_and_retried_without_deleting_sticky_mark
 
 
 def test_live_checks_written_counts_sidecar_errors_and_healed_rows(tmp_path: Path) -> None:
-    """bench/live_checks.py::written() reads __saturate/errors/*.jsonl via read_errors()."""
+    """bench/live_checks.py::written() reads success-only part-*.parquet + __saturate/errors/*.jsonl,
+    counts empty/None replies, unresolved errors, and historical healed attempts."""
     import importlib.util
 
     path = Path(__file__).resolve().parents[1] / "bench" / "live_checks.py"
@@ -1767,14 +1767,24 @@ def test_live_checks_written_counts_sidecar_errors_and_healed_rows(tmp_path: Pat
     sink = ParquetSink(out, {"reply": str}, flush_every=10)
     sink.append("r0", {"reply": "hello"})
     sink.append("r1", {"reply": ""})
+    sink.append("r3", {"reply": None})
     sink.append_error("r2", "http 422: bad")
+    sink.append_error("e1", "http 500: boom")
+    sink.append_error("e2", "")
     sink.flush()
     # Heal r2 in a second flush: historical error attempt remains counted by unresolved_only=False.
     sink.append("r2", {"reply": "fixed"})
     sink.flush()
 
+    assert dict(read_output(out)) == {
+        "r0": {"reply": "hello"},
+        "r1": {"reply": ""},
+        "r3": {"reply": None},
+        "r2": {"reply": "fixed"},
+    }
+    assert set(dict(read_errors(out))) == {"e1", "e2"}
     got = live_checks.written(str(out))
-    assert got == {"rows": 3, "distinct_ids": 3, "error_rows": 1, "empty_replies": 1}
+    assert got == {"rows": 4, "distinct_ids": 4, "error_rows": 3, "empty_replies": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -1907,7 +1917,7 @@ def test_remote_resume_opens_parts_with_cache_type_none(
 
 def test_legacy_underscore_manifest_dir_raises_value_error(tmp_path: Path) -> None:
     """A pre-0.5.0 `_manifest/` directory fails loudly with ValueError in existing_ids(),
-    read_existing_ids(), ParquetSink.existing_ids(), read_output(), and read_errors()."""
+    read_existing_ids(), ParquetSink.success_ids(), read_output(), and read_errors()."""
     for name, populate in (("with_file", True), ("empty_dir", False)):
         out = tmp_path / name
         s = ParquetSink(out, {"v": int}, flush_every=1)

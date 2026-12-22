@@ -193,6 +193,15 @@ def validate_parquet_schema(
             raise exc_type(f"{prefix}{issue}")
 
 
+def has_dictionary_leaf(arrow_type: pa.DataType) -> bool:
+    """Whether `arrow_type` contains a dictionary-encoded type at top level or nested depth."""
+    while isinstance(arrow_type, pa.BaseExtensionType):
+        arrow_type = arrow_type.storage_type
+    if pa.types.is_dictionary(arrow_type):
+        return True
+    return any(has_dictionary_leaf(arrow_type.field(i).type) for i in range(arrow_type.num_fields))
+
+
 def has_temporal_leaf(arrow_type: pa.DataType) -> bool:
     """Whether `arrow_type` contains a date/time/timestamp/duration leaf whose Python
     materialization (`to_pylist()`) can fail on out-of-range values or missing pandas."""

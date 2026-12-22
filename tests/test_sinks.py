@@ -2427,7 +2427,9 @@ def test_fixed_schema_buffers_are_immutable_and_strict_across_maps_arrays_and_mi
     mut_sink.flush()
     assert dict(read_output(mut_dir)) == {"r1": {"tags": ["a"]}, "r2": {"tags": ["a", "b"]}}
 
-    # 4. Mixed dict-struct and tuple-struct rows in a single flush succeed cleanly.
+    # 4. Mixed dict-struct and tuple-struct rows in a single flush succeed cleanly, AND a
+    # nullable struct wrapping a dictionary child with None + non-null rows flushes cleanly
+    # (guards against PyArrow's multi-chunk nested-dictionary ParquetWriter IndexError/segfault).
     st_dir = tmp_path / "mixed_struct"
     st_sink = ParquetSink(
         st_dir, schema={"st": pa.struct([("a", pa.int64()), ("b", pa.string())])}, flush_every=10
@@ -2438,6 +2440,24 @@ def test_fixed_schema_buffers_are_immutable_and_strict_across_maps_arrays_and_mi
     assert dict(read_output(st_dir)) == {
         "r1": {"st": {"a": 1, "b": "x"}},
         "r2": {"st": {"a": 2, "b": "y"}},
+    }
+
+    nd_dir = tmp_path / "nested_dict_struct"
+    nd_sink = ParquetSink(
+        nd_dir,
+        schema={
+            "st": pa.struct([pa.field("a", pa.dictionary(pa.int32(), pa.string()), nullable=False)]),
+        },
+        flush_every=10,
+    )
+    nd_sink.append({"id": "r1", "st": None})
+    nd_sink.append({"id": "r2", "st": {"a": "hi"}})
+    nd_sink.append({"id": "r3", "st": {"a": "bye"}})
+    nd_sink.flush()
+    assert dict(read_output(nd_dir)) == {
+        "r1": {"st": None},
+        "r2": {"st": {"a": "hi"}},
+        "r3": {"st": {"a": "bye"}},
     }
 
     # 5. Repeat existing_ids() clears _schema_checked so a later flush cannot write past a mismatch.

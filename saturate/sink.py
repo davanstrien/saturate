@@ -81,6 +81,7 @@ from .schema import (
     check_non_nullable,
     check_python_materializable,
     check_python_types,
+    has_dictionary_leaf,
     has_non_nullable,
     has_temporal_leaf,
     outside_declared,
@@ -736,6 +737,7 @@ class ParquetSink:
         self._payload_order: tuple[str, ...] = tuple(n for n in resolved.names if n != "id")
         self._has_non_nullable: bool = has_non_nullable(pa.schema([f for f in resolved if f.name != "id"]))
         self._has_temporal: bool = any(has_temporal_leaf(f.type) for f in resolved)
+        self._has_dictionary: bool = any(has_dictionary_leaf(f.type) for f in resolved)
         self._schema_checked: bool = False
         self._buf: list[pa.RecordBatch | tuple[str, str]] = []
         self._buf_weights: list[int] = []  # per-row byte weights parallel to _buf
@@ -932,7 +934,16 @@ class ParquetSink:
         uid = uuid.uuid4().hex[:8]
 
         if good_batches:
-            table = pa.Table.from_batches(good_batches, schema=self._schema)
+            if self._has_dictionary and len(good_batches) > 1:
+                # PyArrow's ParquetWriter / combine_chunks fails (ArrowIndexError / segfault)
+                # when unifying multi-chunk tables with nested dictionary columns under nullable
+                # structs; rebuilding from the already-normalized 1-row batches produces a single
+                # unified dictionary chunk cleanly.
+                table = pa.Table.from_pylist(
+                    [batch.to_pylist()[0] for batch in good_batches], schema=self._schema
+                )
+            else:
+                table = pa.Table.from_batches(good_batches, schema=self._schema)
             part_name = f"part-{ms}-{seq:06d}-{uid}.parquet"
             part_bytes = _parquet_bytes(table)
 

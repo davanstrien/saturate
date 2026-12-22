@@ -24,9 +24,9 @@ import anyio
 from anyio.abc import TaskGroup
 
 from saturate import settings
+from saturate._protocol import cap_error
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
 from saturate.settings import Setting
-from saturate.sink import cap_error
 from saturate.transport import (
     FatalTransportError,
     Request,

@@ -16,32 +16,23 @@ import inspect
 import json
 import logging
 import os
+import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
-
-import pyarrow as pa
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from saturate import _logs, settings
+from saturate._protocol import Resumable as Resumable
+from saturate._protocol import Shard, Sink, SinkHooks, sink_hooks
 from saturate.controller import Auto, Fixed, Obs
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
+from saturate.file_sink import FileSink
 from saturate.pipeline import ParseFn, ResponseParser, through
 from saturate.settings import Setting
-from saturate.sink import (
-    ArrowSchemaLike,
-    FileSink,
-    ParquetSink,
-    Shard,
-    Sink,
-    as_sink,
-    read_errors,
-    read_output,
-)
-from saturate.sink import read_existing_ids as _read_existing_ids
 from saturate.source import (
     check_shard,
     content_id,
@@ -63,7 +54,47 @@ from saturate.transport import (
     make_json_request,
     make_multipart_request,
 )
-from saturate.writer import SinkHooks, drain, sink_hooks
+from saturate.writer import drain
+
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+    from saturate.sink import (
+        ArrowSchemaLike as ArrowSchemaLike,
+    )
+    from saturate.sink import (
+        ParquetSink as ParquetSink,
+    )
+    from saturate.sink import (
+        as_sink as as_sink,
+    )
+    from saturate.sink import (
+        read_errors as read_errors,
+    )
+    from saturate.sink import (
+        read_output as read_output,
+    )
+
+    _SchemaArg: TypeAlias = pa.Schema | ArrowSchemaLike
+else:
+    _SchemaArg = Any
+
+_LAZY_SINK_EXPORTS = frozenset({"ArrowSchemaLike", "ParquetSink", "as_sink", "read_errors", "read_output"})
+
+if not TYPE_CHECKING:
+
+    def __getattr__(name: str) -> Any:
+        if name in _LAZY_SINK_EXPORTS:
+            from saturate import sink as _sink
+
+            val = getattr(_sink, name)
+            globals()[name] = val
+            return val
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    def __dir__() -> list[str]:
+        return sorted(set(globals()) | _LAZY_SINK_EXPORTS)
+
 
 log = logging.getLogger(__name__)
 _logs.install()  # [pump] lines on stderr until the caller configures logging
@@ -157,7 +188,9 @@ def existing_ids(out_uri: str | Path, retry_errors: bool = False) -> set[str]:
     By default this includes errors. `retry_errors=True` returns only ids with at least
     one success. For error-only ids use `existing_ids(out) - existing_ids(out, retry_errors=True)`.
     """
-    return _read_existing_ids(out_uri, retry_errors=retry_errors)
+    from saturate.sink import read_existing_ids
+
+    return read_existing_ids(out_uri, retry_errors=retry_errors)
 
 
 PUMP_SETTINGS = (
@@ -283,7 +316,7 @@ def pump(
     id_key: str | None = None,
     id_fn: Callable[[dict[str, Any]], object] | None = None,
     *,
-    schema: pa.Schema | ArrowSchemaLike | None = None,
+    schema: _SchemaArg | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,
@@ -493,7 +526,9 @@ def _retry_hint(stats: Stats, sink: Sink) -> str | None:
         counts.append(f"{_row_count(stats.rows_errored_prior)} skipped with only prior errors")
     if not counts:
         return None
-    if isinstance(sink, ParquetSink):
+    sink_mod = sys.modules.get("saturate.sink")
+    parquet_sink_cls = getattr(sink_mod, "ParquetSink", None) if sink_mod is not None else None
+    if isinstance(parquet_sink_cls, type) and isinstance(sink, parquet_sink_cls):
         advice = (
             "Failures are recorded in __saturate/errors/; a plain re-run skips them. "
             "Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
@@ -520,7 +555,7 @@ async def _pump(
     retry_errors: bool,
     id_key: str | None,
     id_fn: Callable[[dict[str, Any]], object] | None,
-    schema: pa.Schema | ArrowSchemaLike | None = None,
+    schema: _SchemaArg | None = None,
     prepare_workers: int = 0,
     fail_fast: int = 32,
     retry_budget_s: float | None = None,
@@ -531,7 +566,14 @@ async def _pump(
     | None = None,
 ) -> Stats:
     stats = Stats()
-    sink = as_sink(output, flush_every, schema=schema)
+    as_sink_fn = globals().get("as_sink")
+    if as_sink_fn is None and (isinstance(output, (str, Path)) or schema is not None):
+        from saturate.sink import as_sink as as_sink_fn
+    if as_sink_fn is not None:
+        sink: Sink = as_sink_fn(output, flush_every, schema=schema)
+    else:
+        assert not isinstance(output, (str, Path))
+        sink = output
     agent = agent_mode()
     hdrs = {"User-Agent": USER_AGENT + (" (agent)" if agent else ""), **(extra_headers or {})}
     t0 = time.monotonic()

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from saturate.sink import Shard
+    from saturate._protocol import Shard
 
 log = logging.getLogger(__name__)
 

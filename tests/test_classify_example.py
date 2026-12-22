@@ -144,4 +144,6 @@ def test_hf_classify_checks_the_requested_ids_not_the_count(classify):
         with pytest.raises(SystemExit, match="r1"):
             classify("--job", "--model", "stub", "--run-name", "labels", "--limit", "1")
         engine.assert_called_once_with("stub", engine="vllm")
-        assert pump.call_args.kwargs["output"] == "hf://datasets/tester/labels/data"
+        out_sink = pump.call_args.kwargs["output"]
+        assert type(out_sink).__name__ == "ParquetSink"
+        assert out_sink.root == "datasets/tester/labels/data"

@@ -143,7 +143,8 @@ def advise_input(telemetry: Telemetry, prepare_workers: int = 0) -> list[str]:
         run_s = max(telemetry[-1].get("t", 0.0), 1e-9)
         pct = min(100, round(100 * sum(t.get("sink_s", 0.0) for t in telemetry) / run_s))
         hints.append(
-            f"SINK-BOUND: the writer stalled admission for {pct}% of the run; raise flush_every, "
+            f"SINK-BOUND: the writer stalled admission for {pct}% of the run; "
+            "raise ParquetSink(flush_every=...), "
             "or, if writing to a dataset repo, use a bucket (hf://buckets/...) or local disk instead"
         )
     if counts.get("loop", 0) / len(telemetry) >= 0.3:

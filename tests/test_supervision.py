@@ -6,8 +6,7 @@ import asyncio
 import pytest
 
 import saturate.core as core
-from saturate import AdaptiveLimiter, Fixed, ParquetSink
-from saturate.sink import as_sink
+from saturate import AdaptiveLimiter, Fixed
 
 
 class CrashingWindow(Fixed):
@@ -108,14 +107,6 @@ def test_body_exception_wins_over_tick_crash(monkeypatch):
 def test_fixed_zero_raises():
     with pytest.raises(ValueError, match=">= 1"):
         Fixed(0)
-
-
-def test_as_sink_accepts_path(tmp_path):
-    assert isinstance(
-        as_sink(tmp_path, schema={"text": str}), ParquetSink
-    )  # a Path is a ParquetSink target, not a custom sink
-    with pytest.raises(ValueError, match="requires schema="):
-        as_sink(tmp_path)
 
 
 @pytest.mark.internals

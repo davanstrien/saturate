@@ -736,24 +736,6 @@ def test_part_read_retries_transient_errors(tmp_path, monkeypatch):
     assert sink.existing_ids() == {"a"}
 
 
-def test_schema_rejected_for_custom_sink_objects():
-    """pump(schema=) is never silently ignored: a custom sink object with a schema raises."""
-    from saturate.sink import as_sink
-
-    class Custom:
-        def existing_ids(self, retry_errors=False):
-            return set()
-
-        def append(self, r):
-            pass
-
-        def flush(self):
-            pass
-
-    with pytest.raises(ValueError, match="pass it to your sink"):
-        as_sink(Custom(), schema={"text": str})
-
-
 def test_nonserializable_parse_value_becomes_error_row(tmp_path):
     """{'value': object()} passes the dict check but cannot be stored: it becomes a
     healable error row under drain()."""
@@ -1528,7 +1510,6 @@ def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
 
     import saturate.sink as sink_mod
     from saturate import ArrowSchemaLike, pump
-    from saturate.sink import as_sink
 
     tree = ast.parse(Path(sink_mod.__file__).read_text(encoding="utf-8"))
     imported = {
@@ -1542,8 +1523,12 @@ def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
         for alias in node.names
     }
     assert "datasets" not in imported
-    assert "flush_bytes" not in inspect.signature(pump).parameters
+    pump_params = inspect.signature(pump).parameters
+    assert "flush_bytes" not in pump_params
+    assert "flush_every" not in pump_params
+    assert "schema" not in pump_params
     assert not hasattr(sink_mod, "_UNSET")
+    assert not hasattr(sink_mod, "as_sink")
 
     meta = {b"huggingface": b'{"info": {"features": {"img": {"_type": "Image"}}}}'}
     schema = pa.schema(
@@ -1565,7 +1550,7 @@ def test_parquet_sink_arrow_schema_duck_typing_preserves_metadata(tmp_path):
             return self._arrow
 
     carrier: ArrowSchemaLike = FeaturesCarrier(schema)
-    sink = as_sink(tmp_path / "out", flush_every=1, schema=carrier)
+    sink = ParquetSink(tmp_path / "out", schema=carrier, flush_every=1)
     assert isinstance(sink, ParquetSink)
     assert carrier.calls == 1
     carrier._arrow = pa.schema([("id", pa.string())])

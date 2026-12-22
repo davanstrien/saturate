@@ -14,7 +14,7 @@ from contextlib import nullcontext
 
 import pyarrow as pa
 
-from saturate import Engine, pump, read_output
+from saturate import Engine, ParquetSink, pump, read_output
 
 REVIEWS = [
     {"id": "r1", "text": "Great sound and easy to set up."},
@@ -60,9 +60,8 @@ def main() -> None:
             to_request,
             parse,
             endpoint=endpoint,
-            output=output,
+            output=ParquetSink(output, schema=SCHEMA),
             id_key="id",
-            schema=SCHEMA,
             retry_errors=args.retry_errors,
         )
 

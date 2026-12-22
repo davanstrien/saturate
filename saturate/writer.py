@@ -70,37 +70,48 @@ async def drain(
     fail_fast = settings.coerce("drain()", (_FAIL_FAST,), {"fail_fast": fail_fast})["fail_fast"]
     fail_fast = max(0, fail_fast)
     stats = stats if stats is not None else Stats()
-    writer = _Writer(sink, stats, fail_fast=fail_fast)
+    defer = getattr(results, "defer_release", None)
+    restore = getattr(results, "restore_release", None)
+    release_fn = getattr(results, "release", None)
+    on_release: Callable[[int], None] | None = None
+    if callable(defer) and callable(release_fn):
+        defer()
+        on_release = release_fn
+    writer = _Writer(sink, stats, fail_fast=fail_fast, on_release=on_release)
     writer.start()
     caller_error: BaseException | None = None
     holding: Done | None = None  # taken from `results`, not yet with the writer
-    async with _closing(results):
-        with anyio.CancelScope() as reading:
-            writer.on_failure = reading.cancel  # a failed write stops the reading straight away
-            try:
-                async for done in results:
-                    holding = done
-                    await writer.put(done)
-                    holding = None
-            except asyncio.CancelledError as e:
-                if reading.cancel_called:  # the writer failed: the scope ends the reading
-                    raise
-                caller_error = e
-            except BaseException as e:
-                caller_error = e
-        cancelled = isinstance(caller_error, asyncio.CancelledError)
-        # one cleanup, in order: the finished rows still waiting (on a cancel), then the end
-        producer_failed = bool(getattr(results, "failed", False))
-        cleanup = asyncio.ensure_future(
-            _close(
-                results,
-                writer,
-                holding,
-                hand_over=cancelled,
-                failed=caller_error is not None or producer_failed,
+    try:
+        async with _closing(results):
+            with anyio.CancelScope() as reading:
+                writer.on_failure = reading.cancel  # a failed write stops the reading straight away
+                try:
+                    async for done in results:
+                        holding = done
+                        await writer.put(done)
+                        holding = None
+                except asyncio.CancelledError as e:
+                    if reading.cancel_called:  # the writer failed: the scope ends the reading
+                        raise
+                    caller_error = e
+                except BaseException as e:
+                    caller_error = e
+            cancelled = isinstance(caller_error, asyncio.CancelledError)
+            # one cleanup, in order: the finished rows still waiting (on a cancel), then the end
+            producer_failed = bool(getattr(results, "failed", False))
+            cleanup = asyncio.ensure_future(
+                _close(
+                    results,
+                    writer,
+                    holding,
+                    hand_over=cancelled,
+                    failed=caller_error is not None or producer_failed,
+                )
             )
-        )
-        await _wait_out(cleanup, cancelled_before=cancelled)
+            await _wait_out(cleanup, cancelled_before=cancelled)
+    finally:
+        if callable(restore):
+            restore()
     # The first failure is the error. A failed write stops the reading at once, so drain ends
     # without an error of its own: an error the caller hit (a cancel included) came first.
     if caller_error is not None:
@@ -116,19 +127,35 @@ async def _close(
     results: AsyncIterable[Done], writer: _Writer, holding: Done | None, hand_over: bool, failed: bool
 ) -> None:
     """Finish the writing, in order: on a cancel, stop the run and hand over every finished row
-    still waiting; then tell the writer there are no more, and wait for its last flush."""
+    still waiting; on writer failure, stop the producer before releasing queued permits so no
+    extra work starts during cleanup; then tell the writer there are no more and wait."""
+    stop = getattr(results, "stop", None)
     if hand_over:
+        pending_handover: list[Done] = []
+        if holding is not None:
+            pending_handover.append(holding)
+            holding = None
         try:
-            stop = getattr(results, "stop", None)
             if stop is not None:
                 await stop()
-            if holding is not None:
-                await writer.put(holding)
             take_waiting = getattr(results, "take_waiting", None)
-            for done in take_waiting() if take_waiting is not None else []:
-                await writer.put(done)
+            if take_waiting is not None:
+                pending_handover.extend(take_waiting())
+            while pending_handover:
+                await writer.put(pending_handover.pop(0))
         except Exception as e:
             log.warning(f"stopped before every finished row was handed over: {e!r}")
+        finally:
+            if pending_handover:
+                writer.release(len(pending_handover))
+    else:
+        if writer.failure is not None and stop is not None:
+            try:
+                await stop()
+            except Exception as e:
+                log.warning(f"stopping producer after writer failure failed: {e!r}")
+        if holding is not None:
+            writer.release(1)
     await writer.finish(failed=failed)
 
 
@@ -161,7 +188,14 @@ class _Writer:
     flush interval, the writer calls `flush()` itself. The queue is never closed: `finish()`
     puts the `_END` sentinel after the last row."""
 
-    def __init__(self, sink: Sink, stats: Stats, *, fail_fast: int = 0):
+    def __init__(
+        self,
+        sink: Sink,
+        stats: Stats,
+        *,
+        fail_fast: int = 0,
+        on_release: Callable[[int], None] | None = None,
+    ):
         self.sink, self.stats = sink, stats
         self.hooks = sink_hooks(sink)
         self.failure: BaseException | None = None
@@ -169,13 +203,21 @@ class _Writer:
         self._fail_fast: int = fail_fast
         self._succeeded: bool = fail_fast == 0
         self._held: list[tuple[str, str, str]] = []
-        self._queue: asyncio.Queue = asyncio.Queue(maxsize=WRITER_QUEUE)
+        self._on_release = on_release
+        # When paired with Results (on_release set), backlog bounds total rows across pipeline
+        # and writer queue, so no second queue cap is needed.
+        self._queue: asyncio.Queue = asyncio.Queue(maxsize=0 if on_release is not None else WRITER_QUEUE)
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="saturate-writer")
         self._task: asyncio.Task | None = None
         self._next_row: asyncio.Future | None = None  # a get waiting for the next row
         self._ended = False  # drain said there are no more rows
         self._run_failed = False
         self._oldest_unflushed: float | None = None  # monotonic time of the oldest row not yet flushed
+
+    def release(self, n: int) -> None:
+        """Release `n` deferred backlog permits on the event loop."""
+        if n > 0 and self._on_release is not None:
+            self._on_release(n)
 
     def start(self) -> None:
         self._task = asyncio.ensure_future(self._run())
@@ -185,6 +227,7 @@ class _Writer:
         the queue when this returns or is not if it raised: never half."""
         if self._task is not None and self._task.done():
             log.warning(f"the writer has finished; row {done.id} was not written")
+            self.release(1)
             return
         await self._queue.put(done)
 
@@ -202,15 +245,26 @@ class _Writer:
         write it keeps taking rows (and drops them), so a sender never waits on a full queue."""
         try:
             while (batch := await self._next_batch()) is not None:
-                if self.failure is not None:
-                    continue
                 if batch:
-                    await self._call(self._append, batch)
-                elif self._oldest_unflushed is not None:  # the oldest buffered row reached the interval
+                    try:
+                        if self.failure is None:
+                            await self._call(self._append, batch)
+                    finally:
+                        self.release(len(batch))
+                elif self.failure is None and self._oldest_unflushed is not None:
                     await self._call(self._flush)
         finally:
             if self._next_row is not None:
-                self._next_row.cancel()  # a pending get: the row it would take stays in the queue
+                if self._next_row.done() and not self._next_row.cancelled():
+                    item = self._next_row.result()
+                    if item is not _END:
+                        self.release(1)
+                else:
+                    self._next_row.cancel()  # a pending get: the row it would take stays in the queue
+                self._next_row = None
+            leftover = sum(1 for item in self._take_waiting() if item is not _END)
+            if leftover:
+                self.release(leftover)
         await self._call(self._finish)
 
     def _flush_due_in(self) -> float | None:

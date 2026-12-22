@@ -110,6 +110,7 @@ _ERR_META_RE = re.compile(r"-n(?P<count>\d+)-b(?P<nbytes>\d+)\.jsonl$")
 LOCAL_FLUSH_INTERVAL_S = 10.0  # a local output's oldest buffered row is written within this
 REMOTE_FLUSH_INTERVAL_S = 60.0  # a remote output's: each write there is a slow commit or upload
 DEFAULT_FLUSH_BYTES = 128 * 1024 * 1024  # 128 MiB soft part-size threshold (not a process RAM bound)
+_FLUSH_EVERY_SETTING = Setting("flush_every", whole=True, low=0, optional=True)
 _FLUSH_BYTES_SETTING = Setting("flush_bytes", whole=True, low=1, optional=True)
 _FLUSH_INTERVAL_SETTING = settings.seconds("flush_interval_s", optional=True)
 
@@ -698,6 +699,9 @@ class ParquetSink:
     ):
         """`create=False` opens the output for reading only: no repo, bucket or directory is
         created, and a missing output reads as empty (resume checks, existing_ids())."""
+        checked_every = settings.coerce("ParquetSink", (_FLUSH_EVERY_SETTING,), {"flush_every": flush_every})[
+            "flush_every"
+        ]
         checked_bytes = settings.coerce("ParquetSink", (_FLUSH_BYTES_SETTING,), {"flush_bytes": flush_bytes})[
             "flush_bytes"
         ]
@@ -723,7 +727,7 @@ class ParquetSink:
                 self._hf_fs = isinstance(self.fs, HfFileSystem)
             except ImportError:
                 pass
-        self.flush_every = flush_every if flush_every is not None else 1000
+        self.flush_every = checked_every if checked_every is not None else 1000
         self.flush_bytes: int | None = checked_bytes
         self.flush_interval_s: float = (
             float(checked_interval)
@@ -1252,22 +1256,6 @@ class ParquetSink:
             self.fs.makedirs(f"{self.root}/{TELEMETRY_DIR}", exist_ok=True)
         with self.fs.open(f"{self.root}/{TELEMETRY_DIR}/{name}", "wb") as f:
             f.write("\n".join(lines).encode())
-
-
-def as_sink(
-    output: str | Path | Sink,
-    flush_every: int | None = None,
-    schema: SchemaInput | None = None,
-) -> Sink:
-    """A string or Path is a ParquetSink (requires `schema=`); anything with
-    existing_ids/append/flush passes through."""
-    if isinstance(output, (str, Path)):
-        if schema is None:
-            raise ValueError(_MISSING_SCHEMA_MSG)
-        return ParquetSink(str(output), schema, flush_every)
-    if schema is not None:  # a declared schema is never silently ignored
-        raise ValueError("schema= applies to ParquetSink outputs; pass it to your sink directly")
-    return output
 
 
 if not TYPE_CHECKING:

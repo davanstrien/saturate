@@ -22,7 +22,7 @@ import sys
 
 from huggingface_hub import HfApi
 
-from saturate import Engine, dataset_rows, pump
+from saturate import Engine, ParquetSink, dataset_rows, pump
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
@@ -61,8 +61,7 @@ def main() -> None:
             to_request,
             parse,
             endpoint,
-            f"hf://datasets/{repo}/data",
-            schema={"instruction": str, "response": str},
+            ParquetSink(f"hf://datasets/{repo}/data", schema={"instruction": str, "response": str}),
         )
     unresolved = stats.rows_failed + stats.rows_errored_prior
     if unresolved:

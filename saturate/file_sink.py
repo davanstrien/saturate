@@ -56,8 +56,9 @@ class FileSink:
             raise ValueError(f"FileSink: unsafe ext {ext!r} (too long)")
         if "://" in str(outdir):  # Path() would quietly make a local "hf:/..." directory
             raise ValueError(
-                f"FileSink writes to a local directory, not {outdir!r}: pass the URI "
-                "as pump(output=...) for a ParquetSink, or write locally and upload"
+                f"FileSink writes to a local directory, not {outdir!r}: pass "
+                f"ParquetSink({str(outdir)!r}, schema={{...}}) to pump(output=...), "
+                "or write locally and upload"
             )
         self.dir = Path(outdir)
         self.dir.mkdir(parents=True, exist_ok=True)

@@ -611,10 +611,9 @@ def test_a_cancel_waits_for_a_write_in_progress(stub, tmp_path):
     assert len(on_disk(tmp_path)) >= 5  # the flush in progress finished: its rows are readable
 
 
-def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, tmp_path, monkeypatch):
+def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, tmp_path):
     """With writing slower than the engine, rows started but not yet written stay bounded by the
-    backlog and the writer's queue, and the ticks name the sink, not the engine."""
-    monkeypatch.setattr(saturate.writer, "WRITER_QUEUE", 4)
+    shared backlog, and the ticks name the sink, not the engine."""
     appended: list[str] = []
 
     class SlowSink(RecordingSink):
@@ -640,11 +639,32 @@ def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, t
 
     stats = run_checked(go)
     assert stats.rows_processed == 200
-    # started but not written: the backlog (8, in flight included), the writer's queue (4), a
-    # batch in the writer (at most the queue again), the row drain holds and the row being
-    # appended: never the 200 an unbounded queue allows
-    assert most_waiting <= 8 + 4 + 4 + 1 + 1, most_waiting
+    # Shared backlog=8 bounds started-but-not-yet-appended rows (plus at most 1 row mid-append).
+    assert most_waiting <= 9, most_waiting
     assert any(t["bound_by"] == "sink" for t in ticks), [t["bound_by"] for t in ticks]
+
+
+def test_drain_writer_failure_stops_producer_and_restores_results_release(stub):
+    """If drain() fails inside `async with through(...)` and the caller catches the write error
+    and continues reading `results`, deferred release is restored and the producer was stopped —
+    so iterating `results` completes cleanly with no deadlock."""
+
+    class FailingSink(RecordingSink):
+        def append(self, record):
+            raise OSError("disk full")
+
+    async def go():
+        async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
+            async with through(
+                client, stream(rows(3)), default_to_request, default_parse, backlog=1
+            ) as results:
+                with pytest.raises(OSError, match="disk full"):
+                    await drain(results, FailingSink())
+                # Restored non-deferred mode & stopped producer: draining remaining results ends cleanly.
+                leftover = [d async for d in results]
+                return leftover
+
+    asyncio.run(asyncio.wait_for(go(), timeout=5.0))
 
 
 # --- cancellation and failure edges ---------------------------------------------------------
@@ -987,27 +1007,52 @@ def test_through_needs_the_client_entered(stub):
 
 
 def test_the_reader_reads_at_most_read_ahead_rows_beyond_what_was_taken(stub):
-    """Nobody reads the results and the backlog is 2: the feeder stops after a few rows. The
-    reader may run READ_AHEAD rows ahead of what the feeder took, and no further."""
-    read = 0
+    """Nobody reads the results: with small backlog=2, the reader scales read-ahead down to
+    min(READ_AHEAD, backlog); with a large backlog, read-ahead caps at READ_AHEAD."""
+    small_read = 0
 
-    def counting_source():
-        nonlocal read
+    def small_source():
+        nonlocal small_read
         for item in rows(1000):
-            read += 1
+            small_read += 1
             yield item
 
-    async def go():
+    async def go_small():
         async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
             async with through(
-                client, counting_source(), default_to_request, default_parse, backlog=2
+                client, small_source(), default_to_request, default_parse, backlog=2
             ) as results:
-                await asyncio.sleep(0.5)  # the feeder is stuck on the backlog; the reader runs ahead
+                await asyncio.sleep(0.2)  # the feeder is stuck on backlog=2; read_ahead scales down to 2
                 await results.stop()
 
-    run_checked(go)
+    run_checked(go_small)
+    assert 2 <= small_read <= 4, small_read  # 2 in backlog + at most 2 read ahead
+
+    large_read = 0
+
+    def large_source():
+        nonlocal large_read
+        for item in rows(1000):
+            large_read += 1
+            yield item
+
+    async def go_large():
+        # Slow the server so the feeder stalls on prepare/backlog with room > READ_AHEAD.
+        old_latency = stub.latency_s
+        stub.latency_s = 1.0
+        try:
+            async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
+                async with through(
+                    client, large_source(), default_to_request, default_parse, backlog=200
+                ) as results:
+                    await asyncio.sleep(0.2)
+                    await results.stop()
+        finally:
+            stub.latency_s = old_latency
+
+    run_checked(go_large)
     ahead = saturate.pipeline.READ_AHEAD
-    assert ahead <= read <= ahead + 3, read  # the feeder took at most 3 (2 placed, 1 waiting)
+    assert ahead <= large_read <= ahead + 6, large_read  # <= 4 in prepare + 1 waiting + READ_AHEAD
 
 
 def test_an_input_error_before_a_write_failure_is_the_error_raised(tmp_path):

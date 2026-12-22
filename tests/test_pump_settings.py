@@ -16,20 +16,19 @@ from stub_server import StubServer
 
 import saturate
 import saturate.core
-from saturate import AdaptiveClient, Fixed, drain, pump, through
+from saturate import AdaptiveClient, Fixed, ParquetSink, drain, pump, through
 from saturate.core import Done
 from saturate.http import Timeouts
 
 
-def call(output, endpoint="http://127.0.0.1:9/v1", rows=1, **settings):
+def call(output, endpoint="http://127.0.0.1:9/v1", rows=1, *, create=True, **settings):
     rows_in = [{"text": f"row {i}"} for i in range(rows)]
     return pump(
         rows_in,
         lambda row: {"messages": [{"role": "user", "content": row["text"]}]},
         lambda row, body: {"ok": True},
         endpoint=endpoint,
-        output=str(output),
-        schema={"ok": bool},
+        output=ParquetSink(output, {"ok": bool}, create=create),
         window=Fixed(2),
         **settings,
     )
@@ -38,9 +37,10 @@ def call(output, endpoint="http://127.0.0.1:9/v1", rows=1, **settings):
 @pytest.mark.parametrize(
     "settings,words",
     [
-        (dict(flush_every=-1), "flush_every >= 0, a whole number or None, not -1"),
-        (dict(flush_every=2.5), "flush_every"),
-        (dict(flush_every=True), "flush_every"),
+        (dict(backlog=0), "backlog >= 1, a whole number or None, not 0"),
+        (dict(backlog=-1), "backlog >= 1, a whole number or None, not -1"),
+        (dict(backlog=2.5), "backlog"),
+        (dict(backlog=True), "backlog"),
         (dict(read_timeout=-1.0), "0 <= read_timeout < inf, a number or None, not -1.0"),
         (dict(read_timeout=math.inf), "read_timeout"),
         (dict(timeouts={"write": math.inf}), "0 <= timeouts['write'] < inf"),
@@ -67,15 +67,15 @@ def test_a_setting_outside_its_range_is_refused_before_the_run(tmp_path, monkeyp
 
     monkeypatch.setattr(saturate, "_pump", never)
     with pytest.raises(ValueError, match=r"^pump\(\).*" + re.escape(words)):
-        call(tmp_path / "out", **settings)
+        call(tmp_path / "out", create=False, **settings)
     assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize(
     "settings",
     [
-        dict(flush_every=0),
-        dict(flush_every=np.int64(3)),
+        dict(backlog=1),
+        dict(backlog=np.int64(4)),
         dict(read_timeout=0),
         dict(read_timeout=Decimal("30")),
         dict(read_timeout=None, retry_budget_s=60),
@@ -100,7 +100,7 @@ def test_a_setting_that_works_runs(tmp_path, settings):
 
 @pytest.mark.parametrize("window", [5, "auto"])
 def test_pump_refuses_an_invalid_window_before_creating_the_output(tmp_path, window):
-    """An invalid window is refused in pump() preflight, before as_sink() can create the output."""
+    """An invalid window is refused in pump() preflight, before the run starts."""
     out = tmp_path / "never_created"
     with pytest.raises(ValueError, match=r"^pump\(\) requires window to be Fixed, Auto"):
         pump(
@@ -108,10 +108,73 @@ def test_pump_refuses_an_invalid_window_before_creating_the_output(tmp_path, win
             lambda row: {"messages": [{"role": "user", "content": row["text"]}]},
             lambda row, body: {"ok": True},
             endpoint="http://127.0.0.1:9/v1",
-            output=out,
+            output=ParquetSink(out, {"ok": bool}, create=False),
             window=cast(Any, window),
         )
     assert not out.exists()
+
+
+def test_pump_requires_explicit_sink_before_starting(tmp_path, monkeypatch):
+    """Bare str/Path or non-Sink outputs fail upfront with a crisp TypeError before _pump/rows."""
+
+    def never(*args, **kwargs):
+        raise AssertionError("the run started")
+
+    def unread_rows():
+        raise AssertionError("rows should not be scanned")
+        yield {}  # pragma: no cover
+
+    monkeypatch.setattr(saturate, "_pump", never)
+    for raw in (str(tmp_path / "out"), tmp_path / "out"):
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"pump\(output=\.\.\.\) requires an explicit sink in saturate 0\.5\+"
+                r".*ParquetSink.*FileSink"
+            ),
+        ):
+            pump(
+                unread_rows(),
+                lambda row: row,
+                lambda row, body: {"ok": True},
+                endpoint="http://127.0.0.1:9/v1",
+                output=cast(Any, raw),
+            )
+    assert not (tmp_path / "out").exists()
+
+    class PartialSink:
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
+    with pytest.raises(TypeError, match=r"missing append, flush on PartialSink.*ParquetSink.*FileSink"):
+        pump(
+            unread_rows(),
+            lambda row: row,
+            lambda row, body: {"ok": True},
+            endpoint="http://127.0.0.1:9/v1",
+            output=cast(Any, PartialSink()),
+        )
+
+    # A path-like custom Sink implementing all three methods is accepted.
+    class PathLikeSink:
+        def __fspath__(self) -> str:
+            return str(tmp_path / "custom")
+
+        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+            return set()
+
+        def append(self, record: dict[str, Any]) -> None:
+            pass
+
+        def flush(self) -> None:
+            pass
+
+    assert saturate._check_sink(PathLikeSink()) is not None
+
+    # ParquetSink validates flush_every (whole number >= 0 or None).
+    for bad_flush in (-1, 1.5, True, "10"):
+        with pytest.raises(ValueError, match="flush_every"):
+            ParquetSink(tmp_path / "bad_flush", {"text": str}, flush_every=cast(Any, bad_flush))
 
 
 @pytest.mark.parametrize("phases", [dict(read=0), dict(read=None), dict(read=0, write=0), dict(pool=None)])

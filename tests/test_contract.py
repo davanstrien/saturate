@@ -590,7 +590,7 @@ def test_a_cancel_waits_for_a_write_in_progress(stub, tmp_path):
 
     class SlowFlush(ParquetSink):
         def flush(self):
-            if self._buf:
+            if self.buffered_since() is not None:
                 flushing.set()
                 time.sleep(0.5)
             super().flush()
@@ -1268,9 +1268,11 @@ def test_a_flush_error_on_a_run_that_did_not_fail_is_raised(stub):
 
 def test_a_later_row_does_not_restart_the_flush_interval(tmp_path, monkeypatch):
     """Actual ParquetSink clock: r1 joining r0's buffer does not reset the oldest-row age."""
+    import saturate._store
+
     now = [10.0]
     clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
-    monkeypatch.setattr(saturate.sink, "time", clock)
+    monkeypatch.setattr(saturate._store, "time", clock)
     monkeypatch.setattr(saturate.writer, "time", clock)
     sink = ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000, flush_interval_s=0.5)
     buffered_since = sink_hooks(sink).buffered_since
@@ -2193,3 +2195,44 @@ def test_rolling_map_never_exceeds_window_on_larger_executor():
         out = list(rolling_map(range(10), work, executor=pool, window=2))
     assert out == [i * 2 for i in range(10)]
     assert peak <= 2
+
+
+def test_enclosing_anyio_cancel_scope_does_not_misclassify_rows_as_independent_cancel(caplog):
+    """Cancelling an enclosing AnyIO CancelScope (e.g. move_on_after) around through()+drain()
+    must not trigger _row()'s independent-cancellation RuntimeError or log a bogus failure."""
+    import anyio
+
+    class SlowClient:
+        def __init__(self, lim: AdaptiveLimiter) -> None:
+            self.limiter = lim
+            self.started = asyncio.Event()
+
+        async def send(self, req, route="/chat/completions", on_admit=None):
+            if on_admit is not None:
+                on_admit()
+            self.started.set()
+            await asyncio.sleep(30)
+            return None, None
+
+    async def go():
+        async with AdaptiveLimiter(Fixed(2)) as lim:
+            client = SlowClient(lim)
+            with anyio.CancelScope() as outer:
+
+                async def trigger():
+                    await client.started.wait()
+                    outer.cancel()
+
+                trig = asyncio.create_task(trigger())
+                try:
+                    async with through(
+                        cast(Any, client), rows(2), lambda r: r, lambda b: {"reply": "ok"}
+                    ) as results:
+                        await drain(results, RecordingSink())
+                finally:
+                    await trig
+            assert outer.cancelled_caught
+
+    caplog.clear()
+    run_checked(go)
+    assert "cancelled independently" not in caplog.text

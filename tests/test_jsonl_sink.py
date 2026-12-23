@@ -120,9 +120,9 @@ def test_jsonl_sink_strict_validation_rejects_without_mutating_state(tmp_path: P
         with pytest.raises(RowRejected) as exc_info:
             sink.append(rid, payload)
         assert "JsonlSink: JsonlSink:" not in str(exc_info.value)
-        assert sink._buf == []
-        assert sink._buf_bytes == 0
-        assert sink._buf_since is None
+        assert sink._store.buffered_count == 0
+        assert sink._store._buf_bytes == 0
+        assert sink.buffered_since() is None
         assert sink.rows_written == 0
         assert list(out.glob("part-*.jsonl")) == []
 
@@ -304,7 +304,7 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
     # 2. flush_bytes trigger + pending-flush failure refusal + idempotent retry.
     out = tmp_path / "pending"
     sink = JsonlSink(out, flush_every=100, flush_bytes=80)
-    real_write = sink._write
+    real_write = sink._store.write
     attempted_paths: list[str] = []
     fail_err = {"on": True}
 
@@ -314,14 +314,14 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
             raise OSError("transient error dir failure")
         real_write(path, data, attempts=attempts)
 
-    monkeypatch.setattr(sink, "_write", flaky_write)
+    monkeypatch.setattr(sink._store, "write", flaky_write)
     sink.append("ok1", {"text": "x" * 20})
-    assert len(sink._buf) == 1
+    assert sink._store.buffered_count == 1
     with pytest.raises(OSError, match="transient error dir failure"):
         sink.append_error("e1", "y" * 80)
 
     # Part landed once; error file failed -> append() and begin_run() must refuse!
-    assert sink._pending is not None and sink._pending.part_written is True
+    assert sink._store._pending is not None and sink._store._pending.part_written is True
     with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
         sink.append("ok2", {"text": "z"})
     with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
@@ -329,10 +329,10 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
     with pytest.raises(RuntimeError, match="unpublished buffered or pending rows"):
         sink.begin_run((0, 1))
 
-    # Retry flush() writes ONLY the remaining error chunk, zero duplicate part-*.jsonl!
+    # Retry flush() writes ONLY the remaining error file, zero duplicate part-*.jsonl!
     fail_err["on"] = False
     sink.flush()
-    assert sink._pending is None and sink._buf == [] and sink._buf_bytes == 0
+    assert sink._store._pending is None and sink._store.buffered_count == 0 and sink._store._buf_bytes == 0
     assert sink.buffered_since() is None and sink.rows_written == 2
     assert len(list(out.glob("part-*.jsonl"))) == 1
     assert [p for p in attempted_paths if "part-" in p] == [str(next(out.glob("part-*.jsonl")))]
@@ -341,7 +341,7 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
 
     # 3. flush_interval_s trigger + flush_interval_s=0 disables age flush.
     clock = [100.0]
-    monkeypatch.setattr(jsonl_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(store_mod.time, "monotonic", lambda: clock[0])
     age_out = tmp_path / "age"
     age_sink = JsonlSink(age_out, flush_every=100, flush_bytes=None, flush_interval_s=5.0)
     age_sink.append("a", {"v": 1})
@@ -363,10 +363,10 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
     assert json.loads((age_out / "__saturate/completions/stats-0.json").read_text())["rank"] == 0
     assert len(list((age_out / "__saturate/telemetry").glob("telemetry-shard0-*.jsonl"))) == 1
 
-    # 5. Mocked HF bucket and dataset single-call batch commits.
+    # 5. Mocked HF bucket and dataset writes go uniformly through fsspec fs.open("wb").
+    import io
+
     huggingface_hub = pytest.importorskip("huggingface_hub")
-    bucket_adds: list[list[str]] = []
-    dataset_ops: list[list[str]] = []
 
     class FakeApi:
         def create_bucket(self, *a: Any, **kw: Any) -> None:
@@ -375,31 +375,30 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
         def create_repo(self, *a: Any, **kw: Any) -> None:
             pass
 
-        def batch_bucket_files(self, repo_id: str, *, add: Any = None, delete: Any = None) -> None:
-            if add:
-                bucket_adds.append([k for _, k in add])
-
-        def create_commit(self, *, operations: Any, **kw: Any) -> None:
-            dataset_ops.append([op.path_in_repo for op in operations])
-
     monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
-    b_sink = JsonlSink("hf://buckets/owner/buck/run", flush_every=2)
-    monkeypatch.setattr(b_sink.fs, "glob", lambda *a, **k: [])
-    monkeypatch.setattr(b_sink.fs, "invalidate_cache", lambda path=None: None)
-    b_sink.append("b1", {"v": 1})
-    b_sink.append_error("e1", "http 400")
-    assert len(bucket_adds) == 1 and len(bucket_adds[0]) == 2
-    assert any(k.endswith(".jsonl") and "part-" in k for k in bucket_adds[0])
-    assert any(ERRORS_DIR in k for k in bucket_adds[0])
+    for uri in ("hf://buckets/owner/buck/run", "hf://datasets/owner/ds/run"):
+        written: dict[str, bytes] = {}
+        hf_sink = JsonlSink(uri, flush_every=2)
+        monkeypatch.setattr(hf_sink.fs, "glob", lambda *a, **k: [])
 
-    d_sink = JsonlSink("hf://datasets/owner/ds/run", flush_every=2)
-    monkeypatch.setattr(d_sink.fs, "glob", lambda *a, **k: [])
-    monkeypatch.setattr(d_sink.fs, "invalidate_cache", lambda path=None: None)
-    d_sink.append("d1", {"v": 1})
-    d_sink.append_error("e2", "http 500")
-    assert len(dataset_ops) == 1 and len(dataset_ops[0]) == 2
-    assert any(k.endswith(".jsonl") and "part-" in k for k in dataset_ops[0])
-    assert any(ERRORS_DIR in k for k in dataset_ops[0])
+        def _fake_open(path: str, mode: str = "rb", _written: dict[str, bytes] = written, **kw: Any):
+            assert "w" in mode
+            buf = io.BytesIO()
+            orig_close = buf.close
+
+            def _close() -> None:
+                _written[path] = buf.getvalue()
+                orig_close()
+
+            buf.close = _close  # type: ignore[method-assign]
+            return buf
+
+        monkeypatch.setattr(hf_sink.fs, "open", _fake_open)
+        hf_sink.append("ok1", {"v": 1})
+        hf_sink.append_error("e1", "http 400")
+        assert len(written) == 2
+        assert any(k.endswith(".jsonl") and "/part-" in k for k in written)
+        assert any(f"/{ERRORS_DIR}/" in k for k in written)
 
 
 def test_mixed_parquet_and_jsonl_directory_is_rejected_everywhere(tmp_path: Path):
@@ -413,7 +412,7 @@ def test_mixed_parquet_and_jsonl_directory_is_rejected_everywhere(tmp_path: Path
         js.success_ids()
     with pytest.raises(ValueError, match="already contains Parquet parts"):
         js.append("j1", {"v": 2})
-    assert not js._format_checked
+    assert not js._store.checked
     assert list(pq_dir.glob("part-*.jsonl")) == []
 
     # (b) Existing JSONL dir rejects ParquetSink success_ids() and flush()
@@ -424,7 +423,7 @@ def test_mixed_parquet_and_jsonl_directory_is_rejected_everywhere(tmp_path: Path
         ps.success_ids()
     with pytest.raises(ValueError, match="already contains JSONL parts"):
         ps.append("p1", {"v": 2})
-    assert not ps._schema_checked
+    assert not ps._store.checked
     assert list(js_dir.glob("part-*.parquet")) == []
 
     # (c) Manually mixed directory raises ValueError in every reader and sink

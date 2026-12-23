@@ -104,11 +104,11 @@ data, not the query:
   IDs into `FileSink`.
 
 Do not mix `ParquetSink` and `JsonlSink` in the same directory (mixing raises `ValueError`).
-Each flush lands its data part and any `__saturate/errors/*.jsonl` chunks together — one batch
-upload on `hf://buckets/...`, one commit on `hf://datasets/...`. Dataset repos are git-backed,
-so several shards flushing concurrently means commit contention, while buckets are object storage
-with no commit path. Rule of thumb: buckets while a multi-shard or high-throughput run is hot,
-dataset repos for single-writer runs and as the final publish target.
+Clean flushes write a single data part (one object upload on `hf://buckets/...`, one commit on
+`hf://datasets/...`); mixed flushes also write one `__saturate/errors/*.jsonl` file. Dataset repos
+are git-backed, so several shards flushing concurrently means commit contention, while buckets are
+object storage with no commit path. Rule of thumb: buckets while a multi-shard or high-throughput
+run is hot, dataset repos for single-writer runs and as the final publish target.
 
 ### Publishing outputs (Buckets vs Datasets)
 
@@ -158,7 +158,8 @@ clean rows directly. Two clean publishing patterns cover most runs:
   `existing_ids(out) - existing_ids(out, retry_errors=True)`). Pass `unresolved_only=False` to
   stream every historical failure attempt, including IDs later healed by `retry_errors=True`.
 - **`ParquetSink` / `JsonlSink` flush triggers:** `flush_every` rows (default 1,000),
-  `flush_bytes` soft estimated payload trigger (default 128 MiB; `None` disables), or
+  `flush_bytes` soft estimated payload trigger (default 128 MiB; `None` disables), buffered
+  encoded errors reaching 16 MiB (so each flush writes at most one error file), or
   `flush_interval_s` (default 10 s local / 60 s remote; `0` disables age-based flushing
   consistently in both `append()` and the writer — use `flush_every=1` for per-row durability).
 

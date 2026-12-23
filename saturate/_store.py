@@ -1,9 +1,9 @@
-"""Zero-pyarrow shared storage, error-sidecar, JSONL reader, and format-dispatch helpers.
+"""Zero-pyarrow shared storage, `_PartStore`, error-sidecar, JSONL reader, and format-dispatch helpers.
 
-Shared by `ParquetSink` and `JsonlSink` via plain concrete functions (no base-class
-inheritance). Imports zero heavy I/O dependencies at module import time (`fsspec` and
-`huggingface_hub` are imported lazily when storage is opened or flushed; `pyarrow` is
-never imported here and is only loaded via `saturate.sink` when Parquet parts exist).
+Shared by `ParquetSink` and `JsonlSink` via composition (`_PartStore`, no inheritance) and
+plain functions. Imports zero heavy I/O dependencies at module import time (`fsspec` and
+`huggingface_hub` are imported lazily when storage is opened; `pyarrow` is never imported
+here and is only loaded via `saturate.sink` when Parquet parts exist).
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import re
-import sys
 import time
 import uuid
 from collections import deque
@@ -30,6 +29,7 @@ from ._protocol import (
     Shard,
     _LegacyLayoutError,
     _SchemaMismatchError,
+    cap_error,
 )
 from .settings import Setting
 
@@ -44,7 +44,7 @@ ERRORS_DIR = f"{SIDECAR_DIR}/errors"
 COMPLETIONS_DIR = f"{SIDECAR_DIR}/completions"
 TELEMETRY_DIR = f"{SIDECAR_DIR}/telemetry"
 
-ERROR_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB actual encoded JSONL bytes per error file
+ERROR_FLUSH_BYTES = 16 * 1024 * 1024  # trigger a flush so each flush writes <= 1 error file (~16 MiB)
 _ERR_META_RE = re.compile(r"-n(?P<count>\d+)-b(?P<nbytes>\d+)\.jsonl$")
 _ERR_TS_RE = re.compile(r"^err-(\d+)-(\d+)-")
 
@@ -77,23 +77,17 @@ class _CorruptJsonlPart(ValueError):
 
 
 @dataclasses.dataclass
-class _ErrorChunk:
-    name: str
-    data: bytes
-    written: bool = False
-
-
-@dataclasses.dataclass
 class _PendingFlush:
-    """Immutable prepared flush with stable filenames so retries (including `_Writer._finish()`)
-    never duplicate successes or regenerate keys."""
+    """Immutable prepared flush with stable filenames (at most one data part and one error file)
+    so retries never duplicate successes or regenerate keys."""
 
     row_count: int
     part_name: str | None
     part_bytes: bytes | None
-    error_chunks: list[_ErrorChunk]
-    label: str
+    err_name: str | None
+    err_bytes: bytes | None
     part_written: bool = False
+    err_written: bool = False
 
 
 def _coerce_flush_settings(
@@ -186,30 +180,13 @@ def _validate_row_args(
     return valid_id, row
 
 
-def _str_bytes(s: str) -> int:
-    """UTF-8 byte length of `s` (O(1) fast path for ASCII and large non-ASCII strings)."""
-    if s.isascii():
-        return len(s)
-    if len(s) <= 65536:
-        return len(s.encode("utf-8", "surrogatepass"))
-    return max(len(s) * 2, sys.getsizeof(s) - 80)
-
-
-def _safe_error_record_bytes(id_: str, err: str) -> int:
-    """Failure-safe byte weight of a capped error record buffered for the JSONL sidecar."""
-    try:
-        return 64 + _str_bytes(id_) + _str_bytes(err)
-    except Exception:
-        return 64
-
-
 def _is_local_fs(fs: Any) -> bool:
     proto = getattr(fs, "protocol", ())  # fsspec: a str or a tuple of aliases — match exactly
     protos = set(proto) if isinstance(proto, (tuple, list)) else {proto}
     return "file" in protos
 
 
-def _open_store_fs(outdir: str | Path, *, create: bool) -> tuple[Any, str, bool, bool]:
+def _open_store_fs(outdir: str | Path, *, create: bool) -> tuple[Any, str, bool]:
     """Open an fsspec filesystem for `outdir`, optionally ensuring HF repos/buckets and dirs."""
     import fsspec
 
@@ -217,17 +194,9 @@ def _open_store_fs(outdir: str | Path, *, create: bool) -> tuple[Any, str, bool,
     proto = getattr(fs, "protocol", ())  # fsspec: a str or a tuple of aliases — match exactly
     protos = set(proto) if isinstance(proto, (tuple, list)) else {proto}
     local = _is_local_fs(fs)
-    hf_fs = False
-    if "hf" in protos:
-        try:
-            from huggingface_hub import HfFileSystem
-
-            hf_fs = isinstance(fs, HfFileSystem)
-        except ImportError:
-            pass
     if create and "hf" in protos and root.startswith(("datasets/", "buckets/")):
         parts = root.split("/")
-        if len(parts) >= 3:
+        if len(parts) >= 3 and "@" not in parts[1] and "@" not in parts[2]:
             repo = f"{parts[1]}/{parts[2]}"
             try:
                 from huggingface_hub import HfApi
@@ -246,7 +215,7 @@ def _open_store_fs(outdir: str | Path, *, create: bool) -> tuple[Any, str, bool,
             fs.makedirs(root, exist_ok=True)
         except Exception:
             pass  # HfFileSystem: directories are implicit beyond the repo itself
-    return fs, root, local, hf_fs
+    return fs, root, local
 
 
 def _open_part_read(fs: Any, path: str, *, local: bool) -> Any:
@@ -427,66 +396,38 @@ def _parse_error_stream_records(raw_file: Any, path: str) -> list[tuple[str, str
     return records
 
 
-def _encode_error_chunks(
-    errors: list[tuple[str, str]],
-    ms: int,
-    seq: int,
-    uid: str,
-    *,
-    max_chunk_bytes: int | None = None,
-) -> list[_ErrorChunk]:
-    """Encode `(id, error)` failures as compact pure-ASCII JSONL chunks capped at
-    `ERROR_CHUNK_BYTES` actual encoded bytes, splitting cleanly between complete lines."""
-    limit = ERROR_CHUNK_BYTES if max_chunk_bytes is None else max_chunk_bytes
-    chunks: list[_ErrorChunk] = []
-    buf = bytearray()
-    count = 0
+def _encode_error_line(id_: str, err: str) -> bytes:
+    """Encode one `(id, error)` record as a compact pure-ASCII JSONL line with trailing LF."""
+    return (json.dumps({"id": id_, "error": err}, separators=(",", ":"), ensure_ascii=True) + "\n").encode(
+        "ascii"
+    )
 
-    def _finish() -> None:
-        nonlocal buf, count
-        if not count:
-            return
-        data = bytes(buf)
-        name = f"err-{ms}-{seq:06d}-{uid}-{len(chunks):04d}-n{count}-b{len(data)}.jsonl"
-        chunks.append(_ErrorChunk(name=name, data=data))
-        buf = bytearray()
-        count = 0
 
-    for rid, err in errors:
-        line = (
-            json.dumps({"id": rid, "error": err}, separators=(",", ":"), ensure_ascii=True) + "\n"
-        ).encode("ascii")
-        if count and len(buf) + len(line) > limit:
-            _finish()
-        buf.extend(line)
-        count += 1
-    _finish()
-    return chunks
+def _encode_error_file(err_lines: list[bytes], ms: int, seq: int, uid: str) -> tuple[str, bytes]:
+    """Assemble pre-encoded error JSONL lines into one error file with count/byte framing."""
+    data = b"".join(err_lines)
+    name = f"err-{ms}-{seq:06d}-{uid}-n{len(err_lines)}-b{len(data)}.jsonl"
+    return name, data
 
 
 def _make_pending_flush(
     row_count: int,
     part_bytes: bytes | None,
     part_suffix: str,
-    errors: list[tuple[str, str]],
+    err_lines: list[bytes],
     ms: int,
     seq: int,
     uid: str,
-    *,
-    max_chunk_bytes: int | None = None,
 ) -> _PendingFlush:
-    """Build an immutable `_PendingFlush` with stable part and error-chunk filenames."""
+    """Build an immutable `_PendingFlush` with stable part and error filenames."""
     part_name = f"part-{ms}-{seq:06d}-{uid}{part_suffix}" if part_bytes is not None else None
-    error_chunks = (
-        _encode_error_chunks(errors, ms, seq, uid, max_chunk_bytes=max_chunk_bytes) if errors else []
-    )
-    label = part_name or (error_chunks[0].name if error_chunks else f"flush-{seq:06d}")
+    err_name, err_bytes = _encode_error_file(err_lines, ms, seq, uid) if err_lines else (None, None)
     return _PendingFlush(
         row_count=row_count,
         part_name=part_name,
         part_bytes=part_bytes,
-        error_chunks=error_chunks,
-        label=label,
+        err_name=err_name,
+        err_bytes=err_bytes,
     )
 
 
@@ -545,8 +486,6 @@ def _parallel_map(
     items: list[_U],
     fn: Callable[[_U], _T],
     workers: int = 16,
-    *,
-    executor_cls: type[ThreadPoolExecutor] = ThreadPoolExecutor,
 ) -> Generator[tuple[_U, _T], None, None]:
     """Yield `(item, fn(item))` in input order with bounded in-flight submissions."""
     if not items:
@@ -558,7 +497,7 @@ def _parallel_map(
     pool_size = min(workers, len(items))
     window = pool_size * 2
     it = iter(items)
-    with executor_cls(pool_size) as ex:
+    with ThreadPoolExecutor(pool_size) as ex:
         pending: deque[tuple[_U, Future[_T]]] = deque()
         for item in itertools.islice(it, window):
             pending.append((item, ex.submit(fn, item)))
@@ -574,35 +513,6 @@ def _parallel_map(
                 fut.cancel()
 
 
-def _hf_target(root: str, hf_fs: bool) -> tuple[str, str, str] | None:
-    """`(kind, repo_id, prefix)` for a real HfFileSystem bucket or dataset root, else None.
-    Explicit `@revision` paths fall back to the generic fsspec writer."""
-    if not hf_fs:
-        return None
-    parts = root.strip("/").split("/")
-    if len(parts) < 3 or parts[0] not in ("buckets", "datasets") or not parts[1] or not parts[2]:
-        return None
-    if "@" in parts[1] or "@" in parts[2]:
-        return None
-    return parts[0], f"{parts[1]}/{parts[2]}", "/".join(parts[3:])
-
-
-def _invalidate_hf_cache(fs: Any, root: str, pending: _PendingFlush) -> None:
-    """Drop cached directory listings for this output's part and error paths via
-    the public fsspec API without clearing unrelated Hub inputs on the shared HfFileSystem."""
-    paths: list[str] = []
-    if pending.part_name is not None:
-        paths.append(f"{root}/{pending.part_name}")
-    for chunk in pending.error_chunks:
-        paths.append(f"{root}/{ERRORS_DIR}/{chunk.name}")
-    for path in paths:
-        try:
-            fs.invalidate_cache(path)
-        except Exception:
-            fs.invalidate_cache()
-            return
-
-
 def _write_all(handle: Any, data: bytes) -> None:
     """Write every byte of `data` to `handle`, looping on partial writes and raising OSError
     if the handle makes no progress or reports an invalid byte count (including None)."""
@@ -616,21 +526,13 @@ def _write_all(handle: Any, data: bytes) -> None:
         written += n
 
 
-def _with_write_retries(
-    fn: Callable[[], _T],
-    label: str,
-    *,
-    attempts: int = 4,
-    on_attempt_failed: Callable[[], None] | None = None,
-) -> _T:
+def _with_write_retries(fn: Callable[[], _T], label: str, *, attempts: int = 4) -> _T:
     """Retry transient write failures with 1s, 2s, 4s... backoff; fail fast on deterministic
     storage errors (ENOSPC, 413, permission denied) and BaseExceptions."""
     for i in range(attempts):
         try:
             return fn()
         except BaseException as e:
-            if on_attempt_failed is not None:
-                on_attempt_failed()
             if not isinstance(e, Exception) or _is_non_retryable_write_error(e) or i + 1 >= attempts:
                 raise
             log.warning(f"write failed, retrying ({i + 1}/{attempts - 1}): {label}: {e}")
@@ -638,17 +540,9 @@ def _with_write_retries(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def _write_file(
-    fs: Any,
-    local: bool,
-    path: str,
-    data: bytes,
-    attempts: int = 4,
-    *,
-    cleanup_remote: bool = True,
-) -> None:
-    """Shared atomic-local / retried-remote write path. Pass `cleanup_remote=False` when
-    overwriting a sticky marker so an ambiguous remote failure cannot delete an earlier one."""
+def _write_file(fs: Any, local: bool, path: str, data: bytes, attempts: int = 4) -> None:
+    """Write one file atomically (local temp + `os.replace`) or via `fsspec` (remote object
+    stores and `HfFileSystem` publish on close and invalidate cache automatically)."""
 
     def _write_once() -> None:
         if local:  # a kill mid-write must not leave a truncated file under its real name
@@ -662,229 +556,209 @@ def _write_file(
             finally:
                 if fs.exists(tmp):
                     fs.rm(tmp)
-        else:  # remote object stores publish a file only when it is closed
-            with fs.open(path, "wb") as f:
-                _write_all(f, data)
+        else:  # remote object stores & HfFileSystem publish a file only when it is closed
+            try:
+                with fs.open(path, "wb") as f:
+                    _write_all(f, data)
+            except BaseException:
+                # Ambiguous remote timeouts may have landed the file server-side before
+                # raising, bypassing fsspec/HfFileSystem's post-upload cache invalidation.
+                try:
+                    fs.invalidate_cache(path)
+                except Exception:
+                    pass
+                raise
 
-    def _cleanup_remote() -> None:
-        try:
-            fs.rm(path)
-        except Exception:
-            pass
-
-    _with_write_retries(
-        _write_once,
-        path,
-        attempts=attempts,
-        on_attempt_failed=_cleanup_remote if (not local and cleanup_remote) else None,
-    )
+    _with_write_retries(_write_once, path, attempts=attempts)
 
 
-def _write_hf_flush(
-    fs: Any,
-    root: str,
-    target: tuple[str, str, str],
-    pending: _PendingFlush,
-    attempts: int = 4,
-    *,
-    invalidate_fn: Callable[[_PendingFlush], None] | None = None,
-) -> None:
-    """Land part + error chunks in one Hub call: `batch_bucket_files` for buckets
-    and `create_commit` for dataset repos (one commit instead of many)."""
-    from huggingface_hub import CommitOperationAdd, HfApi
+class _PartStore:
+    """Shared directory-backed append-only part + error-sidecar store composed by
+    `ParquetSink` and `JsonlSink` (no inheritance)."""
 
-    inv = invalidate_fn if invalidate_fn is not None else (lambda p: _invalidate_hf_cache(fs, root, p))
-    kind, repo_id, prefix = target
-    api = HfApi()
+    def __init__(
+        self,
+        owner: str,
+        outdir: str | Path,
+        part_suffix: str,
+        other_suffix: str,
+        *,
+        flush_every: int | None,
+        flush_bytes: int | None,
+        flush_interval_s: float | None,
+        create: bool,
+        read_workers: int,
+        encode_part: Callable[[list[Any]], bytes],
+        check_existing: Callable[[], None],
+        before_open: Callable[[], None] | None = None,
+    ) -> None:
+        checked_every, checked_bytes, checked_interval = _coerce_flush_settings(
+            owner, flush_every, flush_bytes, flush_interval_s
+        )
+        if before_open is not None:
+            before_open()
+        self.owner = owner
+        self.part_suffix = part_suffix
+        self.other_suffix = other_suffix
+        self.fs, self.root, self.local = _open_store_fs(outdir, create=create)
+        self.flush_every: int = checked_every
+        self.flush_bytes: int | None = checked_bytes
+        self.flush_interval_s: float = (
+            checked_interval
+            if checked_interval is not None
+            else (LOCAL_FLUSH_INTERVAL_S if self.local else REMOTE_FLUSH_INTERVAL_S)
+        )
+        self.read_workers: int = read_workers
+        # periodic telemetry cadence in controller ticks (~2 s each): about a minute locally;
+        # on a remote store every rewrite is a commit, so about five minutes there
+        self.telemetry_every_ticks: int = 30 if self.local else 150
+        self.rows_written: int = 0
+        self.checked: bool = False
+        self._has_written_success: bool = False
+        self._goods: list[Any] = []
+        self._err_lines: list[bytes] = []
+        self._buf_bytes: int = 0
+        self._err_bytes: int = 0
+        self._buf_since: float | None = None
+        self._pending: _PendingFlush | None = None
+        self._seq: int = 0  # per-sink flush counter: sorted(names) == write order on ms collisions
+        self._telemetry_names: dict[int, str] = {}
+        self._encode_part = encode_part
+        self._check_existing = check_existing
 
-    def _repo_key(rel: str) -> str:
-        return f"{prefix}/{rel}" if prefix else rel
+    @property
+    def buffered_count(self) -> int:
+        return len(self._goods) + len(self._err_lines)
 
-    items: list[tuple[str | Path | bytes, str]] = []
-    err_keys: list[str] = []
-    part_keys: list[str] = []
-    if pending.part_name is not None and not pending.part_written:
-        assert pending.part_bytes is not None
-        part_key = _repo_key(pending.part_name)
-        items.append((pending.part_bytes, part_key))
-        part_keys.append(part_key)
-    for chunk in pending.error_chunks:
-        if not chunk.written:
-            err_key = _repo_key(f"{ERRORS_DIR}/{chunk.name}")
-            items.append((chunk.data, err_key))
-            err_keys.append(err_key)
-    delete_keys = [*err_keys, *part_keys]
-
-    if not items:
-        try:
-            inv(pending)
-        except Exception as inv_err:
-            log.warning(f"cache invalidation after acknowledged flush failed (non-fatal): {inv_err}")
-        return
-
-    if kind == "buckets":
-        try:
-            _with_write_retries(
-                lambda: api.batch_bucket_files(repo_id, add=items),
-                f"{root}/{pending.label}",
-                attempts=attempts,
+    def check_not_pending(self) -> None:
+        if self._pending is not None:
+            raise RuntimeError(
+                f"{self.owner} has an unacknowledged failed flush; "
+                "call flush() to retry before appending more rows"
             )
-        except BaseException:
-            # batch_bucket_files is non-transactional: clean up only when the upload did NOT
-            # succeed, and reset acknowledgement flags so a subsequent retry uploads all keys.
-            pending.part_written = False
-            for chunk in pending.error_chunks:
-                chunk.written = False
-            try:
-                api.batch_bucket_files(repo_id, delete=delete_keys)
-            except Exception as cleanup_err:
-                log.warning(f"cleanup of {delete_keys[0]} after failed flush also failed: {cleanup_err}")
-            try:
-                inv(pending)
-            except Exception as inv_err:
-                log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
-            raise
-        # Upload succeeded and is durable: acknowledge first, then invalidate cache best-effort.
-        pending.part_written = pending.part_name is not None
-        for chunk in pending.error_chunks:
-            chunk.written = True
-        try:
-            inv(pending)
-        except Exception as inv_err:
-            log.warning(f"cache invalidation after bucket flush failed (non-fatal): {inv_err}")
-        return
 
-    def _commit_once() -> list[Any]:
-        # fresh CommitOperationAdd objects per attempt: huggingface_hub mutates internal
-        # upload-state fields on them during create_commit()
-        ops = [CommitOperationAdd(path_in_repo=key, path_or_fileobj=payload) for payload, key in items]
-        api.create_commit(
-            repo_id=repo_id,
-            repo_type="dataset",
-            operations=ops,
-            commit_message=f"saturate: flush {pending.label}",
-        )
-        return ops
+    def buffer_success(self, item: Any, est_bytes: int) -> bool:
+        """Buffer one validated success item and return True if a flush is due."""
+        if not self.buffered_count:
+            self._buf_since = time.monotonic()
+        self._goods.append(item)
+        self._buf_bytes += est_bytes
+        return self._flush_due()
 
-    try:
-        ops = _with_write_retries(_commit_once, f"{root}/{pending.label}", attempts=attempts)
-    except BaseException:
-        try:
-            inv(pending)
-        except Exception as inv_err:
-            log.warning(f"cache invalidation after failed flush also failed: {inv_err}")
-        raise
-    # Map `op._should_ignore` back through the original `items` keys (not `op.path_in_repo`,
-    # which huggingface_hub may normalize) because create_commit silently skips gitignored ops.
-    ignored_keys = {
-        key for (_payload, key), op in zip(items, ops, strict=True) if getattr(op, "_should_ignore", False)
-    }
-    if pending.part_name is not None and not pending.part_written:
-        if _repo_key(pending.part_name) not in ignored_keys:
-            pending.part_written = True
-    for chunk in pending.error_chunks:
-        if not chunk.written:
-            if _repo_key(f"{ERRORS_DIR}/{chunk.name}") not in ignored_keys:
-                chunk.written = True
-    try:
-        inv(pending)
-    except Exception as inv_err:
-        log.warning(f"cache invalidation after dataset flush failed (non-fatal): {inv_err}")
-    ignored_authoritative = [k for k in (*part_keys, *err_keys) if k in ignored_keys]
-    if ignored_authoritative:
-        raise RuntimeError(
-            f"dataset repo {repo_id!r} ignored authoritative saturate output file(s) via "
-            f".gitignore: {ignored_authoritative}; update .gitignore or write to a fresh repo/bucket"
+    def buffer_error(self, id_: str, error: str) -> bool:
+        """Validate and encode one capped error record and return True if a flush is due."""
+        self.check_not_pending()
+        valid_id = _validate_id(id_, sink_name=self.owner)
+        if not isinstance(error, str):
+            raise TypeError(f"{self.owner}: error must be str, got {type(error).__name__}")
+        line = _encode_error_line(valid_id, cap_error(error))
+        if not self.buffered_count:
+            self._buf_since = time.monotonic()
+        self._err_lines.append(line)
+        line_bytes = len(line)
+        if self.flush_bytes is not None:
+            self._buf_bytes += line_bytes
+        self._err_bytes += line_bytes
+        return self._flush_due()
+
+    def error_ids(self) -> set[str]:
+        return _scan_error_ids(self.fs, self.root, read_workers=self.read_workers, sink_name=self.owner)
+
+    def buffered_since(self) -> float | None:
+        """Monotonic time of the oldest buffered row, or None when the buffer is empty."""
+        return self._buf_since
+
+    def _flush_due(self) -> bool:
+        if self._err_bytes >= ERROR_FLUSH_BYTES:
+            return True
+        return _flush_due(
+            self.buffered_count,
+            self._buf_bytes,
+            self._buf_since,
+            flush_every=self.flush_every,
+            flush_bytes=self.flush_bytes,
+            flush_interval_s=self.flush_interval_s,
+            clock=time.monotonic,
         )
 
+    def _prepare_flush(self) -> _PendingFlush:
+        ms = int(time.time() * 1000)
+        seq = self._seq
+        self._seq += 1
+        uid = uuid.uuid4().hex[:8]
+        part_bytes = self._encode_part(self._goods) if self._goods else None
+        return _make_pending_flush(
+            self.buffered_count, part_bytes, self.part_suffix, self._err_lines, ms, seq, uid
+        )
 
-def _write_pending(
-    fs: Any,
-    root: str,
-    hf_fs: bool,
-    pending: _PendingFlush,
-    *,
-    write_fn: Callable[[str, bytes], None],
-    target: tuple[str, str, str] | None,
-    invalidate_fn: Callable[[_PendingFlush], None] | None = None,
-) -> None:
-    """Publish all remaining components of `pending` under their stable keys."""
-    if target is not None:
-        _write_hf_flush(fs, root, target, pending, invalidate_fn=invalidate_fn)
-        return
-    inv = invalidate_fn if invalidate_fn is not None else (lambda p: _invalidate_hf_cache(fs, root, p))
-    try:
+    def write(self, path: str, data: bytes, attempts: int = 4) -> None:
+        _write_file(self.fs, self.local, path, data, attempts=attempts)
+
+    def flush(self) -> None:
+        if self._pending is None and not self.buffered_count:
+            return
+        if not self.checked:
+            self._check_existing()
+            self.checked = True
+        if self._pending is None:
+            self._pending = self._prepare_flush()
+        pending = self._pending
+        if pending.part_name is not None and not self._has_written_success:
+            try:
+                _check_no_other_format(self.fs, self.root, self.other_suffix, self.owner)
+            except FileNotFoundError:
+                pass
         if pending.part_name is not None and not pending.part_written:
             assert pending.part_bytes is not None
-            write_fn(f"{root}/{pending.part_name}", pending.part_bytes)
+            self.write(f"{self.root}/{pending.part_name}", pending.part_bytes)
             pending.part_written = True
-        if any(not chunk.written for chunk in pending.error_chunks):
-            fs.makedirs(f"{root}/{ERRORS_DIR}", exist_ok=True)
-            for chunk in pending.error_chunks:
-                if not chunk.written:
-                    # Error files are authoritative: never downgrade write failures to warnings.
-                    write_fn(f"{root}/{ERRORS_DIR}/{chunk.name}", chunk.data)
-                    chunk.written = True
-    finally:
-        if hf_fs:
-            try:
-                inv(pending)
-            except Exception as inv_err:
-                log.warning(f"cache invalidation after flush failed (non-fatal): {inv_err}")
+        if pending.err_name is not None and not pending.err_written:
+            assert pending.err_bytes is not None
+            self.fs.makedirs(f"{self.root}/{ERRORS_DIR}", exist_ok=True)
+            self.write(f"{self.root}/{ERRORS_DIR}/{pending.err_name}", pending.err_bytes)
+            pending.err_written = True
+        if pending.part_name is not None:
+            self._has_written_success = True
+        self.rows_written += pending.row_count
+        self._goods.clear()
+        self._err_lines.clear()
+        self._buf_bytes = 0
+        self._err_bytes = 0
+        self._buf_since = None
+        self._pending = None
 
+    def begin_run(self, shard: Shard) -> None:
+        """Refuse reuse while unpublished buffered/pending rows remain, and start fresh telemetry."""
+        if self._pending is not None or self.buffered_count:
+            raise RuntimeError(
+                f"cannot start a new run on a {self.owner} with unpublished buffered or pending rows "
+                "from an earlier failed flush — call sink.flush() to resolve them, or use a fresh "
+                f"{self.owner}"
+            )
+        self._telemetry_names.pop(shard[0], None)
 
-def _begin_run(
-    sink_name: str,
-    shard: Shard,
-    pending: _PendingFlush | None,
-    buf: list[Any],
-    telemetry_names: dict[int, str],
-) -> None:
-    """Refuse reuse while unpublished buffered/pending rows remain, and start fresh telemetry."""
-    if pending is not None or buf:
-        raise RuntimeError(
-            f"cannot start a new run on a {sink_name} with unpublished buffered or pending rows "
-            f"from an earlier failed flush — call sink.flush() to resolve them, or use a fresh {sink_name}"
-        )
-    telemetry_names.pop(shard[0], None)
+    def write_marker(self, shard: Shard) -> None:
+        self.fs.makedirs(f"{self.root}/{COMPLETIONS_DIR}", exist_ok=True)
+        self.write(f"{self.root}/{COMPLETIONS_DIR}/shard-{shard[0]}.done", b"done")
+        self._telemetry_names.pop(shard[0], None)  # the marker ends a run: the next one gets a new file
 
+    def write_stats(self, shard: Shard, stats_json: str) -> None:
+        """Console-facing run summary beside the marker (CONTRACT §5)."""
+        payload = json.loads(stats_json)
+        payload["rank"], payload["world"] = shard[0], shard[1]
+        self.fs.makedirs(f"{self.root}/{COMPLETIONS_DIR}", exist_ok=True)
+        with self.fs.open(f"{self.root}/{COMPLETIONS_DIR}/stats-{shard[0]}.json", "wb") as f:
+            f.write(json.dumps(payload).encode())
 
-def _write_marker(
-    fs: Any,
-    root: str,
-    shard: Shard,
-    telemetry_names: dict[int, str],
-    write_file_fn: Callable[..., None],
-) -> None:
-    fs.makedirs(f"{root}/{COMPLETIONS_DIR}", exist_ok=True)
-    write_file_fn(
-        f"{root}/{COMPLETIONS_DIR}/shard-{shard[0]}.done",
-        b"done",
-        cleanup_remote=False,
-    )
-    telemetry_names.pop(shard[0], None)  # the marker ends a run: the next one gets a new file
-
-
-def _write_stats(fs: Any, root: str, shard: Shard, stats_json: str) -> None:
-    """Console-facing run summary beside the marker (CONTRACT §5)."""
-    payload = json.loads(stats_json)
-    payload["rank"], payload["world"] = shard[0], shard[1]
-    fs.makedirs(f"{root}/{COMPLETIONS_DIR}", exist_ok=True)
-    with fs.open(f"{root}/{COMPLETIONS_DIR}/stats-{shard[0]}.json", "wb") as f:
-        f.write(json.dumps(payload).encode())
-
-
-def _write_telemetry(
-    fs: Any, root: str, shard: Shard, lines: list[str], telemetry_names: dict[int, str]
-) -> None:
-    """One telemetry file per run and shard; whole-file rewrite on every call."""
-    name = telemetry_names.get(shard[0])
-    if name is None:
-        name = f"telemetry-shard{shard[0]}-{int(time.time())}-{uuid.uuid4().hex[:6]}.jsonl"
-        telemetry_names[shard[0]] = name
-        fs.makedirs(f"{root}/{TELEMETRY_DIR}", exist_ok=True)
-    with fs.open(f"{root}/{TELEMETRY_DIR}/{name}", "wb") as f:
-        f.write("\n".join(lines).encode())
+    def write_telemetry(self, shard: Shard, lines: list[str]) -> None:
+        """One telemetry file per run and shard; whole-file rewrite on every call."""
+        name = self._telemetry_names.get(shard[0])
+        if name is None:
+            name = f"telemetry-shard{shard[0]}-{int(time.time())}-{uuid.uuid4().hex[:6]}.jsonl"
+            self._telemetry_names[shard[0]] = name
+            self.fs.makedirs(f"{self.root}/{TELEMETRY_DIR}", exist_ok=True)
+        with self.fs.open(f"{self.root}/{TELEMETRY_DIR}/{name}", "wb") as f:
+            f.write("\n".join(lines).encode())
 
 
 def _scan_part_ids(
@@ -897,28 +771,26 @@ def _scan_part_ids(
     log_prefix: str = "resume",
     sink_name: str | None = None,
     open_fn: Callable[[str], Any] | None = None,
-    pmap: Callable[..., Generator[tuple[str, Any], None, None]] | None = None,
-    read_fn: Callable[..., Any] | None = None,
+    fatal_errors: tuple[type[BaseException], ...] = (),
 ) -> set[str]:
     """Read and union ID sets from `parts` in parallel, skipping corrupt files and propagating
     operational I/O failures. Logs an info hint when `sink_name` is set and `len(parts) > 1000`."""
-    resolved_pmap = _parallel_map if pmap is None else pmap
-    resolved_read = _read_file_with_retry if read_fn is None else read_fn
     if sink_name is not None and len(parts) > 1000:
         log.info(
             f"{log_prefix}: reading {len(parts)} part files "
             f"(fewer, larger parts: a larger flush_every, flush_bytes, or flush_interval_s on {sink_name})"
         )
     done: set[str] = set()
-    for _path, part_ids in resolved_pmap(
+    for _path, part_ids in _parallel_map(
         parts,
-        lambda p: resolved_read(
+        lambda p: _read_file_with_retry(
             fs,
             p,
             lambda f, _p=p: reader(f, _p),
             corrupt_errors,
             log_prefix=log_prefix,
             open_fn=open_fn,
+            fatal_errors=fatal_errors,
         ),
         workers=read_workers,
     ):
@@ -933,7 +805,6 @@ def _scan_error_ids(
     *,
     read_workers: int = 16,
     sink_name: str = "ParquetSink",
-    pmap: Callable[..., Generator[tuple[str, Any], None, None]] = _parallel_map,
 ) -> set[str]:
     error_files = _list_error_files(fs, root)
     if len(error_files) > 1000:
@@ -942,7 +813,7 @@ def _scan_error_ids(
             f"(fewer, larger flushes: raise flush_every, flush_bytes, or flush_interval_s on {sink_name})"
         )
     failed: set[str] = set()
-    for _path, err_ids in pmap(
+    for _path, err_ids in _parallel_map(
         error_files,
         lambda p: _read_file_with_retry(
             fs,
@@ -1097,15 +968,9 @@ def _read_error_records(
     succeeded: set[str] | None,
     *,
     unresolved_only: bool,
-    parallel_map: Callable[
-        [list[str], Callable[[str], list[tuple[str, str]] | None]],
-        Iterator[tuple[str, list[tuple[str, str]] | None]],
-    ]
-    | None = None,
 ) -> Iterator[tuple[str, str]]:
     """Stream historical error records (`unresolved_only=False`) or yield the latest unresolved
     error per ID not in `succeeded` (`unresolved_only=True`)."""
-    pmap = _parallel_map if parallel_map is None else parallel_map
 
     def _load_err(path: str) -> list[tuple[str, str]] | None:
         return _read_file_with_retry(
@@ -1117,14 +982,14 @@ def _read_error_records(
         )
 
     if not unresolved_only:
-        for _path, recs in pmap(error_files, _load_err):
+        for _path, recs in _parallel_map(error_files, _load_err):
             if recs is not None:
                 yield from recs
         return
 
     done_set = succeeded or set()
     latest: dict[str, str] = {}
-    for _path, recs in pmap(error_files, _load_err):
+    for _path, recs in _parallel_map(error_files, _load_err):
         if recs is not None:
             for id_, err in recs:
                 latest[id_] = err

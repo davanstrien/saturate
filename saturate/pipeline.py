@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import math
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
@@ -426,7 +427,7 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
         run.publish(Done(id_, out_row, _snapshot_buffers(out), None, usage, reasons))
     except asyncio.CancelledError:
-        if not run.scope.cancel_called:  # unexpected independent row cancel (e.g. custom send())
+        if not run.scope.cancel_called and anyio.current_effective_deadline() != -math.inf:
             run.backlog.release()
             run.fail(RuntimeError(f"row {id_!r} was cancelled independently of the run"))
         raise

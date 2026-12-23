@@ -46,7 +46,7 @@ initial/first-success flush validation, and unified directory reads. There are *
 out/
 ├── part-{ms}-{seq}-{uuid8}.parquet              # OR part-{ms}-{seq}-{uuid8}.jsonl (never mixed)
 └── __saturate/
-    ├── errors/err-{ms}-{seq}-{uuid8}-{chunk}-n{n}-b{b}.jsonl  # authoritative failure records
+    ├── errors/err-{ms}-{seq}-{uuid8}-n{n}-b{b}.jsonl          # authoritative failure records
     ├── completions/shard-{rank}.done            # advisory completion marker per shard
     ├── completions/stats-{rank}.json            # exact run summary (Stats + rank/world)
     └── telemetry/telemetry-shard{rank}-….jsonl  # per-tick controller trajectory
@@ -59,14 +59,20 @@ out/
 - **Authoritative error sidecars:** `__saturate/errors/err-*.jsonl` holds uncompressed pure-ASCII
   JSONL (`{"id": ..., "error": ...}\n`, compact separators, `ensure_ascii=True`, mandatory
   trailing `\n`). Clean flushes write zero error files. Individual diagnostics are capped at
-  8 KiB UTF-8 (`... [truncated]`; IDs are never truncated), oversized error flushes split between
-  complete lines at ~16 MiB actual encoded bytes, and `-n{count}-b{bytes}` enables truncation
-  detection on non-atomic stores. Error writes are authoritative (never downgraded to warnings).
+  8 KiB UTF-8 (`... [truncated]`; IDs are never truncated), buffered errors trigger a flush once
+  they reach ~16 MiB so each flush writes at most one data part and one error file, and
+  `-n{count}-b{bytes}` enables truncation detection on non-atomic stores. Error writes are
+  authoritative (never downgraded to warnings).
 - **Publication by store:** locally, data parts and error files write to hidden temp files and
   commit with `os.replace` (process-crash atomic; `saturate` does not issue `fsync` for sudden
-  host power loss). On `hf://datasets/...`, data part + error chunks land in one commit;
-  on `hf://buckets/...`, they upload in one `batch_bucket_files` call (with best-effort deletion
-  on failure). Explicit `@revision` HF paths fall back to independent fsspec writes.
+  host power loss). Remote stores (`hf://buckets/...`, `hf://datasets/...`, `s3://...`, including
+  explicit `@revision` paths) write each file independently through `fsspec` (`HfFileSystem`
+  publishes on close and invalidates cache automatically): clean flushes write one part file (one
+  commit on `hf://datasets/...`); mixed flushes write one data part and one disjoint error file,
+  so a crash mid-flush leaves already-landed successes durable and safely retries any unlanded rows
+  on resume without duplicating successes. Pre-existing HF dataset repos with `.gitignore` rules
+  matching `part-*` or `__saturate/` are not supported (repos auto-created by `saturate` have no
+  `.gitignore`).
 - **Legacy pre-0.5 layouts rejected loudly:** pre-0.5 `_manifest/` directories and Parquet parts
   containing an inline `error` column raise `ValueError` on resume, initial flush validation,
   `read_output()`, `read_errors()` (with default `unresolved_only=True`, or when no sidecars
@@ -160,10 +166,11 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
   mixed Parquet+JSONL directories, and exhausted operational I/O failures raise. Logs at INFO past
   1,000 parts or 1,000 error files.
 - **Flush triggers (`ParquetSink` and `JsonlSink`):** `flush_every` rows (default 1,000),
-  `flush_bytes` soft estimated payload trigger (default 128 MiB; `None` disables), or
-  `flush_interval_s` (default 10 s local / 60 s remote; `0` disables age-based flushing — use
-  `flush_every=1` for per-row durability). Breaker pause/recovery and cancellation rules live in
-  [docs/pipeline.md](docs/pipeline.md).
+  `flush_bytes` soft estimated payload trigger (default 128 MiB; `None` disables), buffered
+  encoded error bytes reaching 16 MiB (even when `flush_bytes=None`, keeping each flush to at most
+  one error file), or `flush_interval_s` (default 10 s local / 60 s remote; `0` disables
+  age-based flushing — use `flush_every=1` for per-row durability). Breaker pause/recovery and
+  cancellation rules live in [docs/pipeline.md](docs/pipeline.md).
 
 ## 4. Failure, acceptance, and healing semantics
 
@@ -203,9 +210,9 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
 
 ## 5. Durability, completion markers, and stats
 
-- **Idempotent pending-flush retry:** if a flush fails partway through publishing a part and/or
-  error chunks, `ParquetSink` and `JsonlSink` retain the prepared `_PendingFlush` under the same
-  stable filenames so retrying `flush()` converges idempotently without duplicating successes.
+- **Idempotent pending-flush retry:** if a flush fails partway through publishing its data part
+  and/or error file, `ParquetSink` and `JsonlSink` retain the prepared `_PendingFlush` under the
+  same stable filenames so retrying `flush()` converges idempotently without duplicating successes.
   Calling `append()` or `append_error()` while a failed flush is still unacknowledged raises
   `RuntimeError` (no append-behind-pending).
 - **Row accounting & completion markers:** before writing the marker, normal completion verifies

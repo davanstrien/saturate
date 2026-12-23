@@ -85,7 +85,7 @@ scanning error files and retries error-only IDs. A later success heals a prior e
 | `pipeline.py` | `through()` and `ResponseParser`: pure streaming rows in → `Done` results out ([pipeline.md](pipeline.md)) |
 | `writer.py` | `drain()`: single-threaded writer owning `append`/`append_error`/`flush`, `RowRejected`, and Option A `fail_fast` |
 | `_protocol.py` | zero-dependency `Resumable`, `Sink`, `ErrorSink`, `SinkHooks`, `sink_hooks()`, `RowRejected`, `cap_error()` |
-| `_store.py` | shared zero-`pyarrow` storage helpers: fsspec/HF publication, `__saturate/errors/*.jsonl`, `read_output`, `read_errors`, `read_existing_ids`, completion markers, telemetry |
+| `_store.py` | shared zero-`pyarrow` storage helpers and `_PartStore` (composed by `ParquetSink`/`JsonlSink`): uniform fsspec publication, `__saturate/errors/*.jsonl`, `read_output`, `read_errors`, `read_existing_ids`, completion markers, telemetry |
 | `source.py` | `stream` (lazy normalize, content-hash IDs), `skip_done` (anti-join + dedup), `shard_of` / `shard_select`, `prepare_ahead` |
 | `sources.py` | typed `Rows` wrapper (`.arrow_schema`, `.schema_with()`, `Rows.from_iterable()`, pushdown): `dataset_rows` (`[hf]`), `parquet_rows` (zero `datasets` dep), `bucket_rows` |
 | `sink.py` | lazy-imported `ParquetSink` (fixed-schema `part-*.parquet` + `__saturate/errors/*.jsonl`, remote `cache_type="none"` resume) and `ArrowSchemaLike` |

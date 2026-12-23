@@ -1,47 +1,25 @@
 """JsonlSink: append-only strict UTF-8 JSONL parts (`part-*.jsonl`) + shared `__saturate/errors/*.jsonl`.
 
 Zero `pyarrow` and zero `datasets` dependencies: suitable for irregular or varying nested JSON
-outputs where a fixed Parquet schema is not desired. Uses the same sidecar layout, atomic local /
-batched HF publication, idempotent pending-flush retry, and error-healing semantics as
-`ParquetSink` via plain concrete shared helpers in `saturate._store`.
+outputs where a fixed Parquet schema is not desired. Composed over `_PartStore` in `saturate._store`.
 """
 
 from __future__ import annotations
 
 import json
-import time
-import uuid
 from pathlib import Path
 from typing import Any
 
-from ._protocol import RowRejected, Shard, cap_error
+from ._protocol import RowRejected, Shard
 from ._store import (
     _RETRY_HINT_SIDECAR,
     DEFAULT_FLUSH_BYTES,
-    ERROR_CHUNK_BYTES,
-    LOCAL_FLUSH_INTERVAL_S,
-    REMOTE_FLUSH_INTERVAL_S,
-    _begin_run,
     _check_no_legacy_layout,
     _check_no_other_format,
-    _coerce_flush_settings,
-    _flush_due,
-    _hf_target,
-    _invalidate_hf_cache,
     _list_jsonl_parts,
-    _make_pending_flush,
-    _open_store_fs,
-    _PendingFlush,
-    _safe_error_record_bytes,
-    _scan_error_ids,
+    _PartStore,
     _scan_jsonl_success_ids,
-    _validate_id,
     _validate_row_args,
-    _write_file,
-    _write_marker,
-    _write_pending,
-    _write_stats,
-    _write_telemetry,
 )
 
 
@@ -84,69 +62,81 @@ class JsonlSink:
     ) -> None:
         """`create=False` opens an existing output without creating a repo, bucket, or directory
         upfront; a missing output reads as empty (`success_ids()` / `error_ids()`)."""
-        checked_every, checked_bytes, checked_interval = _coerce_flush_settings(
-            "JsonlSink", flush_every, flush_bytes, flush_interval_s
+        self._store = _PartStore(
+            "JsonlSink",
+            outdir,
+            ".jsonl",
+            ".parquet",
+            flush_every=flush_every,
+            flush_bytes=flush_bytes,
+            flush_interval_s=flush_interval_s,
+            create=create,
+            read_workers=read_workers,
+            encode_part=b"".join,
+            check_existing=self._check_existing_format,
         )
-        self.fs, self.root, self._local, self._hf_fs = _open_store_fs(outdir, create=create)
-        self.flush_every: int = checked_every
-        self.flush_bytes: int | None = checked_bytes
-        self.flush_interval_s: float = (
-            checked_interval
-            if checked_interval is not None
-            else (LOCAL_FLUSH_INTERVAL_S if self._local else REMOTE_FLUSH_INTERVAL_S)
-        )
-        self.read_workers: int = read_workers
-        self._format_checked: bool = False
-        self._has_written_success: bool = False
-        self._buf: list[bytes | tuple[str, str]] = []
-        self._buf_bytes: int = 0
-        self._buf_since: float | None = None
-        self._pending: _PendingFlush | None = None
-        self._seq: int = 0
-        self._telemetry_names: dict[int, str] = {}
-        self.telemetry_every_ticks: int = 30 if self._local else 150
-        self.rows_written: int = 0
+
+    @property
+    def fs(self) -> Any:
+        return self._store.fs
+
+    @property
+    def root(self) -> str:
+        return self._store.root
+
+    @property
+    def flush_every(self) -> int:
+        return self._store.flush_every
+
+    @property
+    def flush_bytes(self) -> int | None:
+        return self._store.flush_bytes
+
+    @property
+    def flush_interval_s(self) -> float:
+        return self._store.flush_interval_s
+
+    @property
+    def read_workers(self) -> int:
+        return self._store.read_workers
+
+    @property
+    def telemetry_every_ticks(self) -> int:
+        return self._store.telemetry_every_ticks
+
+    @property
+    def rows_written(self) -> int:
+        return self._store.rows_written
 
     def success_ids(self) -> set[str]:
         """Scan `part-*.jsonl` ONLY (validating `_manifest/` and mixed `.parquet`).
         Corrupt parts are warned and skipped; mixed Parquet+JSONL dirs, legacy `_manifest/`
         dirs, and exhausted operational I/O failures raise."""
-        self._format_checked = False
+        self._store.checked = False
         done = _scan_jsonl_success_ids(
-            self.fs,
-            self.root,
-            read_workers=self.read_workers,
+            self._store.fs,
+            self._store.root,
+            read_workers=self._store.read_workers,
         )
-        self._format_checked = True
+        self._store.checked = True
         return done
 
     def error_ids(self) -> set[str]:
         """Scan `__saturate/errors/err-*.jsonl` directly and return all recorded failure IDs."""
-        return _scan_error_ids(
-            self.fs,
-            self.root,
-            read_workers=self.read_workers,
-            sink_name="JsonlSink",
-        )
+        return self._store.error_ids()
 
     def _check_existing_format(self) -> None:
         """Verify once before the first write that `self.root` has no legacy `_manifest/` or
         `part-*.parquet` files when `success_ids()` was not called first."""
         try:
-            _list_jsonl_parts(self.fs, self.root)
+            _list_jsonl_parts(self._store.fs, self._store.root)
         except FileNotFoundError:
-            self._format_checked = True
             return
-        _check_no_legacy_layout(self.fs, self.root)
-        _check_no_other_format(self.fs, self.root, ".parquet", "JsonlSink")
-        self._format_checked = True
+        _check_no_legacy_layout(self._store.fs, self._store.root)
+        _check_no_other_format(self._store.fs, self._store.root, ".parquet", "JsonlSink")
 
     def append(self, id: str, row: dict[str, Any], /) -> None:
-        if self._pending is not None:
-            raise RuntimeError(
-                "JsonlSink has an unacknowledged failed flush; "
-                "call flush() to retry before appending more rows"
-            )
+        self._store.check_not_pending()
         try:
             valid_id, valid_row = _validate_row_args(id, row, sink_name="JsonlSink")
             _check_json_keys(valid_row)
@@ -157,134 +147,33 @@ class JsonlSink:
         except (ValueError, TypeError, RecursionError) as e:
             msg = str(e)
             raise RowRejected(msg if msg.startswith("JsonlSink:") else f"JsonlSink: {msg}") from e
-        est = len(line) if self.flush_bytes is not None else 0
-        if not self._buf:
-            self._buf_since = time.monotonic()
-        self._buf.append(line)
-        self._buf_bytes += est
-        if self._flush_due():
+        est = len(line) if self._store.flush_bytes is not None else 0
+        if self._store.buffer_success(line, est):
             self.flush()
 
     def append_error(self, id: str, error: str, /) -> None:
-        if self._pending is not None:
-            raise RuntimeError(
-                "JsonlSink has an unacknowledged failed flush; "
-                "call flush() to retry before appending more rows"
-            )
-        valid_id = _validate_id(id, sink_name="JsonlSink")
-        if not isinstance(error, str):
-            raise TypeError(f"JsonlSink: error must be str, got {type(error).__name__}")
-        capped = cap_error(error)
-        est = _safe_error_record_bytes(valid_id, capped) if self.flush_bytes is not None else 0
-        if not self._buf:
-            self._buf_since = time.monotonic()
-        self._buf.append((valid_id, capped))
-        self._buf_bytes += est
-        if self._flush_due():
+        if self._store.buffer_error(id, error):
             self.flush()
 
     def buffered_since(self) -> float | None:
-        """Monotonic time of the oldest buffered row, or None when the buffer is empty."""
-        return self._buf_since
-
-    def _flush_due(self) -> bool:
-        return _flush_due(
-            len(self._buf),
-            self._buf_bytes,
-            self._buf_since,
-            flush_every=self.flush_every,
-            flush_bytes=self.flush_bytes,
-            flush_interval_s=self.flush_interval_s,
-            clock=time.monotonic,
-        )
+        return self._store.buffered_since()
 
     def flush(self) -> None:
-        if self._pending is None and not self._buf:
-            return
-        if not self._format_checked:
-            self._check_existing_format()
-        if self._pending is None:
-            self._pending = self._prepare_flush()
-        if self._pending.part_name is not None and not self._has_written_success:
-            try:
-                _check_no_other_format(self.fs, self.root, ".parquet", "JsonlSink")
-            except FileNotFoundError:
-                pass
-        self._write_pending(self._pending)
-        self._commit_pending()
+        self._store.flush()
 
     def close(self) -> None:
         """Flush any remaining buffered rows."""
         self.flush()
 
-    def _prepare_flush(self) -> _PendingFlush:
-        good_lines: list[bytes] = []
-        errors: list[tuple[str, str]] = []
-        for item in self._buf:
-            if isinstance(item, bytes):
-                good_lines.append(item)
-            else:
-                errors.append(item)
-
-        ms = int(time.time() * 1000)
-        seq = self._seq
-        self._seq += 1
-        uid = uuid.uuid4().hex[:8]
-        part_bytes = b"".join(good_lines) if good_lines else None
-        return _make_pending_flush(
-            len(self._buf),
-            part_bytes,
-            ".jsonl",
-            errors,
-            ms,
-            seq,
-            uid,
-            max_chunk_bytes=ERROR_CHUNK_BYTES,
-        )
-
-    def _commit_pending(self) -> None:
-        pending = self._pending
-        assert pending is not None
-        if pending.part_name is not None:
-            self._has_written_success = True
-        self.rows_written += pending.row_count
-        self._buf.clear()
-        self._buf_bytes = 0
-        self._buf_since = None
-        self._pending = None
-
-    def _hf_target(self) -> tuple[str, str, str] | None:
-        return _hf_target(self.root, self._hf_fs)
-
-    def _invalidate_hf_cache(self, pending: _PendingFlush) -> None:
-        _invalidate_hf_cache(self.fs, self.root, pending)
-
-    def _write_pending(self, pending: _PendingFlush) -> None:
-        _write_pending(
-            self.fs,
-            self.root,
-            self._hf_fs,
-            pending,
-            write_fn=self._write,
-            target=self._hf_target(),
-            invalidate_fn=self._invalidate_hf_cache,
-        )
-
-    def _write(self, path: str, data: bytes, attempts: int = 4) -> None:
-        self._write_file(path, data, attempts=attempts, cleanup_remote=True)
-
-    def _write_file(self, path: str, data: bytes, attempts: int = 4, *, cleanup_remote: bool = True) -> None:
-        _write_file(self.fs, self._local, path, data, attempts=attempts, cleanup_remote=cleanup_remote)
-
     def begin_run(self, shard: Shard) -> None:
         """Start a new run on `shard`, refusing reuse while unpublished rows remain."""
-        _begin_run("JsonlSink", shard, self._pending, self._buf, self._telemetry_names)
+        self._store.begin_run(shard)
 
     def write_marker(self, shard: Shard) -> None:
-        _write_marker(self.fs, self.root, shard, self._telemetry_names, self._write_file)
+        self._store.write_marker(shard)
 
     def write_stats(self, shard: Shard, stats_json: str) -> None:
-        _write_stats(self.fs, self.root, shard, stats_json)
+        self._store.write_stats(shard, stats_json)
 
     def write_telemetry(self, shard: Shard, lines: list[str]) -> None:
-        _write_telemetry(self.fs, self.root, shard, lines, self._telemetry_names)
+        self._store.write_telemetry(shard, lines)

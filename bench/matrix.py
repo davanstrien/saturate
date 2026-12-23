@@ -29,7 +29,9 @@ import tempfile
 import time
 import zlib
 
-from saturate import Auto, Fixed, pump
+import pyarrow as pa
+
+from saturate import Auto, Fixed, ParquetSink, pump
 
 WORDS = (
     "archive ledger river harbour engine signal library county parish volume letter map "
@@ -132,7 +134,12 @@ def one_run(args, label: str, window, rep: int) -> dict:
         make_to_request(args),
         make_parse(args),
         endpoint=args.endpoint,
-        output=out_dir,
+        output=ParquetSink(
+            out_dir,
+            schema=pa.schema([("id", pa.string()), ("dim", pa.int64())])
+            if args.kind == "embeddings"
+            else pa.schema([("id", pa.string()), ("out_tokens", pa.int64())]),
+        ),
         window=window,
         route=route,
         prepare_workers=args.prepare_workers,

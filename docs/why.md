@@ -29,16 +29,16 @@ The short version of every comparison below:
 | Curator / cookbook script / lm-deluge (§4) | built for published API quotas; against self-hosted engines they fall back to guessed static caps | commercial APIs with real rate-limit headers |
 | Ray Data LLM / Daft (§5) | scale their own worker pools, don't observe the endpoint | heterogeneous CPU+GPU stages, multi-replica clusters |
 | NVIDIA DataDesigner (§6) | adapts, but only *down* from a user cap on 429s — a signal self-hosted engines never send | hosted APIs that actually 429 |
-| llm-d / k8s inference gateways (§7) | same gauges, different layer — platform-scale Go/k8s infrastructure | many tenants, many pods, a cluster you already run |
+| llm-d / k8s inference gateways (§7) | platform-scale Go/k8s cluster routing vs single-client adaptive loop | many tenants, many pods, a cluster you already run |
 | just picking a number (§8) | the right number moves (32↔257 on one GPU), OOMs when too high, idles when too low | fully measured, never-changing single workload |
-| JSONL or a database (§9) | parquet+manifest gives typed arrays, exact resume, any-reader output | a few thousand rows: JSONL is fine |
+| JSONL or a database (§9) | fixed-schema Parquet gives typed arrays, exact direct resume, any-reader output; `JsonlSink` & custom `Sink` cover schemaless/DB cases | exploratory JSON or existing DB (built in / 3-method `Sink`) |
 | a pipeline/DAG framework (§10) | rows, not nodes, are the recompute unit for billed LLM calls | genuine DAGs: heterogeneous stages, fan-in, branches |
 
 The narrow, defensible version of the novelty claim:
 
 > saturate is the only standalone client whose controller *discovers* endpoint capacity from
-> delivered throughput plus server gauges. Other adaptive clients throttle *down* from a
-> user-supplied cap on rate-limit signals, which self-hosted engines never send.
+> delivered throughput, latency efficiency, and wire occupancy. Other adaptive clients throttle
+> *down* from a user-supplied cap on rate-limit signals, which self-hosted engines never send.
 
 (The unqualified "nobody adapts" claim is false — see §6 for the alternative that does.)
 
@@ -294,7 +294,7 @@ framework adapts at runtime" is retired.
 
 What survives is a precise and, I think, sufficient distinction: **their controller throttles
 down from a static cap on rate-limit responses; ours discovers capacity from delivered
-throughput and server gauges.**
+throughput, latency efficiency, and wire occupancy.**
 
 The mechanism, read at source:
 
@@ -349,12 +349,11 @@ bool.
 Because they are the right idea at a different layer, in a different language, with a different
 deployment story — and because their existence is evidence *for* this design, not against it.
 
-**They read the same gauges.** The k8s Gateway API Inference Extension model-server protocol
-requires model servers to expose `TotalQueuedRequests`, `TotalRunningRequests` and
-`KVCacheUtilization`, and maps them to the exact per-engine metric names our metrics table
-(`signals.METRICS`) uses — `vllm:num_requests_waiting` / `sglang:num_queue_reqs`, `vllm:num_requests_running` /
-`sglang:num_running_reqs`, `vllm:kv_cache_usage_perc` / `sglang:token_usage`, plus Triton
-TensorRT-LLM and trtllm-serve.
+**How llm-d reads server gauges (and why saturate dropped scraping in 0.5.0).** The k8s Gateway
+API Inference Extension model-server protocol requires model servers to expose
+`TotalQueuedRequests`, `TotalRunningRequests`, and `KVCacheUtilization` (e.g.
+`vllm:num_requests_waiting` / `sglang:num_queue_reqs`, `vllm:kv_cache_usage_perc` /
+`sglang:token_usage`).
 
 > Receipt: https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/main/docs/proposals/003-model-server-protocol/README.md
 > §Metrics Reporting, read in full 2026-07-28.
@@ -362,9 +361,11 @@ TensorRT-LLM and trtllm-serve.
 **State this precisely.** The document is marked *Partially implemented*, it notes the protocol
 "can, by definition, not be as strict" since the pluggable-architecture proposal, and it says
 explicitly that metric **names** need not match — only the metric **types and semantics** MUST
-follow. So: the semantics are contractual, the spellings are not. That is exactly why the metrics
-table matches both prefix spellings and the scrape falls back to blind mode when it finds no
-gauges, rather than assuming names are stable.
+follow. Earlier versions of saturate (0.1–0.4) scraped `/metrics` as a secondary signal with
+dual prefix spellings; in `0.5.0`, saturate dropped `/metrics` scraping and startup engine
+introspection altogether ([decisions.md](decisions.md)) because client-observed throughput,
+p50/p90 latency efficiency, wire occupancy, and backpressure generalize cleanly across every
+engine, proxy, and hosted API without fragile metric tables.
 
 > Receipt: [decisions.md](decisions.md) #6; the live demonstration that
 > spellings drift is https://github.com/sgl-project/sglang/issues/12618 — SGLang users saw
@@ -398,8 +399,8 @@ processor and dispatcher components.
 **Honest counter.** At platform scale — many tenants, many pods, a K8s cluster you already run —
 llm-d and the inference gateways are the right answer and saturate is not competing. saturate is
 for one person with a dataset, an endpoint and a Job. Routing across replicas is genuinely out of
-scope: through a load balancer, per-endpoint gauges are wrong, and the honest behaviour is to
-require a direct endpoint or degrade to blind mode.
+scope: behind a load balancer, `Auto` tunes a single aggregate concurrency window from
+client-observed throughput and backpressure rather than per-replica state.
 
 > Receipt: prior-art deep dive **(internal)**, 2026-07-27, engine-side risk list — "Multi-replica LB:
 > genuinely wrong through an LB".
@@ -481,7 +482,7 @@ earns its place when any of those variables move — which, across a fleet of Jo
 
 ---
 
-## 9. Why parquet plus a manifest, instead of JSONL or a database?
+## 9. Why fixed-schema Parquet (plus JSONL / custom sinks), instead of only JSONL or a database?
 
 **Typed arrays and compression.** Embedding output is 1024-dimensional float arrays; those land
 as typed array columns in parquet with zstd, and are read back without parsing.
@@ -492,7 +493,7 @@ as typed array columns in parquet with zstd, and are read back without parsing.
 **Resume is exact, and proven across process and job boundaries.** Twice:
 
 - Small: cancelled at 20 of 50 durable rows; identical relaunch reported `rows_done_prior: 20,
-  rows_processed: 30, rows_failed: 0`. Verified 5 parts, 5 manifests, 50 records, 50 unique ids,
+  rows_processed: 30, rows_failed: 0`. Verified 5 parts, 50 records, 50 unique ids,
   0 duplicates across two jobs.
   > Receipt: RESULTS.md §A — jobs `6a67c52b` → `6a67c606`.
 - Large, and unplanned: a 5,000-page soak was SIGTERM'd platform-side at 4,450 durable rows.
@@ -506,47 +507,49 @@ its own window (80/80/72/32; settled values, not claimed as equilibria).
 
 > Receipt: RESULTS.md §Fan-out.
 
-**Why the manifest and error sidecars rather than scanning the parts.** The done-set is assembled
-manifest-first from `[id]` sidecars (and legacy `[id, error]` manifests) plus
-`__saturate/errors/*.jsonl`; only a part whose manifest sidecar is missing is scanned
-individually. A crash between part-write and manifest-write therefore costs one part of rework,
-never duplicates, and never the whole output.
+**Direct resume without sidecar manifests.** In `0.5.0`, `ParquetSink` dropped separate `[id]`
+manifest sidecars: opening remote `part-*.parquet` files with `cache_type="none"` lets PyArrow
+range-read only the Parquet footer and `"id"` column directly, while verifying every part's
+footer schema on the same open handle. Failures live in `__saturate/errors/*.jsonl`, and
+`retry_errors=True` skips scanning error files completely.
 
-> Receipt: `CONTRACT.md` §3.
+> Receipt: `CONTRACT.md` §3 and `formal/Saturate/Sink.lean`.
 
-**Why not a database.** The output has to be readable by anything that can glob a directory and
-read parquet, without importing saturate, from a laptop, a Job, or DuckDB. A database is a
-service to run, a schema to migrate, and a credential to pass into every Job.
+**Why not require a database.** The default output has to be readable by anything that can glob a
+directory and read Parquet or JSONL, without importing saturate, from a laptop, a Job, or DuckDB.
+A database is a service to run, a schema to migrate, and a credential to pass into every Job.
 
-**Sharp edge, narrowed in 0.5.** Prior to 0.5, inline error rows (`{id, error}`) polluted
-`part-*.parquet` with nullable user columns and broke raw readers when early parts held only
-errors. In 0.5, failures moved to `__saturate/errors/*.jsonl` so `part-*.parquet` holds clean
-successes only (non-nullable user columns allowed). The remaining sharp edge applies only to
-dynamic schemas where a later success part introduces a brand-new column: `pq.read_table(dir)`
-takes the first part's schema and drops later columns, and `load_dataset` fails on mismatched
-columns — pass a declared `schema=` for direct raw-loader consumption, or read dynamic outputs
-with `read_output()`.
+**Fixed schemas eliminate Parquet schema drift.** Prior to `0.5.0`, inline error rows and
+dynamic schema inference could produce multi-part Parquet with mismatched columns that broke
+`pq.read_table()` and `load_dataset()`. In `0.5.0`, `ParquetSink` requires an explicit fixed
+`schema=` (one-line dict shorthand, `rows.schema_with({...})`, `pa.Schema`, or
+`datasets.Features`) and stores successes only in `part-*.parquet`, so every part across flushes,
+resumes, and concurrent GPU shards has identical columns. For exploratory or irregular nested
+JSON where you do not want a fixed schema, `JsonlSink` ships out of the box with no `pyarrow`
+imports on the JSONL path.
 
 > Receipt: `CONTRACT.md` §1.
 
-**The escape hatch is a protocol, not a fork.** Resume is one invariant — *an id in
-`existing_ids()` means its record is durable; an id absent means re-processing it is safe* — and
-any sink satisfying it gets resume. `FileSink` is the second blessed implementation: one file per
-row named by id, the filesystem is the manifest, overwrites are idempotent. Non-resumable IO is
-the same protocol with an empty `existing_ids()`.
+**The escape hatch is a 3-method protocol, not a fork.** Resume is one invariant — *an id in
+`success_ids()` means its record is durable; an id absent means re-processing it is safe* — and
+any sink satisfying `Sink` (`success_ids`, `append(id, row)`, `flush`) plus optional paired
+`ErrorSink` (`error_ids`, `append_error(id, error)`) gets exact resume. `FileSink` ships for one
+local file per row, and SQLite/DuckDB/LanceDB sinks take ~20 lines of Python
+(`examples/custom_sink.py`).
 
-> Receipt: [history/functional-core-proposal.md](https://github.com/davanstrien/saturate/blob/v0.4.0/docs/history/functional-core-proposal.md) open choice #0 (settled); `saturate/file_sink.py` (`FileSink`, re-exported from `saturate.sink`) and `saturate/sink.py` (`ParquetSink.existing_ids`, `read_output`).
+> Receipt: `saturate/_protocol.py` (`Sink`, `ErrorSink`), `saturate/file_sink.py`,
+> `saturate/jsonl_sink.py`, `saturate/sink.py`, and `examples/custom_sink.py`.
 
-**Honest trade, stated in the code's own docs.** `FileSink` writes no file for a failed row, so
-there is no error record and failures simply retry next run. That is a real loss of the
-"error rows, not lost rows" invariant, and it is documented as the trade rather than papered
-over.
+**Honest trade, stated in the code's own docs.** `FileSink` (and any 3-method `Sink` without
+`ErrorSink`) writes no error record for a failed row, so failures simply retry next run. That is
+a real trade-off against durable error sidecars, and it is explicit in the protocol split.
 
-> Receipt: `README.md` §Bring your own IO (`FileSink` trade; `CONTRACT.md` §4 scopes durable error rows to `ParquetSink`).
+> Receipt: `CONTRACT.md` §1 & §4 (`ErrorSink` optional paired capability).
 
-**Honest counter.** For a few thousand rows, JSONL plus `sort -u` is fine and needs no library.
-The parquet contract earns its keep at the point where you have array columns, multiple concurrent
-writers, or a run long enough that a crash costs real money.
+**Honest counter.** For exploratory runs or irregular JSON, `JsonlSink` (or plain JSONL) needs no
+schema at all; for an existing database, a 20-line custom `Sink` avoids intermediate files.
+`ParquetSink` earns its keep when you want typed arrays, zero-join dataset augmentation, multiple
+concurrent writers, or direct Hub publishing.
 
 ---
 
@@ -576,7 +579,7 @@ scheduler, no graph, no `.compute()`. Persistence points are the composition bou
 documented as trading away crash granularity.
 
 > Receipt: [history/functional-core-proposal.md](https://github.com/davanstrien/saturate/blob/v0.4.0/docs/history/functional-core-proposal.md) §Rules — "itertools, not dask.bag"; `README.md`
-> §The composable layer.
+> §Pure inference core and composable layer.
 
 **Honest counter.** If you have a genuine DAG — heterogeneous CPU and GPU stages, fan-in,
 conditional branches, cross-stage retries — you want an orchestrator, and saturate is not one.

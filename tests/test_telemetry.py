@@ -21,20 +21,20 @@ async def no_rows():
 def test_write_telemetry_rewrites_one_file_per_run(tmp_path):
     """Repeated writes from one sink instance land in ONE file; the latest write wins.
     A second sink instance (another run) gets its own file."""
-    sink = ParquetSink(str(tmp_path))
+    sink = ParquetSink(str(tmp_path), {"v": str})
     sink.write_telemetry((0, 1), ['{"t": 2}'])
     sink.write_telemetry((0, 1), ['{"t": 2}', '{"t": 4}'])
     files = list(tmp_path.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))
     assert len(files) == 1
     assert files[0].read_text().splitlines() == ['{"t": 2}', '{"t": 4}']
-    ParquetSink(str(tmp_path)).write_telemetry((0, 1), ['{"t": 2}'])
+    ParquetSink(str(tmp_path), {"v": str}).write_telemetry((0, 1), ['{"t": 2}'])
     assert len(list(tmp_path.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))) == 2
 
 
 def test_telemetry_file_is_per_shard_and_per_run(tmp_path):
     """A sink object may serve several pump() calls: the file is keyed by shard, and the
     completion marker (the end of a run) releases it so the next run gets a fresh one."""
-    sink = ParquetSink(str(tmp_path))
+    sink = ParquetSink(str(tmp_path), {"v": str})
     sink.write_telemetry((0, 2), ['{"t": 2}'])
     sink.write_telemetry((1, 2), ['{"t": 2}'])
     assert len(list(tmp_path.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))) == 1
@@ -50,7 +50,7 @@ def test_telemetry_cadence_depends_on_the_store(tmp_path, monkeypatch):
     minutes elsewhere. The attribute is what _pump reads."""
     import fsspec
 
-    assert ParquetSink(str(tmp_path)).telemetry_every_ticks == 30
+    assert ParquetSink(str(tmp_path), {"v": str}).telemetry_every_ticks == 30
 
     class RemoteFs:
         protocol = ("hf",)
@@ -59,7 +59,7 @@ def test_telemetry_cadence_depends_on_the_store(tmp_path, monkeypatch):
             pass
 
     monkeypatch.setattr(fsspec, "url_to_fs", lambda uri: (RemoteFs(), "owner/name/out"))
-    assert ParquetSink("hf://owner/name/out").telemetry_every_ticks == 150
+    assert ParquetSink("hf://owner/name/out", {"v": str}).telemetry_every_ticks == 150
 
 
 @pytest.mark.internals
@@ -100,7 +100,7 @@ def test_pump_writes_telemetry_periodically_and_at_exit(tmp_path, monkeypatch):
 
     monkeypatch.setattr(saturate, "AdaptiveClient", FakeClient)
     monkeypatch.setattr(saturate, "through", fake_through)
-    sink = CountingSink(str(tmp_path))
+    sink = CountingSink(str(tmp_path), {"v": str})
     asyncio.run(
         saturate._pump(
             [],
@@ -110,7 +110,6 @@ def test_pump_writes_telemetry_periodically_and_at_exit(tmp_path, monkeypatch):
             sink,
             None,
             (0, 1),
-            10,
             1.0,
             "/chat/completions",
             None,
@@ -163,10 +162,9 @@ def test_pump_periodic_telemetry_failure_is_not_fatal(tmp_path, monkeypatch, cap
             lambda r: r,
             lambda r: r,
             "http://x",
-            BrokenSink(str(tmp_path)),
+            BrokenSink(str(tmp_path), {"v": str}),
             None,
             (0, 1),
-            10,
             1.0,
             "/chat/completions",
             None,
@@ -228,10 +226,9 @@ def test_pump_awaits_in_flight_telemetry_writer_on_error(tmp_path, monkeypatch):
                 lambda r: r,
                 lambda r: r,
                 "http://x",
-                SlowSink(str(tmp_path)),
+                SlowSink(str(tmp_path), {"v": str}),
                 None,
                 (0, 1),
-                10,
                 1.0,
                 "/chat/completions",
                 None,

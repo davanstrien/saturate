@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import math
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
@@ -24,14 +25,13 @@ import anyio
 from anyio.abc import TaskGroup
 
 from saturate import settings
+from saturate._protocol import cap_error
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done
 from saturate.settings import Setting
-from saturate.sink import cap_error
 from saturate.transport import (
     FatalTransportError,
     Request,
     Response,
-    finish_reasons,
     response_finish_reasons,
     response_usage,
 )
@@ -40,7 +40,6 @@ log = logging.getLogger(__name__)
 
 READ_AHEAD = 64  # rows the reader may read before the feeder has taken them
 _PREPARE_WORKERS = Setting("prepare_workers", whole=True, low=0)
-_FAIL_FAST = Setting("fail_fast", whole=True)
 _BACKLOG = Setting("backlog", whole=True, low=1, optional=True)
 
 
@@ -86,6 +85,25 @@ class Results:
 
     def __init__(self, run: _Run):
         self._run = run
+        self._defer_release = False
+
+    def defer_release(self) -> None:
+        """Hand backlog permit release to a downstream consumer (e.g. `drain()`)."""
+        self._defer_release = True
+
+    def restore_release(self) -> None:
+        """Return backlog permit release to `Results` once a downstream consumer exits."""
+        self._defer_release = False
+
+    def release(self, n: int = 1) -> None:
+        """Release `n` deferred backlog permits on the event loop."""
+        for _ in range(n):
+            self._run.backlog.release()
+
+    @property
+    def failed(self) -> bool:
+        """True once the producer recorded an unhandled failure (input error or fatal transport)."""
+        return self._run.failure is not None
 
     def __aiter__(self) -> Results:
         return self
@@ -95,7 +113,8 @@ class Results:
         if isinstance(done, _Sentinel):
             self._run.results.put_nowait(_END)  # every later read sees the end too
             raise StopAsyncIteration
-        self._run.backlog.release()
+        if not self._defer_release:
+            self._run.backlog.release()
         return done
 
     def take_waiting(self) -> list[Done]:
@@ -109,13 +128,13 @@ class Results:
             if isinstance(done, _Sentinel):
                 self._run.results.put_nowait(_END)
                 return taken
-            self._run.backlog.release()
+            if not self._defer_release:
+                self._run.backlog.release()
             taken.append(done)
 
     async def stop(self) -> None:
         """Stop the run and wait until it has: no row starts or finishes after this returns, and
-        rows already finished can still be taken (fail_fast's held errors are released unless the
-        run failed with a FatalTransportError or fail_fast gave up)."""
+        rows already finished can still be taken."""
         self._run.stop()
         await self._run.finished.wait()
 
@@ -127,19 +146,14 @@ class _Run:
     client: AdaptiveClient
     limiter: AdaptiveLimiter
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]]
-    parse_response: Callable[[dict[str, Any], Response], Mapping[str, Any]] | None
-    parse_legacy: Callable[[dict[str, Any], Any], Mapping[str, Any]] | None
+    parse_response: Callable[[dict[str, Any], Response], Mapping[str, Any]]
     route: str
-    fail_fast: int
     prepare: anyio.Semaphore  # request bodies built but not yet admitted
     backlog: anyio.Semaphore  # rows started but not yet taken from `results`
     prepare_threads: anyio.CapacityLimiter | None  # None: to_request runs on the event loop
     reader: _Reader  # built with the run, started by the feeder: a stop before the start still stops it
     keep_row: bool = True  # False on pump() -> drain() so queued Done objects release input payloads
     failure: BaseException | None = None  # the first failure: the error the run raises
-    held: list[Done] = dataclasses.field(default_factory=list)  # fail_fast: errors before a success
-    succeeded: bool = False
-    discarding: bool = False  # fail_fast gave up: finished rows are dropped, not stored
     # the feeder's and row tasks' scope; cancelled before they start, they stop as they start
     scope: anyio.CancelScope = dataclasses.field(default_factory=anyio.CancelScope)
     # finished rows; unbounded because the backlog is the bound
@@ -161,60 +175,7 @@ class _Run:
     def publish(self, done: Done) -> None:
         """Put a finished row in `results`. No await: once a row is parsed it is never lost to
         a cancellation before it is published."""
-        if self.discarding:
-            self.backlog.release()
-            return
-        if self.fail_fast and not self.succeeded:
-            if done.error is not None:  # hold errors back until the first success
-                self.held.append(done)
-                if len(self.held) >= self.fail_fast:
-                    self._give_up_fail_fast()
-                return
-            self.succeeded = True
-            for held in self.held:
-                self.results.put_nowait(held)
-            self.held.clear()
         self.results.put_nowait(done)
-
-    def publish_held(self) -> None:
-        """The run ended without a fatal transport error: the held errors are this run's results.
-        A fatal transport error or a fail_fast trip never hands them to the sink, for a re-run to
-        retry."""
-        for held in self.held:
-            self.results.put_nowait(held)
-        self.held.clear()
-
-    def _give_up_fail_fast(self) -> None:
-        first = self.held[0].error
-        for _ in self.held:
-            self.backlog.release()
-        self.held.clear()
-        self.discarding = True
-        self.fail(
-            FatalTransportError(
-                f"the first {self.fail_fast} rows all failed, so the run stopped without storing "
-                f"them. First error: {first}. Fix the cause and re-run (these rows will be retried), "
-                "or pass fail_fast=0 to disable this check"
-            )
-        )
-
-
-def _uses_legacy_post(client: Any) -> bool:
-    """True when `client` implements only legacy `post()` or is an `AdaptiveClient` subclass /
-    instance that overrode `post()` without overriding `send()`."""
-    send = getattr(client, "send", None)
-    if not callable(send):
-        return True
-    if isinstance(client, AdaptiveClient):
-        inst = getattr(client, "__dict__", {})
-        if "send" in inst:
-            return False
-        if "post" in inst:
-            return True
-        cls = type(client)
-        if cls.post is not AdaptiveClient.post and cls.send is AdaptiveClient.send:
-            return True
-    return False
 
 
 @contextlib.asynccontextmanager
@@ -225,9 +186,8 @@ async def through(
     parse: ParseFn,
     route: str = "/chat/completions",
     prepare_workers: int = 0,
-    fail_fast: int = 32,
-    backlog: int | None = None,
     *,
+    backlog: int | None = None,
     _keep_row: bool = True,
 ) -> AsyncGenerator[Results, None]:
     """Run every (id, row) through the endpoint; yields the finished rows as they finish.
@@ -239,23 +199,13 @@ async def through(
     `parse` accepts `parse(body)` (one required positional parameter), `parse(row, body)`, or
     `ResponseParser(lambda row, resp: ...)` to receive the full `Response` (body, headers,
     status_code). `prepare_workers` > 0 runs `to_request` in that many threads (it must bound
-    its own I/O: a running call cannot be interrupted). `fail_fast`: if the first N finished
-    rows all failed, the run stops without storing them and raises. `backlog` caps rows started
-    but not yet read from `results` (at least `fail_fast`: the held failures keep their
-    places); by default room for the largest window, the fail_fast hold-back and 2048 rows for
-    the sink to buffer. `prepare_workers` and `backlog` outside their ranges (`prepare_workers >=
-    0`, `backlog >= 1` or None) and a non-integer `fail_fast` (0 or less disables the check) raise
-    ValueError before the run starts.
+    its own I/O: a running call cannot be interrupted). `backlog` caps rows started but not yet
+    read from `results`; by default room for the largest window and 2048 rows for the sink to
+    buffer. `prepare_workers` and `backlog` outside their ranges (`prepare_workers >= 0`,
+    `backlog >= 1` or None) raise ValueError before the run starts.
 
     Leaving the `async with` early stops the run. When the run fails, finished rows can still
-    be read before the failure is raised on leaving the `async with`. Early error rows held by
-    `fail_fast` are released on a normal end, an input error, a sink error or a caller cancel:
-    they are yielded to `drain()` and handed to the sink, unless it failed (`ParquetSink` writes
-    them durably as error rows; `FileSink` ignores them and retries them by absence). A
-    FatalTransportError (breaker gave up, a one-shot multipart trial failed, or the controller
-    loop died) or a fail_fast trip never hands them to the sink, so a re-run retries them."""
-    fail_fast = settings.coerce("through()", (_FAIL_FAST,), {"fail_fast": fail_fast})["fail_fast"]
-    fail_fast = max(0, fail_fast)
+    be read before the failure is raised on leaving the `async with`."""
     prepare_workers = settings.coerce("through()", (_PREPARE_WORKERS,), {"prepare_workers": prepare_workers})[
         "prepare_workers"
     ]
@@ -264,36 +214,26 @@ async def through(
             backlog = settings.coerce("through()", (_BACKLOG,), {"backlog": backlog})["backlog"]
         except ValueError as e:
             raise ValueError(f"{e}; backlog must be at least 1") from None
+    if not callable(getattr(client, "send", None)):
+        raise TypeError(
+            "through() requires a client implementing "
+            "send(request, route, on_admit=...) -> (Response | None, Failure | None)"
+        )
     limiter = client.limiter
     if not getattr(limiter, "running", True):  # a stand-in limiter without one is trusted
         raise RuntimeError("through() needs the client entered: `async with AdaptiveClient(...) as client:`")
-    use_legacy_post = _uses_legacy_post(client)
-    if isinstance(parse, ResponseParser) and use_legacy_post:
-        raise TypeError(
-            "ResponseParser requires a client implementing send() -> (Response | None, Failure | None); "
-            "a legacy post()-only client cannot supply status_code or headers"
-        )
-    room = backlog if backlog is not None else _default_backlog(limiter, fail_fast)
-    if room < fail_fast:
-        raise ValueError(
-            f"backlog={room} is smaller than fail_fast={fail_fast}: the failures held "
-            "back would take every place and the run could never go on"
-        )
+    room = backlog if backlog is not None else _default_backlog(limiter)
     limiter.prep_workers = prepare_workers
-    parse_response = None if use_legacy_post else adapt_parse(parse)
-    parse_legacy = _adapt_legacy_parse(parse) if use_legacy_post else None
     run = _Run(
         client=client,
         limiter=limiter,
         to_request=to_request,
-        parse_response=parse_response,
-        parse_legacy=parse_legacy,
+        parse_response=adapt_parse(parse),
         route=route,
-        fail_fast=fail_fast,
         prepare=anyio.Semaphore(max(2 * prepare_workers, 4)),
         backlog=anyio.Semaphore(room),
         prepare_threads=anyio.CapacityLimiter(prepare_workers) if prepare_workers else None,
-        reader=_Reader(rows),
+        reader=_Reader(rows, read_ahead=min(READ_AHEAD, room)),
         keep_row=_keep_row,
     )
     caller_error: BaseException | None = None
@@ -324,10 +264,10 @@ def raise_first_failure(caller_error: BaseException | None, run_failure: BaseExc
         raise run_failure
 
 
-def _default_backlog(limiter: AdaptiveLimiter, fail_fast: int) -> int:
+def _default_backlog(limiter: AdaptiveLimiter) -> int:
     window = getattr(limiter, "controller", None)
     most = getattr(window, "max", None) or getattr(window, "n", None) or 512  # Auto.max, Fixed.n
-    return int(most) + max(0, fail_fast) + 2048
+    return int(most) + 2048
 
 
 async def _produce(run: _Run) -> None:
@@ -338,10 +278,6 @@ async def _produce(run: _Run) -> None:
             async with anyio.create_task_group() as row_tasks:
                 await _feed(run, row_tasks)
     finally:
-        # Ordinary exits (normal end, input error, sink error, caller cancel) release fail_fast's
-        # held errors; a fatal transport error or fail_fast trip leaves them for a re-run.
-        if not run.discarding and not isinstance(run.failure, FatalTransportError):
-            run.publish_held()
         run.results.put_nowait(_END)
         run.finished.set()
 
@@ -359,9 +295,9 @@ async def _feed(run: _Run, row_tasks: TaskGroup) -> None:
                     run.failure = run.failure or read.error
                 return
             id_, row = read.item
-            reader.taken()
             limiter.note_source_wait(read.waited)
             await _take(run.backlog, limiter.note_sink_wait)
+            reader.taken()
             await run.prepare.acquire()
             row_tasks.start_soon(_row, run, id_, row)
     finally:
@@ -400,9 +336,9 @@ class _Reader:
     `next()` cannot be interrupted, so a stopped run leaves it behind, and it never holds up
     exit. An input left behind like that must not be reused."""
 
-    def __init__(self, rows: Iterable[tuple[str, Mapping[str, Any]]]):
+    def __init__(self, rows: Iterable[tuple[str, Mapping[str, Any]]], *, read_ahead: int = READ_AHEAD):
         self._source = iter(rows)
-        self._room = threading.Semaphore(READ_AHEAD)
+        self._room = threading.Semaphore(max(1, read_ahead))
         self._stopped = threading.Event()
         self._loop = asyncio.get_running_loop()
         self.rows: asyncio.Queue[_Row | _End] = asyncio.Queue()
@@ -471,43 +407,30 @@ async def _row(run: _Run, id_: str, raw_row: Mapping[str, Any]) -> None:
         row = raw_row if isinstance(raw_row, dict) else dict(raw_row)
         out_row = row if run.keep_row else {}
         request = await _build_request(run, row)
-        if run.parse_response is not None:
-            resp, failure = await run.client.send(request, run.route, on_admit=admitted)
-            if resp is None:
-                msg = cap_error(failure.message if failure is not None else "transport error")
-                kind = failure.kind if failure is not None else "other"
-                run.publish(Done(id_, out_row, None, msg, error_kind=kind))
-                return
-            usage, reasons = _extract_response_accounting(resp)
-            t_parse = time.monotonic()
-            try:
-                out = run.parse_response(row, resp)
-            finally:
-                note_parse = getattr(run.limiter, "note_parse", None)
-                if note_parse is not None:
-                    note_parse(time.monotonic() - t_parse)
-        else:
-            assert run.parse_legacy is not None
-            body, error = await run.client.post(request, run.route, on_admit=admitted)
-            if error is not None:  # legacy post() contract: check error, not body is None
-                run.publish(Done(id_, out_row, None, cap_error(error)))
-                return
-            if isinstance(body, dict):
-                raw_usage = body.get("usage")
-                usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
-                reasons = finish_reasons(body)
-            t_parse = time.monotonic()
-            try:
-                out = run.parse_legacy(row, body)
-            finally:
-                note_parse = getattr(run.limiter, "note_parse", None)
-                if note_parse is not None:
-                    note_parse(time.monotonic() - t_parse)
+        resp, failure = await run.client.send(request, run.route, on_admit=admitted)
+        if resp is None:
+            msg = cap_error(failure.message if failure is not None else "transport error")
+            kind = failure.kind if failure is not None else "other"
+            run.publish(Done(id_, out_row, None, msg, error_kind=kind))
+            return
+        usage, reasons = _extract_response_accounting(resp)
+        t_parse = time.monotonic()
+        try:
+            out = run.parse_response(row, resp)
+        finally:
+            note_parse = getattr(run.limiter, "note_parse", None)
+            if note_parse is not None:
+                note_parse(time.monotonic() - t_parse)
         if isinstance(out, Mapping) and not isinstance(out, dict):
             out = dict(out)
         if not isinstance(out, dict):  # storage contract: rows are dicts
             raise TypeError(f"parse must return a dict, got {type(out).__name__}")
         run.publish(Done(id_, out_row, _snapshot_buffers(out), None, usage, reasons))
+    except asyncio.CancelledError:
+        if not run.scope.cancel_called and anyio.current_effective_deadline() != -math.inf:
+            run.backlog.release()
+            run.fail(RuntimeError(f"row {id_!r} was cancelled independently of the run"))
+        raise
     except FatalTransportError as e:  # the run cannot go on: stop it, never a row error
         run.backlog.release()
         run.fail(e)
@@ -628,12 +551,10 @@ async def _build_request(run: _Run, row: dict):
     return request
 
 
-def _adapt_legacy_parse(
-    parse: ParseFn,
+def _adapt_body_parse(
+    parse: Callable[[Any], Mapping[str, Any]] | Callable[[dict[str, Any], Any], Mapping[str, Any]],
 ) -> Callable[[dict[str, Any], Any], Mapping[str, Any]]:
     """Normalize a 1-arg `parse(body)` or 2-arg `parse(row, body)` callable to `(row, body)`."""
-    if isinstance(parse, ResponseParser):
-        raise TypeError("ResponseParser cannot be adapted as a body-only parser")
     fn = cast(Callable[..., Mapping[str, Any]], parse)
     try:
         sig = inspect.signature(fn)
@@ -652,9 +573,9 @@ def adapt_parse(
 ) -> Callable[[dict[str, Any], Response], Mapping[str, Any]]:
     """Normalize `parse` to `(row, Response) -> Mapping`:
     - `ResponseParser(fn)` receives `(row, Response)` directly (body, headers, status_code).
-    - Legacy callables with >= 2 required positional parameters receive `(row, response.body)`.
-    - Legacy callables with <= 1 required positional parameter receive `(response.body,)`."""
+    - Callables with >= 2 required positional parameters receive `(row, response.body)`.
+    - Callables with <= 1 required positional parameter receive `(response.body,)`."""
     if isinstance(parse, ResponseParser):
         return parse.fn
-    legacy = _adapt_legacy_parse(parse)
-    return lambda row, resp: legacy(row, resp.body)
+    body_parse = _adapt_body_parse(parse)
+    return lambda row, resp: body_parse(row, resp.body)

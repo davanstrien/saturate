@@ -17,11 +17,12 @@ import numbers
 import os
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from concurrent.futures import Executor, ThreadPoolExecutor
 from functools import partial
 from typing import Any, NoReturn, cast
 
-from saturate.sink import ParquetSink, Resumable, sink_hooks
+from saturate._protocol import Resumable
 from saturate.stats import Stats
 
 BYTE_FORMATS = ("B", "b", "c")  # memoryview formats whose items are single bytes
@@ -154,6 +155,64 @@ def normalize(
 stream = normalize  # the README-facing name
 
 
+class _PrecomputedDone:
+    """Carries a pre-scanned `(skip_ids, error_only_ids)` snapshot into `skip_done()` so
+    `pump()` never invokes `sink.success_ids()` / `sink.error_ids()` more than once per run."""
+
+    def __init__(self, skip_ids: AbstractSet[str], error_only_ids: AbstractSet[str]) -> None:
+        self._skip_ids = skip_ids
+        self._error_only_ids = error_only_ids
+
+    def success_ids(self) -> AbstractSet[str]:
+        return self._skip_ids
+
+
+def _resolve_resume_sets(
+    done: Collection[str] | Resumable | str | os.PathLike[str],
+    *,
+    retry_errors: bool,
+) -> tuple[AbstractSet[str], AbstractSet[str]]:
+    """Resolve `done` into `(skip_ids, error_only_ids)` without mutating caller-owned sets.
+
+    When `retry_errors=True`, never calls `error_ids()` and skips `__saturate/errors/` scans."""
+    if isinstance(done, _PrecomputedDone):
+        return done._skip_ids, done._error_only_ids
+    if callable(getattr(done, "success_ids", None)):
+        ok = cast(Resumable, done).success_ids()
+        # Snapshot mutable sets and live views (e.g. dict.keys()) so rows appended mid-run do not shift stats.
+        if not isinstance(ok, frozenset):
+            ok = set(ok)
+        error_ids_fn = getattr(done, "error_ids", None)
+        if not retry_errors and callable(error_ids_fn):
+            err = error_ids_fn()
+            error_only = {i for i in err if i not in ok}
+            skip: AbstractSet[str] = (set(ok) | error_only) if error_only else ok
+            return skip, error_only
+        return ok, set()
+    if isinstance(done, (str, os.PathLike)):
+        path = os.fspath(done)
+        if not isinstance(path, str):
+            raise TypeError(f"skip_done() expects a str path, not {type(path).__name__}")
+        from saturate._store import _read_existing_id_sets
+
+        done_ids, error_only_ids = _read_existing_id_sets(path, retry_errors=retry_errors)
+        if not retry_errors and error_only_ids:
+            return done_ids | error_only_ids, error_only_ids
+        return done_ids, set()
+    if not isinstance(done, Collection):
+        if callable(getattr(done, "existing_ids", None)):
+            raise TypeError(
+                f"{type(done).__name__} implements existing_ids() without success_ids(): "
+                "saturate 0.5+ sinks implement success_ids() + append(id, row) + flush() "
+                "(and optional paired error_ids() + append_error(id, error))."
+            )
+        raise TypeError(
+            f"skip_done() expects a set/collection of ids, a Resumable/Sink, or a path, "
+            f"got {type(done).__name__}"
+        )
+    return (done if isinstance(done, AbstractSet) else set(done)), set()
+
+
 def skip_done(
     rows: Iterable[tuple[str, dict[str, Any]]],
     done: Collection[str] | Resumable | str | os.PathLike[str],
@@ -162,25 +221,16 @@ def skip_done(
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Exact resume filter + within-run dedup (first admission wins).
 
-    `done` may be: a set of ids, a sink/object with existing_ids(), or an
-    output-dir string/PathLike[str] (resolved via the CONTRACT ParquetSink). Counts land on
-    `stats` when given (rows_total / rows_done_prior / rows_errored_prior / rows_deduped);
+    `done` may be: a set/collection of ids, a `Sink`/`Resumable` with `success_ids()` (and
+    optional `error_ids()`), or an output-dir string/PathLike[str]. Counts land on `stats`
+    when given (rows_total / rows_done_prior / rows_errored_prior / rows_deduped);
     rows_errored_prior counts the skipped rows whose only record is an error."""
-    if not hasattr(done, "existing_ids") and isinstance(done, (str, os.PathLike)):
-        path = os.fspath(done)
-        if not isinstance(path, str):
-            raise TypeError(f"skip_done() expects a str path, not {type(path).__name__}")
-        done = ParquetSink(path, create=False)  # a resume check reads; never creates output
-    error_only: set[str] = set()
-    if hasattr(done, "existing_ids"):  # a sink, or anything else that can say what it holds
-        sink = cast(Resumable, done)
-        done = sink.existing_ids(retry_errors=retry_errors)
-        error_only = sink_hooks(sink).error_only_ids() if not retry_errors else set()
+    skip, error_only = _resolve_resume_sets(done, retry_errors=retry_errors)
     seen: set[str] = set()
     for id_, row in rows:
         if stats is not None:
             stats.rows_total += 1
-        if id_ in done:
+        if id_ in skip:
             if stats is not None:
                 stats.rows_done_prior += 1
                 if id_ in error_only:
@@ -210,10 +260,11 @@ def rolling_map(items: Iterable, fn: Callable, executor: Executor, window: int) 
                 break
         while pending:  # rolling: one out, one in — never more than `window` in flight
             fut = pending.popleft()
+            res = fut.result()
             nxt = next(it, end)
             if nxt is not end:
                 pending.append(executor.submit(fn, nxt))
-            yield fut.result()
+            yield res
     finally:
         for fut in pending:
             fut.cancel()

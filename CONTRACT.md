@@ -1,70 +1,113 @@
-# CONTRACT.md — saturate on-disk format and stdout schema (0.x)
+# CONTRACT.md — saturate on-disk format and stdout schema (0.5+)
 
 Practical guarantees for what `saturate` writes on disk and to stdout so any tool that reads
 Parquet or JSON can consume, monitor, or resume an output **without importing `saturate`**.
 
-**Stability (0.x):** this describes the current format (0.5+). During 0.x, pin an exact version
-if a downstream tool depends on exact filenames or columns, and check `CHANGELOG.md` before
-upgrading. Controller, transport, breaker, and engine lifecycle are runtime implementation
-details documented in [docs/design.md](docs/design.md) and [docs/pipeline.md](docs/pipeline.md).
+**Stability (0.x):** this specifies the `0.5.0` format. During `0.x`, pin an exact version if a
+downstream tool depends on exact filenames or columns, and check `CHANGELOG.md` before upgrading.
+Controller, transport, breaker, and engine lifecycle are runtime implementation details documented
+in [docs/design.md](docs/design.md) and [docs/pipeline.md](docs/pipeline.md).
 
 ## 1. Output layout and sink protocol
 
-Any object implementing `existing_ids(retry_errors=False)`, `append(record)`, and `flush()` is
-a sink; optional hooks live in `saturate.sink_hooks()`. In the sink protocol, `id` and `error`
-are reserved keys: a record with `error is None` (or absent) is a success, and `error: str`
-(including `""`) is a failure.
+### Sink and ErrorSink protocols
 
-The default `ParquetSink` writes:
+`pump(output=...)` requires an explicit `Sink` (passing a bare `str` or `Path` raises
+`TypeError`). Any object implementing the 3-method `Sink` protocol works:
+
+- `success_ids() -> AbstractSet[str]` — returns all durable succeeded IDs.
+- `append(id: str, row: dict[str, Any], /) -> None` — receives payload-only clean successes (no
+  `"id"` or `"error"` keys). Raise `RowRejected` (a `ValueError` subclass) **before mutating sink
+  state** to reject a single row; any other exception aborts the run.
+- `flush() -> None` — makes buffered writes durable. `pump()` calls `flush()`, never `close()`;
+  the caller owns opening and closing external resources (database connections, clients).
+
+Durable failure recording is an optional paired protocol (`ErrorSink`). Implement **both** methods
+or **neither** (implementing only one raises `TypeError` in `pump()` and `drain()`):
+
+- `error_ids() -> AbstractSet[str]` — returns all durable failed IDs (may include healed IDs;
+  `saturate` computes `error_only = error_ids - success_ids` and does not call `error_ids()` when
+  `retry_errors=True`).
+- `append_error(id: str, error: str, /) -> None` — records a capped diagnostic string for a
+  failed row.
+
+Optional lifecycle and telemetry hooks (`flush_interval_s`, `buffered_since`, `begin_run`,
+`write_telemetry`, `write_stats`, `write_marker`, `telemetry_every_ticks`, `retry_hint`) are read
+in one place via `saturate.sink_hooks()`.
+
+### Built-in directory sinks (`ParquetSink` and `JsonlSink`)
+
+A directory holds **either** `part-*.parquet` (`ParquetSink`) **or** `part-*.jsonl` (`JsonlSink`)
+— never both. Mixing Parquet and JSONL parts in one directory raises `ValueError` on resume,
+initial/first-success flush validation, and unified directory reads. There are **no**
+`__saturate/manifest/` files in `0.5+`.
 
 ```text
 out/
-├── part-{ms}-{seq}-{uuid8}.parquet                         # append-only success parts (zstd)
+├── part-{ms}-{seq}-{uuid8}.parquet              # OR part-{ms}-{seq}-{uuid8}.jsonl (never mixed)
 └── __saturate/
-    ├── errors/err-{ms}-{seq}-{uuid8}-{chunk}-n{n}-b{b}.jsonl  # authoritative failure records
-    ├── manifest/ids-part-….parquet                         # [id] sidecar, 1:1 with its part
-    ├── completions/shard-{rank}.done                       # advisory completion marker per shard
-    ├── completions/stats-{rank}.json                       # exact run summary (Stats + rank/world)
-    └── telemetry/telemetry-shard{rank}-….jsonl             # per-tick controller trajectory
+    ├── errors/err-{ms}-{seq}-{uuid8}-n{n}-b{b}.jsonl          # authoritative failure records
+    ├── completions/shard-{rank}.done            # advisory completion marker per shard
+    ├── completions/stats-{rank}.json            # exact run summary (Stats + rank/world)
+    └── telemetry/telemetry-shard{rank}-….jsonl  # per-tick controller trajectory
 ```
 
-- **Success-only Parquet parts:** `part-*.parquet` holds `id: string` plus your output columns —
-  no `error` column. Parts are append-only with globally unique names across shards and re-runs.
-  An all-error flush writes zero Parquet parts and zero manifests.
+- **Success-only parts:** `part-*.parquet` (zstd-compressed) and `part-*.jsonl` (strict UTF-8
+  JSONL with an `"id"` key) hold successes only — never an `"error"` column or key. Parts are
+  append-only with globally unique names across shards and re-runs. An all-error flush writes zero
+  data parts.
 - **Authoritative error sidecars:** `__saturate/errors/err-*.jsonl` holds uncompressed pure-ASCII
   JSONL (`{"id": ..., "error": ...}\n`, compact separators, `ensure_ascii=True`, mandatory
   trailing `\n`). Clean flushes write zero error files. Individual diagnostics are capped at
-  8 KiB (`... [truncated]`; IDs are never truncated), oversized error flushes split between
-  complete lines at ~16 MiB actual encoded bytes, and `-n{count}-b{bytes}` enables truncation
-  detection on non-atomic stores. Error writes are authoritative (never downgraded to warnings);
-  failed mixed flushes retry idempotently under the same stable keys so successes are never
-  duplicated.
-- **Publication by store:** locally, parts, manifests, and error files write to hidden temp files
-  and commit with `os.replace`. On `hf://datasets/...`, part + manifest + error chunks land in
-  one commit; on `hf://buckets/...`, they upload in one `batch_bucket_files` call (with
-  best-effort deletion on failure). Explicit `@revision` HF paths fall back to independent fsspec
-  writes; any uncovered part is scanned on resume.
-- **Declared vs inferred schema:**
-  - `schema=` accepts a `pyarrow.Schema` or any `.arrow_schema` carrier (e.g. `datasets.Features`,
-    preserving Arrow metadata on parts and stripping it from manifests). It must declare
-    `id: string`, must **not** include `error`, and allows non-nullable user fields. Unwritable or
-    unroundtrippable Arrow types (unions, run-end encoded, intervals, empty structs, zero-width
-    binary/fixed-size lists, duplicate nested names, `list_view` on PyArrow `<25`, and
-    `FixedSizeList` on PyArrow `<26`) are rejected before creating the output directory.
-  - Without `schema=`, types are inferred from successes only (fields seen only as `null` or
-    empty lists are omitted until typed). Once pinned, every later part carries the full pinned
-    schema and never changes column types; incompatible values are demoted to
-    `__saturate/errors/` before Arrow construction. Use `schema=` for multi-shard runs or direct
-    `load_dataset()` / `pq.read_table()` consumption.
-- **Loaders & readers:** `datasets` and PyArrow skip `__*` directories automatically, reading
-  clean success parts directly (see [docs/guide.md](docs/guide.md#publishing-outputs-buckets-vs-datasets)
-  for private Bucket → `push_to_hub` and dataset-card `configs:` handoff). `read_output(out)`
-  yields `(id, row)` for successes (latest success wins; holds successes in RAM, ~1M-row comfort)
-  and **enforces no-split-brain**: uncovered corrupt parts are logged and skipped (matching
-  resume), while any part that resume can establish as durable (via a readable manifest or
-  readable ID projection) raises `RuntimeError` with the path, PyArrow version, and cause.
-  `read_errors(out)` yields `(id, error)` for unresolved failures by default
-  (`unresolved_only=False` streams every historical failure attempt).
+  8 KiB UTF-8 (`... [truncated]`; IDs are never truncated), buffered errors trigger a flush once
+  they reach ~16 MiB so each flush writes at most one data part and one error file, and
+  `-n{count}-b{bytes}` enables truncation detection on non-atomic stores. Error writes are
+  authoritative (never downgraded to warnings).
+- **Publication by store:** locally, data parts and error files write to hidden temp files and
+  commit with `os.replace` (process-crash atomic; `saturate` does not issue `fsync` for sudden
+  host power loss). Remote stores (`hf://buckets/...`, `hf://datasets/...`, `s3://...`, including
+  explicit `@revision` paths) write each file independently through `fsspec` (`HfFileSystem`
+  publishes on close and invalidates cache automatically): clean flushes write one part file (one
+  commit on `hf://datasets/...`); mixed flushes write one data part and one disjoint error file,
+  so a crash mid-flush leaves already-landed successes durable and safely retries any unlanded rows
+  on resume without duplicating successes. Pre-existing HF dataset repos with `.gitignore` rules
+  matching `part-*` or `__saturate/` are not supported (repos auto-created by `saturate` have no
+  `.gitignore`).
+- **Legacy pre-0.5 layouts rejected loudly:** pre-0.5 `_manifest/` directories and Parquet parts
+  containing an inline `error` column raise `ValueError` on resume, initial flush validation,
+  `read_output()`, `read_errors()` (with default `unresolved_only=True`, or when no sidecars
+  exist yet), and `existing_ids()`. Finish or read pre-0.5 directories with `saturate 0.4.x`, or
+  write `0.5.0` output to a fresh directory.
+- **Fixed required schema (`ParquetSink`):** `schema=` is mandatory — `ParquetSink` never infers
+  or evolves schemas. Accepted forms:
+  - dict shorthand `{"col": str | int | float | bool | bytes | pa.DataType}` (payload columns
+    only; `saturate` prepends non-nullable `id: string` automatically; nullable by default),
+  - `rows.schema_with({...})` from a typed `Rows` source (`dataset_rows`, `parquet_rows`,
+    `bucket_rows`),
+  - `pyarrow.Schema` or any `.arrow_schema` carrier (e.g. `datasets.Features`, preserving
+    `b"huggingface"` metadata); an optional `id: string` field is tolerated, `"error"` is
+    rejected, and non-nullable user fields are allowed.
+- **Strict JSON (`JsonlSink`):** zero `pyarrow`/`datasets` imports. Validates and UTF-8 encodes
+  every row at `append()` time with `allow_nan=False` (rejecting `NaN`/`Infinity`), recursive
+  `str` dict keys (rejecting non-string keys), no `default=str` fallback, and rejecting `bytes`,
+  `set`, lone UTF-16 surrogates, or arbitrary objects with `RowRejected`.
+- **Local flat files (`FileSink`):** local directory only (`{outdir}/{id}{ext}` from `row[key]`).
+  Accepts `str` (UTF-8) or raw `bytes`/`bytearray`/`memoryview`. Rejects `/`, `\`, leading `.`,
+  control characters, overlong filenames (>255 bytes including temp suffix), reserved
+  `key="id"|"error"`, and case/Unicode filename aliasing. Does not implement `ErrorSink`: failed
+  rows leave no file and retry on the next run.
+- **Directory readers (`read_output`, `read_errors`, `existing_ids`):** work uniformly for both
+  `ParquetSink` and `JsonlSink` directories (refusing mixed directories and pre-0.5 layouts).
+  `datasets` and PyArrow skip `__saturate/` automatically, reading clean success parts directly
+  (see [docs/guide.md](docs/guide.md#publishing-outputs-buckets-vs-datasets) for private Bucket →
+  `push_to_hub` and dataset-card `configs:` handoff). `read_output(out)` yields `(id, row)` for
+  successes (latest success wins; holds successes in RAM) and enforces no-split-brain: corrupt
+  unreadable parts are logged and skipped (matching resume), while any Parquet part whose ID
+  projection is readable but full decode fails raises `RuntimeError` with path, PyArrow version,
+  and cause. JSONL parts are validated atomically (whole file valid or corrupt-skipped), so a
+  JSONL directory never splits resume from `read_output()`. `read_errors(out)` yields `(id, error)`
+  for unresolved failures by default (`unresolved_only=False` streams every historical failure
+  attempt).
 
 ## 2. Row IDs and sharding
 
@@ -76,60 +119,109 @@ output and stable across re-runs:
   `bytes-v1:` prefix with their paths). Safe to ~10M rows; supply your own IDs well before
   ~5×10⁹ rows.
 - **`dataset_rows`:** `{repo}[@{revision}]:{config}:{split}:{i:09d}` by default (`revision`
-  included only when pinned), or `ids=("column", name)` to select a literal column even if named
-  `index` or `content`.
-- **`bucket_rows`:** fsspec path without scheme (relative to `root=` when given); widening a glob
-  preserves existing IDs.
-- **Sharding (`shard=(r, K)`):**
+  included only when pinned), `"content"`, a column name, `ids=("column", name)` (works even if
+  the column is named `"index"` or `"content"`), or a callable. When `ids=("column", "id")` (or
+  `ids="id"`), `"id"` is consumed as row identity and omitted from yielded row payloads and
+  `.arrow_schema` whether `"id"` was listed in `columns=` or omitted. With repo-id loading and
+  index/column IDs, resume-skipped and out-of-shard rows are skipped before decoding media.
+- **`parquet_rows`:** zero `datasets` dependency. Reads a single `.parquet` file, an immediate
+  directory of `*.parquet` (excluding `__saturate/` and dotfiles), or a glob (`**/*.parquet`),
+  opening remote files with `cache_type="none"` and decoding Arrow maps with
+  `maps_as_pydicts="strict"`. Multi-file inputs validate payload schema and `b"huggingface"`
+  metadata consistency against the first file. Default IDs are positional `row:{i:09d}`; supports
+  `"content"`, `ids=("column", name)` (consuming `"id"` from payload & schema when `"id"` is
+  selected), or a callable.
+- **`bucket_rows`:** fsspec path without scheme; widening a glob preserves existing IDs. Passing
+  `root=` enforces path containment under `root` (blocking `..` and symlink escapes locally) and
+  strips `root` both for `ids="path"` and as the argument passed to a callable `ids=`.
+- **Sharding (`shard=(r, K)`) and `Rows` pushdown:**
 
 ```text
 shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") % K
 ```
 
-  Disjoint, covering, order-independent, and safe if `K` changes between runs. Pass the same
-  `(r, K)` to source and `pump()`; `limit=` counts input rows before sharding.
+  Disjoint, covering, order-independent, and safe if `K` changes between runs. For `Rows` sources
+  (`dataset_rows`, `parquet_rows`, `bucket_rows`, `Rows.from_iterable`), pass `shard=` once on
+  `pump()`: it pushes `shard=` down automatically (and for `bucket_rows` and eligible repo-loaded
+  `dataset_rows`, also pushes the single-scan resume skip-set before downloading bytes or decoding
+  media; `parquet_rows` filters batches after read and `Rows.from_iterable` filters yielded pairs),
+  and raises `ValueError` if a different `shard=` was already set on the source. `limit=` counts
+  input rows before sharding.
 
 ## 3. Resume semantics
 
 - **Exact anti-join on `id`:** within-run duplicate IDs are admitted once (`rows_deduped`).
-  Across runs, `existing_ids()` computes:
-  `successes` (from `[id]` or legacy `[id, error]` manifests and uncovered parts) and
-  `failures` (legacy inline errors ∪ `__saturate/errors/err-*.jsonl`, discovered even with zero
-  Parquet parts). `error_only_ids = failures - successes`. Default resume skips
-  `successes | failures`; `retry_errors=True` skips `successes` alone.
-- **Fault tolerance:** orphan manifests (missing part) are ignored with a warning; missing or
-  corrupt manifests fall back to scanning their part; demonstrably corrupt uncovered parts and
-  corrupt/truncated JSONL error files are warned and skipped so resume re-requests them. Logs at
-  INFO past 1,000 manifests or 1,000 error files.
-- **Flush triggers (`ParquetSink`):** `flush_every` rows (default 1,000), `flush_bytes` soft
-  estimated payload trigger (default 128 MiB; `None` disables), or `flush_interval_s` (default
-  10 s local / 60 s remote; `0` disables age-based flushing — use `flush_every=1` for per-row
-  durability). Breaker pause/recovery and cancellation rules live in
-  [docs/pipeline.md](docs/pipeline.md).
+  Across runs, `pump()` and `skip_done()` call `sink.success_ids()` once. When `retry_errors=False`
+  and the sink implements `ErrorSink`, they also call `sink.error_ids()`, compute
+  `error_only_ids = error_ids - success_ids`, and skip `success_ids | error_only_ids`. When
+  `retry_errors=True`, `error_ids()` is **not** called (skipping `__saturate/errors/` scans
+  completely) and only `success_ids` are skipped.
+- **Manifest-free direct part reads:** `ParquetSink.success_ids()` reads `part-*.parquet`
+  directly (opening remote parts with `cache_type="none"` so PyArrow range-reads only the Parquet
+  footer and `"id"` column rather than caching entire parts), validating every readable part's
+  footer schema against the sink's declared schema on the same handle. `JsonlSink.success_ids()`
+  validates each `part-*.jsonl` whole-file atomically.
+- **Fault tolerance:** demonstrably corrupt data parts and corrupt/truncated JSONL error files
+  are warned and skipped so resume re-requests them. Schema mismatches, legacy pre-0.5 layouts,
+  mixed Parquet+JSONL directories, and exhausted operational I/O failures raise. Logs at INFO past
+  1,000 parts or 1,000 error files.
+- **Flush triggers (`ParquetSink` and `JsonlSink`):** `flush_every` rows (default 1,000),
+  `flush_bytes` soft estimated payload trigger (default 128 MiB; `None` disables), buffered
+  encoded error bytes reaching 16 MiB (even when `flush_bytes=None`, keeping each flush to at most
+  one error file), or `flush_interval_s` (default 10 s local / 60 s remote; `0` disables
+  age-based flushing — use `flush_every=1` for per-row durability). Breaker pause/recovery and
+  cancellation rules live in [docs/pipeline.md](docs/pipeline.md).
 
-## 4. Errors and healing
+## 4. Failure, acceptance, and healing semantics
 
-- **Durable errors (`ParquetSink`):** unrecoverable endpoint, `to_request`, `parse`, or schema
-  failures land in `__saturate/errors/*.jsonl`. Default `fail_fast=32` holds early failures
-  until the first success and aborts with `FatalTransportError` (writing none of them) if the
-  first 32 completed rows all fail (`fail_fast=0` or `retry_errors=True` disables it).
-  (`FileSink` writes one atomic file per success, accepts strict `str` UTF-8 or raw bytes, writes
-  no file on failure, and retries failures by absence on the next run.)
-- **Healing:** when `retry_errors=True` succeeds for a previously failed ID, the new success
-  lands in `part-*.parquet` while historical JSONL errors remain untouched. Success always wins:
-  `read_output()` returns successes only and `read_errors()` omits healed IDs by default.
+- **Single acceptance boundary:** HTTP and `parse()` run in the async row task; only sink
+  acceptance and writes (`sink.append(id, row)` / `sink.append_error(id, error)` / `sink.flush()`)
+  run on the dedicated writer thread. If `sink.append()` rejects a row for schema, type, JSON, or
+  filename reasons, it raises `RowRejected` without mutating sink state; `drain()` counts it as a
+  per-row failure and routes it to `append_error(id, error)` when the sink implements `ErrorSink`.
+  Once accepted into the buffer, a row is never retroactively demoted at flush.
+- **Writer-owned `fail_fast` (`pump()` default `32`; direct `drain()` default `0`):** covers HTTP
+  errors, `to_request()`/`parse()` exceptions, and `RowRejected` uniformly. Failures before the
+  first accepted success are held in memory; if `fail_fast` consecutive rows fail before any
+  succeeds **or** the run reaches normal EOF with `> 0` failures and `0` successes, `drain()` /
+  `pump()` aborts with `FatalTransportError` and writes **zero** errors so a fixed re-run retries
+  them. Zero-row and all-resumed runs succeed normally. Disabled by `fail_fast=0` (or negative)
+  or `retry_errors=True` on `pump()`.
+- **Strict `ParquetSink` schema & Python validation:**
+  - Exact top-level payload keys (missing or unexpected keys raise `RowRejected`; explicit `None`
+    is allowed for nullable fields).
+  - Plain `dict` for Arrow structs and maps, `list`/`tuple` for lists, and strict scalar types
+    (no silent `int`→`str`, `bool`→`int`, or `float`→`int` coercions; `NaN`/`Infinity` allowed
+    in floats, non-nullable fields enforced).
+  - Rejected Arrow schema types (checked at `ParquetSink(...)` construction before creating the
+    output directory): explicit `pa.dictionary(...)` (declare the underlying value type; Parquet
+    dictionary-encodes on disk automatically), unions, run-end encoded, intervals, empty structs,
+    zero-width fixed-size binary/lists, duplicate nested field names, `list_view`/`large_list_view`
+    on PyArrow `<25`, `FixedSizeList` on PyArrow `<26` (or non-nullable inside a nullable
+    container), and unsupported extension storage types. Out-of-range temporal values (e.g.
+    timestamps outside Python `datetime` bounds) are rejected per row at `append()` with
+    `RowRejected`.
+- **Healing:** when `retry_errors=True` succeeds for a previously failed ID on an `ErrorSink`, the
+  new success lands in a new data part while historical `__saturate/errors/*.jsonl` records remain
+  untouched. Success always wins: `read_output()` returns successes only and `read_errors()` omits
+  healed IDs by default.
 - **No invalid successes:** raise in `parse` for an HTTP 200 whose body fails your workload's
-  checks so it is recorded as a failure.
+  checks so it is recorded as a failure (and caught by `fail_fast` if systematic).
 
-## 5. Completion markers and stats
+## 5. Durability, completion markers, and stats
 
+- **Idempotent pending-flush retry:** if a flush fails partway through publishing its data part
+  and/or error file, `ParquetSink` and `JsonlSink` retain the prepared `_PendingFlush` under the
+  same stable filenames so retrying `flush()` converges idempotently without duplicating successes.
+  Calling `append()` or `append_error()` while a failed flush is still unacknowledged raises
+  `RuntimeError` (no append-behind-pending).
+- **Row accounting & completion markers:** before writing the marker, normal completion verifies
+  `rows_total == rows_done_prior + rows_deduped + rows_processed + rows_failed`, raising
+  `RowsLostError` (with no marker) if pipeline accounting disagrees.
 - `__saturate/completions/shard-{rank}.done` (`done`) is written last on normal return (omitted
   on any abnormal exit). Markers are advisory and sticky; they do not certify best-effort
   telemetry/stats writes, and resume never reads them.
 - `stats-{rank}.json` holds exact final `Stats` (§7) plus `rank`/`world` (best-effort write).
-- Before writing the marker, normal completion verifies
-  `rows_total == rows_done_prior + rows_deduped + rows_processed + rows_failed`, raising
-  `RowsLostError` (with no marker) if pipeline accounting disagrees.
 
 ## 6. Telemetry
 
@@ -178,9 +270,7 @@ telemetry `cut:*` reason), `bound_by` (counts by verdict, excluding `null`), `fi
 - **No output ordering** and **no deduplication beyond `id`**.
 - **One request per row** (rollouts, batching, and fan-out compose outside `pump()`).
 - **No price estimation:** observed tokens and latencies only.
-- **No automatic schema migration:** without `schema=`, a pinned type never moves and reloads
-  from the newest readable part on resume; concurrent shards without `schema=` can disagree.
-
-*Legacy compatibility:* 0.5 still reads legacy 0.4 inline `[id, error]` parts/manifests and
-pre-0.3 `_manifest/` sidecars on resume, `read_output()`, and `read_errors()`. Prefer a fresh
-output directory when upgrading from 0.4 so all parts share the clean success-only schema.
+- **No dynamic schema inference or automatic migration:** `ParquetSink` requires a fixed `schema=`
+  and verifies existing part footers against it before writing; use `JsonlSink` when row shapes
+  vary. Pre-0.5 `_manifest/` directories and inline-`error` Parquet parts are rejected loudly —
+  finish or read them with `saturate 0.4.x`, or write `0.5.0` output to a fresh directory.

@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#     "saturate[hf]",
+#     "saturate[hf]>=0.5.0",
 # ]
 # ///
 """Quickstart: data -> model -> nicer data, one GPU Job.
@@ -22,7 +22,7 @@ import sys
 
 from huggingface_hub import HfApi
 
-from saturate import Engine, dataset_rows, pump
+from saturate import Engine, ParquetSink, dataset_rows, pump
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
@@ -61,7 +61,7 @@ def main() -> None:
             to_request,
             parse,
             endpoint,
-            f"hf://datasets/{repo}/data",
+            ParquetSink(f"hf://datasets/{repo}/data", schema={"instruction": str, "response": str}),
         )
     unresolved = stats.rows_failed + stats.rows_errored_prior
     if unresolved:

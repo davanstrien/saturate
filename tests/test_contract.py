@@ -35,7 +35,7 @@ import random
 import threading
 import time
 from types import SimpleNamespace
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 
 import fsspec
 import pyarrow.parquet as pq
@@ -124,23 +124,19 @@ def scaled_retry_budget(monkeypatch):
     monkeypatch.setattr(saturate.transport, "BACKOFF_BASE_S", 0.01)
 
 
-class _Gated:
+class _Gated(saturate.pipeline.Results):
     """The results, passed on, but after the first one it waits for `gate`: a consumer that is
-    busy while the pipeline keeps finishing rows behind it. Stopping and taking waiting rows go
-    straight to the real results, as drain uses them on a cancel."""
+    busy while the pipeline keeps finishing rows behind it."""
 
-    def __init__(self, results, gate: asyncio.Event):
-        self._results, self._gate, self._first = results, gate, True
-        self.stop, self.take_waiting = results.stop, results.take_waiting
+    def __init__(self, results: saturate.pipeline.Results, gate: asyncio.Event):
+        super().__init__(results._run)
+        self._gate, self._first = gate, True
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
+    async def __anext__(self) -> Done:
         if not self._first:
             await self._gate.wait()
         self._first = False
-        return await self._results.__anext__()
+        return await super().__anext__()
 
 
 async def pipeline(
@@ -153,6 +149,7 @@ async def pipeline(
     parse=None,
     clients=None,
     gate: asyncio.Event | None = None,
+    fail_fast: int = 32,
     **kw,
 ):
     """The functional layer end to end: AdaptiveClient -> through -> drain. With `gate`, the
@@ -163,7 +160,11 @@ async def pipeline(
         async with through(
             client, stream(data), to_request or default_to_request, parse or default_parse, **kw
         ) as results:
-            return await drain(_Gated(results, gate) if gate is not None else results, sink)
+            return await drain(
+                _Gated(results, gate) if gate is not None else results,
+                sink,
+                fail_fast=fail_fast,
+            )
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -177,6 +178,9 @@ def stub():
 
 def default_to_request(row):
     return {"model": "stub", "messages": [{"role": "user", "content": row["text"]}]}
+
+
+REPLY_SCHEMA = {"reply": str}
 
 
 def default_parse(row, resp):
@@ -193,7 +197,7 @@ def rows(n, start=0):
 
 
 def on_disk(path) -> set[str]:
-    return ParquetSink(str(path)).existing_ids()
+    return saturate.existing_ids(str(path))
 
 
 async def until(condition, what: str, wait_s: float = 10.0) -> None:
@@ -277,13 +281,13 @@ class RecordingSink:
         self.flushed = 0
         self.fail_append_at, self.fail_flush = fail_append_at, fail_flush
 
-    def existing_ids(self, retry_errors=False):
+    def success_ids(self):
         return set()
 
-    def append(self, record):
+    def append(self, id, row, /):
         if self.fail_append_at is not None and len(self.appended) == self.fail_append_at:
             raise SinkBoom("append failed")
-        self.appended.append(record)
+        self.appended.append({"id": id, **row})
 
     def flush(self):
         if self.fail_flush:
@@ -310,7 +314,11 @@ def test_source_failure_lands_the_submitted_rows_then_raises(stub, tmp_path):
         raise SourceBoom("source died at row 10")
 
     with pytest.raises(SourceBoom):
-        run_checked(lambda: pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), flush_every=1000)))
+        run_checked(
+            lambda: pipeline(
+                stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000)
+            )
+        )
     assert on_disk(tmp_path) == {f"r{i}" for i in range(10)}
 
 
@@ -338,7 +346,7 @@ def test_fatal_cancels_in_flight_rows_instead_of_waiting_for_them(stub, tmp_path
             lambda: pipeline(
                 stub.endpoint,
                 rows(2),
-                ParquetSink(str(tmp_path)),
+                ParquetSink(str(tmp_path), REPLY_SCHEMA),
                 to_request=to_request_fatal_on_r1,
                 prepare_workers=1,
             )
@@ -376,7 +384,7 @@ def test_fatal_lands_every_row_that_completed_before_it(stub, tmp_path):
         await pipeline(
             stub.endpoint,
             rows(3),
-            ParquetSink(str(tmp_path), flush_every=1000),
+            ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000),
             to_request=to_request_fatal_on_r2,
             parse=recording_parse,
             prepare_workers=1,
@@ -394,7 +402,11 @@ def test_fail_fast_stores_nothing_when_every_early_row_fails(stub, tmp_path):
     with pytest.raises(FatalTransportError, match="first 4 rows all failed"):
         run_checked(
             lambda: pipeline(
-                stub.endpoint, rows(20), ParquetSink(str(tmp_path)), window=Fixed(1), fail_fast=4
+                stub.endpoint,
+                rows(20),
+                ParquetSink(str(tmp_path), REPLY_SCHEMA),
+                window=Fixed(1),
+                fail_fast=4,
             )
         )
     assert on_disk(tmp_path) == set()
@@ -406,12 +418,18 @@ def test_fail_fast_releases_the_held_errors_once_a_row_succeeds(stub, tmp_path):
     early = {"row 0", "row 1", "row 2"}
     stub.status_for = lambda request: 400 if content(request) in early else 200
     stats = run_checked(
-        lambda: pipeline(stub.endpoint, rows(10), ParquetSink(str(tmp_path)), window=Fixed(1), fail_fast=8)
+        lambda: pipeline(
+            stub.endpoint,
+            rows(10),
+            ParquetSink(str(tmp_path), REPLY_SCHEMA),
+            window=Fixed(1),
+            fail_fast=8,
+        )
     )
     assert (stats.rows_processed, stats.rows_failed) == (7, 3)
-    sink = ParquetSink(str(tmp_path))
-    assert sink.existing_ids() == {f"r{i}" for i in range(10)}
-    assert sink.existing_ids(retry_errors=True) == {f"r{i}" for i in range(3, 10)}
+    sink = ParquetSink(str(tmp_path), REPLY_SCHEMA)
+    assert sink.success_ids() | sink.error_ids() == {f"r{i}" for i in range(10)}
+    assert sink.success_ids() == {f"r{i}" for i in range(3, 10)}
 
 
 def test_a_sink_failure_raises_its_own_error_and_stops_the_requests(stub):
@@ -448,7 +466,7 @@ def test_caller_cancellation_lands_the_completed_rows_and_cleans_up(stub, tmp_pa
             parsed.append(f"r{row['text'].split()[-1]}")
             return default_parse(row, resp)
 
-        sink = ParquetSink(str(tmp_path), flush_every=1000)
+        sink = ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000)
         task = asyncio.ensure_future(
             pipeline(stub.endpoint, rows(200), sink, parse=recording_parse, clients=clients, gate=never)
         )
@@ -475,7 +493,13 @@ def test_a_second_cancel_does_not_hang_the_run(stub, tmp_path):
             return default_parse(row, resp)
 
         task = asyncio.ensure_future(
-            pipeline(stub.endpoint, rows(200), ParquetSink(str(tmp_path)), parse=recording_parse, gate=never)
+            pipeline(
+                stub.endpoint,
+                rows(200),
+                ParquetSink(str(tmp_path), REPLY_SCHEMA),
+                parse=recording_parse,
+                gate=never,
+            )
         )
         await until(lambda: len(parsed) >= 6, "six rows parsed")
         task.cancel()
@@ -543,7 +567,9 @@ def test_an_input_stuck_in_next_does_not_hold_up_a_cancel(stub, tmp_path):
         yield from rows(3, start=3)
 
     async def go():
-        task = asyncio.ensure_future(pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path))))
+        task = asyncio.ensure_future(
+            pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA))
+        )
         await until(lambda: stub.requests >= 3, "three rows sent")
         await asyncio.sleep(0.1)
         task.cancel()
@@ -564,13 +590,13 @@ def test_a_cancel_waits_for_a_write_in_progress(stub, tmp_path):
 
     class SlowFlush(ParquetSink):
         def flush(self):
-            if self._buf:
+            if self.buffered_since() is not None:
                 flushing.set()
                 time.sleep(0.5)
             super().flush()
 
     async def go():
-        sink = SlowFlush(str(tmp_path), flush_every=5)
+        sink = SlowFlush(str(tmp_path), REPLY_SCHEMA, flush_every=5)
         task = asyncio.ensure_future(pipeline(stub.endpoint, rows(200), sink))
         await until(flushing.is_set, "a flush in progress")
         task.cancel()
@@ -581,17 +607,16 @@ def test_a_cancel_waits_for_a_write_in_progress(stub, tmp_path):
     assert len(on_disk(tmp_path)) >= 5  # the flush in progress finished: its rows are readable
 
 
-def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, tmp_path, monkeypatch):
+def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, tmp_path):
     """With writing slower than the engine, rows started but not yet written stay bounded by the
-    backlog and the writer's queue, and the ticks name the sink, not the engine."""
-    monkeypatch.setattr(saturate.writer, "WRITER_QUEUE", 4)
+    shared backlog, and the ticks name the sink, not the engine."""
     appended: list[str] = []
 
     class SlowSink(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             time.sleep(0.01)
-            appended.append(record["id"])
-            super().append(record)
+            appended.append(id)
+            super().append(id, row)
 
     ticks: list[Tick] = []
     most_waiting = 0
@@ -600,7 +625,7 @@ def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, t
         nonlocal most_waiting
         async with AdaptiveClient(stub.endpoint, window=Fixed(4), on_tick=ticks.append) as client:
             async with through(
-                client, stream(rows(200)), default_to_request, default_parse, backlog=8, fail_fast=0
+                client, stream(rows(200)), default_to_request, default_parse, backlog=8
             ) as results:
                 run = asyncio.ensure_future(drain(results, SlowSink()))
                 while not run.done():
@@ -610,11 +635,60 @@ def test_a_slow_sink_bounds_the_rows_waiting_and_is_named_the_bottleneck(stub, t
 
     stats = run_checked(go)
     assert stats.rows_processed == 200
-    # started but not written: the backlog (8, in flight included), the writer's queue (4), a
-    # batch in the writer (at most the queue again), the row drain holds and the row being
-    # appended: never the 200 an unbounded queue allows
-    assert most_waiting <= 8 + 4 + 4 + 1 + 1, most_waiting
+    # Shared backlog=8 bounds started-but-not-yet-appended rows (plus at most 1 row mid-append).
+    assert most_waiting <= 9, most_waiting
     assert any(t["bound_by"] == "sink" for t in ticks), [t["bound_by"] for t in ticks]
+
+
+def test_drain_writer_failure_stops_producer_and_restores_results_release(stub):
+    """If drain() fails inside `async with through(...)` and the caller catches the write error
+    and continues reading `results`, deferred release is restored and the producer was stopped —
+    so iterating `results` completes cleanly with no deadlock."""
+
+    class FailingSink(RecordingSink):
+        def append(self, id, row, /):
+            raise OSError("disk full")
+
+    async def go():
+        async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
+            async with through(
+                client, stream(rows(3)), default_to_request, default_parse, backlog=1
+            ) as results:
+                with pytest.raises(OSError, match="disk full"):
+                    await drain(results, FailingSink())
+                # Restored non-deferred mode & stopped producer: draining remaining results ends cleanly.
+                leftover = [d async for d in results]
+                return leftover
+
+    asyncio.run(asyncio.wait_for(go(), timeout=5.0))
+
+
+def test_custom_async_iterable_with_failed_attr_does_not_suppress_flush_error():
+    """An arbitrary AsyncIterable[Done] carrying an unrelated `.failed` attribute must never
+    suppress a final sink.flush() failure or the Option A EOF fail_fast check."""
+
+    class CustomStream:
+        failed = 1
+
+        def __init__(self, items: list[Done]):
+            self._items = items
+
+        def __aiter__(self):
+            return self._gen()
+
+        async def _gen(self):
+            for item in self._items:
+                yield item
+
+    class FlushFailingSink(RecordingSink):
+        def flush(self):
+            raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        asyncio.run(drain(CustomStream([Done("r0", {}, {"reply": "ok"}, None)]), FlushFailingSink()))
+
+    with pytest.raises(FatalTransportError, match="all 1 rows failed"):
+        asyncio.run(drain(CustomStream([Done("r0", {}, None, "http 500")]), RecordingSink(), fail_fast=5))
 
 
 # --- cancellation and failure edges ---------------------------------------------------------
@@ -633,7 +707,11 @@ def test_a_cancel_landing_as_a_row_is_handed_over_loses_nothing(stub, tmp_path):
     async def go():
         holder["task"] = asyncio.current_task()
         await pipeline(
-            stub.endpoint, rows(1), ParquetSink(str(tmp_path)), parse=parse_then_cancel, fail_fast=0
+            stub.endpoint,
+            rows(1),
+            ParquetSink(str(tmp_path), REPLY_SCHEMA),
+            parse=parse_then_cancel,
+            fail_fast=0,
         )
 
     with pytest.raises(asyncio.CancelledError):
@@ -647,11 +725,11 @@ def test_a_cancel_after_the_input_ends_still_writes_every_row(tmp_path):
     first_append = threading.Event()
 
     class SlowFirst(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             if not first_append.is_set():
                 first_append.set()
                 time.sleep(0.25)
-            super().append(record)
+            super().append(id, row)
 
     async def finished_rows():
         for i in range(6):
@@ -689,37 +767,41 @@ def test_a_failed_write_wakes_a_drain_waiting_for_the_next_row(tmp_path):
     assert time.monotonic() - t < 5.0
 
 
-def test_a_backlog_smaller_than_fail_fast_is_refused(stub):
-    async def go():
-        async with AdaptiveClient(stub.endpoint) as client:
-            async with through(
-                client, stream(rows(3)), default_to_request, default_parse, backlog=8, fail_fast=32
-            ):
-                pass
+def test_backlog_smaller_than_fail_fast_completes_without_deadlock(stub, tmp_path):
+    """Because fail_fast lives in drain() (not through()), backlog < fail_fast is valid and
+    never deadlocks even when early failures exceed backlog."""
+    stub.status_for = lambda request: 400 if int(content(request).split()[-1]) < 10 else 200
 
-    with pytest.raises(ValueError, match="smaller than fail_fast"):
-        run_checked(go)
+    async def go():
+        async with AdaptiveClient(stub.endpoint, window=Fixed(2)) as client:
+            async with through(
+                client, stream(rows(15)), default_to_request, default_parse, backlog=4
+            ) as results:
+                return await drain(results, ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=32)
+
+    stats = run_checked(go)
+    assert (stats.rows_processed, stats.rows_failed) == (5, 10)
+    assert on_disk(tmp_path) == {f"r{i}" for i in range(15)}
 
 
 def test_backlog_zero_is_refused(stub):
     """Explicit backlog <= 0 must not silently fall back to the default backlog or deadlock."""
 
-    for bad_backlog, fail_fast in [(0, 32), (0, 0), (-1, 0)]:
+    for bad_backlog in (0, -1):
 
-        async def go(b=bad_backlog, ff=fail_fast):
+        async def go(b=bad_backlog):
             async with AdaptiveClient(stub.endpoint) as client:
-                async with through(
-                    client, stream(rows(3)), default_to_request, default_parse, backlog=b, fail_fast=ff
-                ):
+                async with through(client, stream(rows(3)), default_to_request, default_parse, backlog=b):
                     pass
 
         with pytest.raises(ValueError, match="at least 1"):
             run_checked(go)
 
 
-def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
-    """One row failed (held back: no success yet), then the input stalls and the caller cancels.
-    The failed row finished, so its error row lands."""
+def test_a_cancel_before_first_success_stores_nothing_under_fail_fast(stub, tmp_path):
+    """Option A: when fail_fast is active and a run is cancelled before any row has succeeded,
+    held early errors are discarded (0 stored) so a re-run retries them; cancelling AFTER a
+    success still lands waiting rows cleanly."""
     stub.status_for = lambda request: 400
     released = threading.Event()
 
@@ -728,9 +810,11 @@ def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
         released.wait(10)
 
     async def go():
-        task = asyncio.ensure_future(pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path))))
+        task = asyncio.ensure_future(
+            pipeline(stub.endpoint, source(), ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=32)
+        )
         await until(lambda: stub.requests >= 1, "the row sent")
-        await asyncio.sleep(0.2)  # its 400 is back and held
+        await asyncio.sleep(0.2)  # its 400 is back and held in _Writer._held
         task.cancel()
         result = (await asyncio.gather(task, return_exceptions=True))[0]
         released.set()
@@ -738,7 +822,160 @@ def test_a_cancel_lands_failures_held_back_by_fail_fast(stub, tmp_path):
 
     outcome = run_checked(go)
     assert isinstance(outcome, asyncio.CancelledError)
-    assert on_disk(tmp_path) == {"r0"}  # stored as an error row
+    assert on_disk(tmp_path) == set()  # 0 stored so re-run retries r0
+
+    # Once a success has landed, a later cancel still flushes both successes and later failures.
+    after_dir = tmp_path / "after_success"
+    stub.status_for = lambda request: 200 if content(request) == "row 0" else 400
+    released2 = threading.Event()
+
+    def source2():
+        yield from rows(2)
+        released2.wait(10)
+
+    async def go2():
+        task = asyncio.ensure_future(
+            pipeline(
+                stub.endpoint,
+                source2(),
+                ParquetSink(str(after_dir), REPLY_SCHEMA),
+                window=Fixed(1),
+                fail_fast=32,
+            )
+        )
+        await until(lambda: stub.requests >= 3, "both rows sent")
+        await asyncio.sleep(0.2)
+        task.cancel()
+        result = (await asyncio.gather(task, return_exceptions=True))[0]
+        released2.set()
+        return result
+
+    outcome2 = run_checked(go2)
+    assert isinstance(outcome2, asyncio.CancelledError)
+    assert on_disk(after_dir) == {"r0", "r1"}
+
+
+def test_unified_fail_fast_catches_systemic_schema_and_filesink_rejections(stub, tmp_path):
+    """Writer-owned fail_fast catches systemic ParquetSink schema mismatches AND systemic
+    FileSink wrong-key rejections with FatalTransportError and 0 stored rows/files."""
+    pq_dir = tmp_path / "pq_bad"
+    with pytest.raises(FatalTransportError, match="the first 4 rows all failed"):
+        pump(
+            rows(20),
+            default_to_request,
+            lambda row, body: {"reply": 12345},  # schema expects str -> RowRejected
+            endpoint=stub.endpoint,
+            output=ParquetSink(str(pq_dir), REPLY_SCHEMA),
+            window=Fixed(1),
+            fail_fast=4,
+        )
+    assert on_disk(pq_dir) == set()
+    assert list(saturate.read_errors(pq_dir)) == []
+
+    fs_dir = tmp_path / "fs_bad"
+    fs_sink = saturate.FileSink(fs_dir, ext=".txt", key="text")
+    with pytest.raises(FatalTransportError, match="the first 4 rows all failed"):
+        pump(
+            rows(20),
+            default_to_request,
+            lambda row, body: {"wrong_key": "hello"},  # missing 'text' -> RowRejected
+            endpoint=stub.endpoint,
+            output=fs_sink,
+            window=Fixed(1),
+            fail_fast=4,
+        )
+    assert fs_sink.success_ids() == set()
+    assert list(fs_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure_mode", ["http", "parse", "schema"])
+def test_fail_fast_option_a_short_run_all_failed_aborts_with_zero_stored(stub, tmp_path, failure_mode):
+    """Option A short-run EOF: a 5-row run with fail_fast=32 where all 5 rows fail (HTTP,
+    parse(), or RowRejected) raises FatalTransportError and persists 0 errors."""
+    if failure_mode == "http":
+        stub.status_for = lambda request: 400
+
+    def parse_fn(row, body):
+        if failure_mode == "parse":
+            raise ValueError("bad parse")
+        if failure_mode == "schema":
+            return {"reply": 999}  # expects str -> RowRejected
+        return default_parse(row, body)
+
+    out = tmp_path / failure_mode
+    with pytest.raises(FatalTransportError, match="all 5 rows failed"):
+        pump(
+            rows(5),
+            default_to_request,
+            parse_fn,
+            endpoint=stub.endpoint,
+            output=ParquetSink(str(out), REPLY_SCHEMA),
+            window=Fixed(2),
+            fail_fast=32,
+        )
+    assert on_disk(out) == set()
+    assert list(saturate.read_errors(out)) == []
+    assert list(out.glob("__saturate/completions/*.done")) == []
+
+
+def test_fail_fast_option_a_empty_and_all_resumed_runs_succeed_cleanly(stub, tmp_path):
+    """0-row input and all-resumed runs have 0 held failures and finish cleanly under fail_fast=32."""
+    empty_dir = tmp_path / "empty"
+    s_empty = pump(
+        [],
+        default_to_request,
+        default_parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(empty_dir), REPLY_SCHEMA),
+        fail_fast=32,
+    )
+    assert (s_empty.rows_processed, s_empty.rows_failed) == (0, 0)
+
+    res_dir = tmp_path / "resumed"
+    pump(
+        rows(3),
+        default_to_request,
+        default_parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(res_dir), REPLY_SCHEMA),
+        window=Fixed(2),
+        fail_fast=32,
+    )
+    s_res = pump(
+        rows(3),
+        default_to_request,
+        default_parse,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(res_dir), REPLY_SCHEMA),
+        window=Fixed(2),
+        fail_fast=32,
+    )
+    assert (s_res.rows_done_prior, s_res.rows_processed, s_res.rows_failed) == (3, 0, 0)
+
+
+def test_fail_fast_mixed_early_http_and_schema_failures_release_on_first_success(stub, tmp_path):
+    """3 early failures (mix of HTTP 400 and RowRejected) are held until row 4 succeeds, then
+    row 4 + all 3 held errors persist with exact stats and error_counts."""
+    stub.status_for = lambda request: 400 if content(request) in {"row 0", "row 2"} else 200
+
+    def parse_fn(row, body):
+        if row["text"] == "row 1":
+            return {"reply": 12345}  # RowRejected -> schema error
+        return default_parse(row, body)
+
+    stats = pump(
+        rows(4),
+        default_to_request,
+        parse_fn,
+        endpoint=stub.endpoint,
+        output=ParquetSink(str(tmp_path), REPLY_SCHEMA),
+        window=Fixed(1),
+        fail_fast=10,
+    )
+    assert (stats.rows_processed, stats.rows_failed) == (1, 3)
+    assert stats.error_counts == {"http 400": 2, "schema": 1}
+    assert dict(saturate.read_output(tmp_path)) == {"r3": {"reply": "echo: row 3"}}
+    assert set(dict(saturate.read_errors(tmp_path))) == {"r0", "r1", "r2"}
 
 
 def test_a_client_can_be_entered_again(stub):
@@ -794,27 +1031,52 @@ def test_through_needs_the_client_entered(stub):
 
 
 def test_the_reader_reads_at_most_read_ahead_rows_beyond_what_was_taken(stub):
-    """Nobody reads the results and the backlog is 2: the feeder stops after a few rows. The
-    reader may run READ_AHEAD rows ahead of what the feeder took, and no further."""
-    read = 0
+    """Nobody reads the results: with small backlog=2, the reader scales read-ahead down to
+    min(READ_AHEAD, backlog); with a large backlog, read-ahead caps at READ_AHEAD."""
+    small_read = 0
 
-    def counting_source():
-        nonlocal read
+    def small_source():
+        nonlocal small_read
         for item in rows(1000):
-            read += 1
+            small_read += 1
             yield item
 
-    async def go():
+    async def go_small():
         async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
             async with through(
-                client, counting_source(), default_to_request, default_parse, backlog=2, fail_fast=0
+                client, small_source(), default_to_request, default_parse, backlog=2
             ) as results:
-                await asyncio.sleep(0.5)  # the feeder is stuck on the backlog; the reader runs ahead
+                await asyncio.sleep(0.2)  # the feeder is stuck on backlog=2; read_ahead scales down to 2
                 await results.stop()
 
-    run_checked(go)
+    run_checked(go_small)
+    assert 2 <= small_read <= 4, small_read  # 2 in backlog + at most 2 read ahead
+
+    large_read = 0
+
+    def large_source():
+        nonlocal large_read
+        for item in rows(1000):
+            large_read += 1
+            yield item
+
+    async def go_large():
+        # Slow the server so the feeder stalls on prepare/backlog with room > READ_AHEAD.
+        old_latency = stub.latency_s
+        stub.latency_s = 1.0
+        try:
+            async with AdaptiveClient(stub.endpoint, window=Fixed(1)) as client:
+                async with through(
+                    client, large_source(), default_to_request, default_parse, backlog=200
+                ) as results:
+                    await asyncio.sleep(0.2)
+                    await results.stop()
+        finally:
+            stub.latency_s = old_latency
+
+    run_checked(go_large)
     ahead = saturate.pipeline.READ_AHEAD
-    assert ahead <= read <= ahead + 3, read  # the feeder took at most 3 (2 placed, 1 waiting)
+    assert ahead <= large_read <= ahead + 6, large_read  # <= 4 in prepare + 1 waiting + READ_AHEAD
 
 
 def test_an_input_error_before_a_write_failure_is_the_error_raised(tmp_path):
@@ -822,7 +1084,7 @@ def test_an_input_error_before_a_write_failure_is_the_error_raised(tmp_path):
     came first, so it is the one raised (the write failure is logged)."""
 
     class SlowThenFails(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             time.sleep(0.1)
             raise OSError("write failed")
 
@@ -836,7 +1098,7 @@ def test_an_input_error_before_a_write_failure_is_the_error_raised(tmp_path):
 
 def test_a_cancel_before_a_write_failure_stays_a_cancel(tmp_path):
     class SlowThenFails(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             time.sleep(0.3)
             raise OSError("write failed")
 
@@ -860,9 +1122,9 @@ def test_a_second_cancel_stops_the_waiting_while_a_write_is_stuck(tmp_path):
     unstuck = threading.Event()
 
     class Stuck(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             unstuck.wait(10)
-            super().append(record)
+            super().append(id, row)
 
     async def one_then_quiet():
         yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
@@ -886,37 +1148,38 @@ def test_a_second_cancel_stops_the_waiting_while_a_write_is_stuck(tmp_path):
     assert task.cancelled() and waited < 1.0
 
 
-def test_a_second_cancel_during_the_hand_over_detaches_and_the_rows_still_land(monkeypatch):
-    """Ten finished rows wait while the writer is stuck on a write and its queue holds one. A
-    first cancel starts the hand-over; a second ends drain at once. The writing goes on by
-    itself: once unstuck, every row is written, in order, before the writer stops."""
-    monkeypatch.setattr(saturate.writer, "WRITER_QUEUE", 1)
+def test_a_second_cancel_during_the_hand_over_detaches_and_the_rows_still_land():
+    """Ten finished rows wait while the writer is stuck in `append()`. A first cancel starts
+    the hand-over; a second ends drain at once. The writing goes on by itself: once unstuck,
+    every row is written, in order, before the writer stops."""
     unstuck = threading.Event()
 
     class Stuck(RecordingSink):
-        def append(self, record):
+        def append(self, id, row, /):
             unstuck.wait(10)
-            super().append(record)
+            super().append(id, row)
 
-    class TenWaiting:
+    class TenWaiting(saturate.pipeline.Results):
         """One row, then nothing more arrives; ten more already finished and waiting."""
 
         def __init__(self):
+            super().__init__(cast(Any, SimpleNamespace(failure=None)))
             self.first = True
 
-        def __aiter__(self):
-            return self
+        def release(self, n: int = 1) -> None:
+            pass
 
-        async def __anext__(self):
+        async def __anext__(self) -> Done:
             if self.first:
                 self.first = False
                 return Done("r0", {}, {"reply": "x"}, None)
             await asyncio.sleep(30)
+            raise StopAsyncIteration
 
-        async def stop(self):
+        async def stop(self) -> None:
             pass
 
-        def take_waiting(self):
+        def take_waiting(self) -> list[Done]:
             return [Done(f"r{i}", {}, {"reply": "x"}, None) for i in range(1, 11)]
 
     sink = Stuck()
@@ -951,7 +1214,9 @@ def test_a_zero_flush_interval_means_no_timer():
 
 def test_any_2xx_is_a_success(stub, tmp_path, no_retries):
     stub.status_for = lambda request: 201
-    stats = run_checked(lambda: pipeline(stub.endpoint, rows(3), ParquetSink(str(tmp_path)), fail_fast=0))
+    stats = run_checked(
+        lambda: pipeline(stub.endpoint, rows(3), ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=0)
+    )
     assert (stats.rows_processed, stats.rows_failed) == (3, 0)
 
 
@@ -985,7 +1250,9 @@ def test_a_proxy_page_for_every_request_ends_the_run_through_the_breaker(stub, t
     stays open and the run ends when the breaker gives up."""
     stub.raw_for = lambda request: b"<html>maintenance</html>"
     with pytest.raises(FatalTransportError, match="not coming back"):
-        run_checked(lambda: pipeline(stub.endpoint, rows(20), ParquetSink(str(tmp_path)), fail_fast=0))
+        run_checked(
+            lambda: pipeline(stub.endpoint, rows(20), ParquetSink(str(tmp_path), REPLY_SCHEMA), fail_fast=0)
+        )
     assert stub.probes == 0 and stub.requests >= 4  # real trials only; never closed on the page
 
 
@@ -1001,11 +1268,13 @@ def test_a_flush_error_on_a_run_that_did_not_fail_is_raised(stub):
 
 def test_a_later_row_does_not_restart_the_flush_interval(tmp_path, monkeypatch):
     """Actual ParquetSink clock: r1 joining r0's buffer does not reset the oldest-row age."""
+    import saturate._store
+
     now = [10.0]
     clock = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
-    monkeypatch.setattr(saturate.sink, "time", clock)
+    monkeypatch.setattr(saturate._store, "time", clock)
     monkeypatch.setattr(saturate.writer, "time", clock)
-    sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.5)
+    sink = ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000, flush_interval_s=0.5)
     buffered_since = sink_hooks(sink).buffered_since
     assert buffered_since is not None
     writer = saturate.writer._Writer(sink, saturate.Stats())
@@ -1027,7 +1296,7 @@ def _flush_ids(tmp_path):
             yield Done("r0", {"text": "row 0"}, {"reply": "x"}, None)
             await release.wait()
 
-        sink = ParquetSink(str(tmp_path), flush_every=1000, flush_interval_s=0.05)
+        sink = ParquetSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000, flush_interval_s=0.05)
         task = asyncio.ensure_future(drain(source(), sink))
         await until(lambda: bool(list(tmp_path.glob("part-*.parquet"))), "a part flushed while open")
         release.set()
@@ -1067,7 +1336,7 @@ def test_a_trickling_stream_cannot_hold_a_row_past_the_flush_interval(tmp_path):
                 super().flush()
                 loop.call_soon_threadsafe(flushed.set)
 
-        sink = TimingSink(str(tmp_path), flush_every=1000, flush_interval_s=0.25)
+        sink = TimingSink(str(tmp_path), REPLY_SCHEMA, flush_every=1000, flush_interval_s=0.25)
         task = asyncio.ensure_future(drain(source(), sink))
         try:
             await asyncio.wait_for(flushed.wait(), timeout=1.0)
@@ -1105,7 +1374,7 @@ def test_the_default_retry_budget_holds_a_retry_of_a_slow_request(
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(1),
         read_timeout=1.0,
         retry_budget_s=retry_budget_s,
@@ -1131,7 +1400,7 @@ def test_a_row_whose_attempts_fail_differently_keeps_the_first_failure(stub, tmp
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(1),
         retry_budget_s=10.0,
         fail_fast=0,
@@ -1154,7 +1423,7 @@ def test_a_response_with_malformed_usage_lands_its_row(stub, tmp_path):
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(1),
         fail_fast=0,
     )
@@ -1600,7 +1869,7 @@ def test_a_run_that_loses_a_row_raises_and_writes_no_marker(stub, tmp_path, monk
             default_to_request,
             default_parse,
             endpoint=stub.endpoint,
-            output=str(tmp_path),
+            output=ParquetSink(tmp_path, REPLY_SCHEMA),
             window=Fixed(2),
             fail_fast=0,
         )
@@ -1610,7 +1879,7 @@ def test_a_run_that_loses_a_row_raises_and_writes_no_marker(stub, tmp_path, monk
         default_to_request,
         default_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, REPLY_SCHEMA),
         window=Fixed(2),
         fail_fast=0,
     )  # the re-run fills the gap
@@ -1627,7 +1896,7 @@ def test_writer_flush_due_in_returns_none_after_failure(tmp_path):
     from saturate.stats import Stats
     from saturate.writer import _Writer
 
-    sink = ParquetSink(tmp_path / "out", flush_every=100, flush_interval_s=0.01)
+    sink = ParquetSink(tmp_path / "out", REPLY_SCHEMA, flush_every=100, flush_interval_s=0.01)
     w = _Writer(sink, Stats())
     try:
         w._oldest_unflushed = time.monotonic() - 10.0  # overdue
@@ -1670,3 +1939,300 @@ def test_duck_typed_controller_without_last_reason_runs_ticks(monkeypatch):
     asyncio.run(exercise())
     assert ctrl.calls >= 1
     assert seen_ticks and all(t["reason"] == "hold" for t in seen_ticks)
+
+
+@pytest.mark.internals
+def test_pump_cancel_during_success_ids_never_races_flush(stub):
+    """Cancelling pump() on an ordinary iterable while custom Sink.success_ids() is still
+    running must never start the writer or race flush() against success_ids()."""
+    in_scan = threading.Event()
+    release_scan = threading.Event()
+    race_seen = False
+    flushed = 0
+
+    class SlowScanSink:
+        def success_ids(self) -> set[str]:
+            in_scan.set()
+            release_scan.wait(5.0)
+            return set()
+
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            nonlocal race_seen
+            if not release_scan.is_set():
+                race_seen = True
+
+        def flush(self) -> None:
+            nonlocal race_seen, flushed
+            if not release_scan.is_set():
+                race_seen = True
+            flushed += 1
+
+    async def go():
+        task = asyncio.create_task(
+            saturate._pump(
+                rows(3),
+                default_to_request,
+                default_parse,
+                endpoint=stub.endpoint,
+                sink=SlowScanSink(),
+                window=Fixed(2),
+                shard=(0, 1),
+                read_timeout=None,
+                route="/chat/completions",
+                extra_headers=None,
+                retry_errors=False,
+                id_key=None,
+                id_fn=None,
+            )
+        )
+        await until(in_scan.is_set, "success_ids started")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release_scan.set()
+
+    run_checked(go)
+    assert not race_seen
+    assert flushed == 0
+
+
+def test_drain_under_anyio_cancel_scope_flushes_cleanly():
+    """A single enclosing AnyIO CancelScope cancellation (e.g. move_on_after) must let
+    drain() finish handing over and flushing buffered rows, not trigger a spurious second
+    cancel."""
+    import anyio
+
+    in_append = threading.Event()
+    release_append = threading.Event()
+    flushed_before_exit = False
+
+    class BlockingSink(RecordingSink):
+        def append(self, id, row, /):
+            if id == "r0":
+                in_append.set()
+                release_append.wait(5.0)
+            super().append(id, row)
+
+    sink = BlockingSink()
+
+    async def source():
+        yield Done("r0", {}, {"reply": "ok0"}, None)
+        await asyncio.sleep(30)
+
+    async def go():
+        nonlocal flushed_before_exit
+        with anyio.CancelScope() as outer:
+
+            async def trigger():
+                await until(in_append.is_set, "writer entered append")
+                outer.cancel()
+                await asyncio.sleep(0.05)
+                release_append.set()
+
+            trig = asyncio.create_task(trigger())
+            try:
+                await drain(source(), sink)
+            finally:
+                flushed_before_exit = sink.flushed == 1
+                await trig
+        assert outer.cancelled_caught
+
+    run_checked(go)
+    assert flushed_before_exit
+    assert [r["id"] for r in sink.appended] == ["r0"]
+
+
+def test_drain_outer_anyio_cancel_during_final_flush_still_propagates():
+    """If an enclosing AnyIO CancelScope cancels during drain()'s final flush, the flush
+    completes durably first and cancellation is delivered right after."""
+    import anyio
+
+    in_flush = threading.Event()
+    release_flush = threading.Event()
+
+    class SlowFlushSink(RecordingSink):
+        def flush(self):
+            in_flush.set()
+            release_flush.wait(5.0)
+            super().flush()
+
+    sink = SlowFlushSink()
+
+    async def source():
+        yield Done("r0", {}, {"reply": "ok0"}, None)
+
+    async def go():
+        with anyio.CancelScope() as outer:
+
+            async def trigger():
+                await until(in_flush.is_set, "writer entered final flush")
+                outer.cancel()
+                await asyncio.sleep(0.05)
+                release_flush.set()
+
+            trig = asyncio.create_task(trigger())
+            try:
+                await drain(source(), sink)
+            finally:
+                await trig
+        assert outer.cancelled_caught
+
+    run_checked(go)
+    assert sink.flushed == 1
+    assert [r["id"] for r in sink.appended] == ["r0"]
+
+
+def test_independent_row_cancellation_fails_run_without_wedging_backlog():
+    """If a custom send() raises CancelledError independently of run cancellation, through()
+    must release its backlog permit and fail the run instead of wedging backlog=1."""
+
+    class CancellingClient:
+        def __init__(self, lim: AdaptiveLimiter) -> None:
+            self.limiter = lim
+
+        async def send(self, req, route="/chat/completions", on_admit=None):
+            if on_admit is not None:
+                on_admit()
+            raise asyncio.CancelledError("inner cancel")
+
+    async def go():
+        async with AdaptiveLimiter(Fixed(2)) as lim:
+            async with through(
+                cast(Any, CancellingClient(lim)),
+                rows(3),
+                lambda r: r,
+                lambda row, body: {"reply": "ok"},
+                backlog=1,
+            ) as results:
+                async for _ in results:
+                    pass
+
+    with pytest.raises(RuntimeError, match="cancelled independently"):
+        run_checked(go)
+
+
+def test_overlapping_limiter_and_client_entry_rejected_and_reentry_resets_counters():
+    """Nested/concurrent __aenter__ on an already-running AdaptiveLimiter or AdaptiveClient
+    fails fast without corrupting the active run; sequential re-entry clears per-run
+    ticks and retries_total."""
+    from saturate import AdaptiveClient
+    from saturate.core import Attempt
+
+    async def go():
+        lim = AdaptiveLimiter(Fixed(4))
+        async with lim:
+            lim.observe(Attempt(ok=False, retry=True))
+            await lim._tick()
+            assert lim.retries_total == 1 and len(lim.ticks) == 1
+            with pytest.raises(RuntimeError, match="already running"):
+                await lim.__aenter__()
+            assert lim.running
+        assert not lim.running
+        async with lim:
+            assert lim.retries_total == 0
+            assert lim.ticks == []
+
+        client = AdaptiveClient("http://127.0.0.1:1", Fixed(4))
+        async with client:
+            with pytest.raises(RuntimeError, match="already entered"):
+                await client.__aenter__()
+            assert client.limiter.running
+        assert client._client.closed
+
+    run_checked(go)
+
+
+def test_skip_done_snapshots_mutable_set_returned_by_custom_sink():
+    """If a custom sink returns its own mutable set from success_ids(), mutating that set
+    during iteration must not shift skip_done()'s prior-done membership or stats."""
+    from saturate.stats import Stats
+
+    class LiveSetSink:
+        def __init__(self) -> None:
+            self.ids = {"r0"}
+
+        def success_ids(self) -> set[str]:
+            return self.ids
+
+        def append(self, id: str, row: dict[str, Any], /) -> None:
+            self.ids.add(id)
+
+        def flush(self) -> None:
+            pass
+
+    sink = LiveSetSink()
+    stats = Stats()
+    kept: list[str] = []
+    for rid, _ in skip_done([("r0", {}), ("r1", {}), ("r2", {})], sink, stats=stats):
+        kept.append(rid)
+        sink.ids.add("r2")  # simulate in-run mutation of the sink's internal set
+    assert kept == ["r1", "r2"]
+    assert stats.rows_done_prior == 1
+
+
+def test_rolling_map_never_exceeds_window_on_larger_executor():
+    """rolling_map(..., window=2) must never have more than 2 calls in flight concurrently,
+    even when backed by an executor with more worker threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from saturate.source import rolling_map
+
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def work(x: int) -> int:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return x * 2
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        out = list(rolling_map(range(10), work, executor=pool, window=2))
+    assert out == [i * 2 for i in range(10)]
+    assert peak <= 2
+
+
+def test_enclosing_anyio_cancel_scope_does_not_misclassify_rows_as_independent_cancel(caplog):
+    """Cancelling an enclosing AnyIO CancelScope (e.g. move_on_after) around through()+drain()
+    must not trigger _row()'s independent-cancellation RuntimeError or log a bogus failure."""
+    import anyio
+
+    class SlowClient:
+        def __init__(self, lim: AdaptiveLimiter) -> None:
+            self.limiter = lim
+            self.started = asyncio.Event()
+
+        async def send(self, req, route="/chat/completions", on_admit=None):
+            if on_admit is not None:
+                on_admit()
+            self.started.set()
+            await asyncio.sleep(30)
+            return None, None
+
+    async def go():
+        async with AdaptiveLimiter(Fixed(2)) as lim:
+            client = SlowClient(lim)
+            with anyio.CancelScope() as outer:
+
+                async def trigger():
+                    await client.started.wait()
+                    outer.cancel()
+
+                trig = asyncio.create_task(trigger())
+                try:
+                    async with through(
+                        cast(Any, client), rows(2), lambda r: r, lambda b: {"reply": "ok"}
+                    ) as results:
+                        await drain(results, RecordingSink())
+                finally:
+                    await trig
+            assert outer.cancelled_caught
+
+    caplog.clear()
+    run_checked(go)
+    assert "cancelled independently" not in caplog.text

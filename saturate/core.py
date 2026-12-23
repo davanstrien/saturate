@@ -134,13 +134,14 @@ async def _wait_for_loop(task: asyncio.Task) -> asyncio.CancelledError | None:
     """Wait for a stopping controller loop to finish. A cancel of the caller is held until the
     loop has finished and then returned, to be raised; a second cancel stops the waiting."""
     caller_cancel = None
-    while not task.done():
-        try:
-            await asyncio.wait({task})  # never raises the loop's own cancellation
-        except asyncio.CancelledError as e:
-            if caller_cancel is not None:
-                raise
-            caller_cancel = e
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            try:
+                await asyncio.wait({task})  # never raises the loop's own cancellation
+            except asyncio.CancelledError as e:
+                if caller_cancel is not None:
+                    raise
+                caller_cancel = e
     return caller_cancel
 
 
@@ -352,9 +353,13 @@ class AdaptiveLimiter:
         return time.monotonic() - min(self._admitted.values()) if self._admitted else None
 
     async def __aenter__(self) -> AdaptiveLimiter:
+        if self.running:
+            raise RuntimeError("AdaptiveLimiter is already running; enter it sequentially, not concurrently")
         self._t0 = self._t_last = time.monotonic()
         self._closing = False  # entered again after an earlier exit: supervise the new loop
         self._counts = _TickCounts()  # fresh run: discard any unticked counts from a prior exit
+        self.ticks = []
+        self.retries_total = 0
         self._wait = dict.fromkeys(self._wait, 0.0)
         self._prep_n = 0
         self._source_n = 0
@@ -561,6 +566,8 @@ class AdaptiveClient:
         return client, limiter, breaker
 
     async def __aenter__(self) -> AdaptiveClient:
+        if self.limiter.running:
+            raise RuntimeError("AdaptiveClient is already entered; enter it sequentially, not concurrently")
         if self._client.closed:  # entered again after an earlier `async with`: start fresh
             self._client, self.limiter, self.breaker = self._build()
         try:

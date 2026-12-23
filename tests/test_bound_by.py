@@ -16,7 +16,7 @@ from stub_server import StubLimiter
 
 from saturate import AdaptiveClient, AdaptiveLimiter, Auto, Fixed, Stats, through
 from saturate.telemetry import Tick, advise_input, bound_by_counts, tick_record
-from saturate.transport import Attempt
+from saturate.transport import Attempt, Response
 
 
 def tick(lim: AdaptiveLimiter, dt: float = 1.0) -> Tick:
@@ -276,8 +276,9 @@ def test_advisor_names_a_slow_sink():
     run = ticks("sink", 4, stage_s=1.5) + ticks("engine", 4, t0=8.0)  # 6 s of sink wait over a 16 s run
     (hint,) = advise_input(run)
     assert hint == (
-        "SINK-BOUND: the writer stalled admission for 38% of the run; raise flush_every, "
-        "or, if writing to a dataset repo, use a bucket (hf://buckets/...) or local disk instead"
+        "SINK-BOUND: admission stalled on the backlog/writer for 38% of the run; "
+        "raise backlog= (if set small) or sink flush_every/flush_bytes, "
+        "or write to a bucket (hf://buckets/...) or local disk instead of a dataset repo"
     )
     assert advise_input(ticks("sink", 2, stage_s=1.5) + ticks("engine", 8, t0=4.0)) == []  # 20% < 30%
     assert advise_input(ticks("sink", 2, stage_s=1.5)) == []  # under three ticks: too short to diagnose
@@ -290,10 +291,10 @@ class _EchoClient:
     def __init__(self, limiter):
         self.limiter = limiter
 
-    async def post(self, request, route="/chat/completions", on_admit=None):
+    async def send(self, request, route="/chat/completions", on_admit=None):
         if on_admit is not None:
             on_admit()
-        return {"req": request}, None
+        return Response(body={"req": request}, headers={}, status_code=200), None
 
 
 @pytest.mark.internals

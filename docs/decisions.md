@@ -11,12 +11,12 @@ not substrate: `pumpjack-poc` is frozen; this repo is judged by `pumpjack-oracle
 | 2 | Request | Typed union json⊕multipart, `.kind` discriminator; `_files` hack dead |
 | 3 | parse | `parse(row, resp)` row passthrough; single-arg `parse(resp)` also accepted (introspected) — keeps oracle + POC recipes working |
 | 4 | Engine | Boot templates (vllm/sglang/sgl-omni/llamacpp) + ceiling-flag table; readiness = health×N + trial response (**alive-only by default**: <500 incl. 404; workload-strict via `ready_accept=`); killpg group lifecycle; GGUF = download weights *(amended 2026-12-19: built-in templates are `vllm`/`sglang`/`llamacpp`; other engines such as `sglang-omni` use `cmd=`)* |
-| 5 | Controller | Sans-IO `decide(obs, limit)`; **throughput-primary, gauges secondary, blind AIMD floor**; debounced slow-start exit (the traces' priority fix); two-condition cut (kv high AND hits low); fixed band pending calibration grid; 429+Retry-After honored, never cut; `breaker_max_open_s` so a dead server exits |
-| 6 | Signals | `SignalSource` seam: `http-scrape` (MVP) / `in-process` (post-v1) / `none`. Scrape table keyed on GAIE model-server-protocol semantics, **dual prefix spellings** (`vllm:`/`vllm_`, `sglang:`/`sglang_`) — SGLang broke once (#12618), vLLM flip is roadmapped *(amended 2026-12-19: vLLM #33824 was rejected; SGLang #12618 was collector-side normalisation; dual spellings remain cheap insurance)* |
-| 7 | Sink | `_manifest/` sidecar 1:1 with parts; manifest-first **exact** resume (unmatched parts scanned individually — kill-safe, no dupes) *(amended: moved under `__saturate/manifest/` in `CONTRACT.md` §1)* |
+| 5 | Controller | Sans-IO `decide(obs, limit)`; **throughput-primary, gauges secondary, blind AIMD floor**; debounced slow-start exit (the traces' priority fix); two-condition cut (kv high AND hits low); fixed band pending calibration grid; 429+Retry-After honored, never cut; `breaker_max_open_s` so a dead server exits *(superseded 0.5.0 — see below: pure client-observed 9-step `step()`, no gauges)* |
+| 6 | Signals | `SignalSource` seam: `http-scrape` (MVP) / `in-process` (post-v1) / `none`. Scrape table keyed on GAIE model-server-protocol semantics, **dual prefix spellings** (`vllm:`/`vllm_`, `sglang:`/`sglang_`) — SGLang broke once (#12618), vLLM flip is roadmapped *(superseded 0.5.0 — see below: `/metrics` scraping and `signals.py` removed)* |
+| 7 | Sink | `_manifest/` sidecar 1:1 with parts; manifest-first **exact** resume (unmatched parts scanned individually — kill-safe, no dupes) *(superseded 0.5.0 — see below: manifests removed; direct part reads with `cache_type="none"`)* |
 | 8 | CONTRACT | Frozen 2026-07-27 (this repo). id = content-hash default (`content_id`), simplest correct form |
 | 9 | Name/repo | Prototyped under working name `pumpjack`, published publicly as `davanstrien/saturate` (`pip install saturate`). Layer split: higher-level pipeline/UI wrappers sit ON TOP of this client rather than merging into it |
-| 10 | Schemas | Telemetry v1 = 8 core + `tok_s`/`kv`/`hits`/`preempts`; Stats v1 = POC 11 keys + `breaker_opens`. Frozen in CONTRACT §6–7 |
+| 10 | Schemas | Telemetry v1 = 8 core + `tok_s`/`kv`/`hits`/`preempts`; Stats v1 = POC 11 keys + `breaker_opens`. Frozen in CONTRACT §6–7 *(superseded 0.5.0 — see `CONTRACT.md` §6–7: `kv`/`hits`/`preempts` removed; `dt_s`/`next_limit`/`active`/`breaker_open`/`source_n` added)* |
 | 11 | Recipes | uv-scripts stay static mini-pumps; pilot = lighton-ocr2 transport swap, gate: name + CONTRACT + pilot green. Not this build |
 | 12 | Micro-batch-as-row | **PROVEN LIVE for embeddings** (64/req vLLM, 32/req TEI — array input is OpenAI-spec and effectively universal on `/v1/embeddings`). Route matrix (2026-07-28): `/embeddings` universal · `/completions` accepts `prompt: [list]` on vLLM+SGLang → a cheap high-rate escape for base-model workloads, worth trying BEFORE the in-process transport · `/chat/completions` never batches (spec: one conversation/request; `n`=samples) → chat keeps the in-process case alive |
 | 13 | Embeddings/TEI | DEFER. TEI-side steer (2026-07-27): TEI router is **token-based** (`--max-batch-tokens`, opt. `--max-batch-requests`); `/embed` takes string or list → batch-per-request natively supported; right admission unit is likely tokens. TEI dialect gauge ready when needed: `te_queue_size` (canonical KEDA signal). Ref: the TEI FineWiki/Cloud Run example (hf.co/docs/google-cloud) *(amended 2026-12-19: TEI capacity budget landed in `core.py` + `signals.py`; `te_queue_size` only names the engine and remains unread because queue depth is not overload evidence for embedding batching)* |
@@ -230,3 +230,43 @@ providers should make the core understand **less**, never more.
 - **Declarative `signals.py`:** engine metric/capacity knowledge stays isolated in declarative
   tables and degrades to blind mode on any ambiguity. No media libraries or `datasets` imports
   enter core.
+
+## 0.5.0 decoupled I/O, fixed schemas, and manifest-free resume (2026-12-22)
+
+Recorded per Decision #1 for the `0.5.0` architecture reset:
+
+- **Drop Prometheus `/metrics` scraping and startup engine introspection (#186, #187):**
+  removed `signals.py`, `HttpScrape`, startup `/info`/`/props`/`/server_info` probing, and
+  engine-specific `cut:kv`/`cut:queue` rules. `Auto` is now a pure sans-IO knee-seeking hill
+  climber (`step()`) driven solely by client-observed dt-weighted throughput, p50/p90 latency
+  efficiency, active wire occupancy, and backpressure — behaving identically across vLLM,
+  SGLang, llama.cpp, TEI, proxies, and hosted APIs, backed by DES fuzzing and Lean 4 proofs
+  (`formal/`).
+- **Fixed required schemas on `ParquetSink`, zero schema inference (#196):** in async
+  concurrent runs, rows finish in completion order, so inferring or evolving schemas mid-run
+  locks wrong Arrow types on early empty/integer outputs and produces incompatible multi-part
+  Parquet that breaks `datasets.load_dataset()` and `pq.read_table()`. `ParquetSink` now
+  requires `schema=` (1-line dict shorthand `{"text": str}`, `rows.schema_with({...})`,
+  `pa.Schema`, or `datasets.Features`), rejects explicit `pa.dictionary(...)` and `"error"`
+  columns, enforces strict Python representations, and validates existing part footers on disk
+  before writing. Removed dynamic schema pinning, `_salvage`, and `rows_demoted`.
+- **Drop `[id]` manifest sidecars after `cache_type="none"` benchmark (#194):** opening remote
+  Parquet parts with `cache_type="none"` lets PyArrow range-read only the Parquet footer and
+  `"id"` column directly, making `__saturate/manifest/ids-part-*.parquet` redundant while
+  eliminating half the files/uploads and removing every manifest-vs-part split-brain class
+  (proved in `formal/Saturate/Sink.lean`). Pre-0.5 `_manifest/` directories and inline-`error`
+  Parquet parts are rejected loudly instead of carrying legacy readers forward.
+- **Explicit `output=sink`, cold-import boundary, `JsonlSink`, and `Rows` (#195, #198, #200,
+  #201):** `pump(output=...)` requires an explicit `Sink` (dropping `schema=`, `flush_every=`,
+  and `as_sink()` from `pump()`), and core inference never imports `pyarrow`, `fsspec`, or
+  `datasets` (`ParquetSink` and `ArrowSchemaLike` are lazy exports). Added zero-Arrow
+  `JsonlSink` for exploratory/irregular JSON, unified `backlog=` downstream of `order=` shared
+  through `_Writer`, `Rows` + `.schema_with({...})` + `Rows.from_iterable()` + single `shard=`
+  and resume pushdown, zero-`datasets` `parquet_rows()`, and replayable `Path` multipart uploads.
+- **3-method `Sink` + optional paired `ErrorSink` + writer-owned `fail_fast` (#197, #202):**
+  replaced `existing_ids(retry_errors)` + `append(record)` + `probe()` with `Sink`
+  (`success_ids()`, payload-only `append(id, row)` raising `RowRejected` before mutating state,
+  `flush()`) and optional paired `ErrorSink` (`error_ids()`, `append_error(id, error)` —
+  enforced all-or-nothing in `pump()` and `drain()`). Moved Option A `fail_fast=32` into
+  `drain()` so HTTP, `parse()`, and `RowRejected` share one acceptance boundary, and kept
+  `through()` pure streaming.

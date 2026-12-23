@@ -43,6 +43,15 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run --with blacken-docs blacken-docs -l 100 README.md CONTRACT.md docs/*.md && git diff --exit-code
+      - name: sdist docs links stay valid without excluded repo-only dirs
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist=$(mktemp -d)
+          uv build --sdist --out-dir "$dist"
+          tar -xzf "$dist"/saturate-*.tar.gz -C "$dist"
+          src=("$dist"/saturate-*/)
+          uv run pytest "${src[0]}/tests/test_docs_contract.py" -q
   test:
     # a label only matters to the slow job: adding one does not rerun the matrix
     if: github.event.action != 'labeled'
@@ -66,6 +75,11 @@ jobs:
       - if: matrix.python == '3.14t'
         run: uv run python -c "import sys, pyarrow, numpy; assert not sys._is_gil_enabled(), 'GIL unexpectedly re-enabled after importing pyarrow/numpy'"
       - run: uv run pytest tests/ -q
+      - if: matrix.python == '3.13'
+        name: asyncio debug mode (unawaited coroutines, leaked tasks, cancel hygiene)
+        env:
+          PYTHONASYNCIODEBUG: "1"
+        run: uv run pytest tests/test_contract.py tests/test_supervision.py -q
       - name: contract suite size (the tests a refactor must pass unchanged)
         shell: bash
         run: |

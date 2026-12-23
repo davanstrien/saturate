@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 import pytest
 from stub_server import StubServer
 
-from saturate import read_errors, read_output
+from saturate import FatalTransportError, read_errors, read_output
 
 SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "classify.py"
 
@@ -49,7 +49,9 @@ def test_classify_sample_resume_retry_and_extend(classify, capsys):
         assert json.loads(captured.out)["rows_failed"] == 1
         assert "r1: positive" in captured.err
         table = pq.read_table("labels")
-        assert table.schema == pa.schema({"id": pa.string(), "label": pa.string()})
+        assert table.schema == pa.schema(
+            [pa.field("id", pa.string(), nullable=False), ("label", pa.string())]
+        )
         assert table.to_pylist() == [{"id": "r1", "label": "positive"}]
         errors = dict(read_errors("labels"))
         assert set(errors) == {"r2"} and "finish_reason" in errors["r2"]
@@ -103,9 +105,10 @@ def test_retry_keeps_the_fourth_row_in_scope(classify, capsys):
 def test_classify_malformed_answer_is_not_a_label(classify, body):
     with StubServer() as stub:
         stub.body_for = lambda req: body
-        with pytest.raises(SystemExit, match="r1"):
+        with pytest.raises(FatalTransportError, match="all 1 rows failed"):
             classify("--endpoint", stub.endpoint, "--limit", "1")
         assert list(read_output("saturate-reviews-v1")) == []
+        assert list(read_errors("saturate-reviews-v1")) == []
 
 
 @pytest.mark.parametrize("private", [False, None])
@@ -141,4 +144,6 @@ def test_hf_classify_checks_the_requested_ids_not_the_count(classify):
         with pytest.raises(SystemExit, match="r1"):
             classify("--job", "--model", "stub", "--run-name", "labels", "--limit", "1")
         engine.assert_called_once_with("stub", engine="vllm")
-        assert pump.call_args.kwargs["output"] == "hf://datasets/tester/labels/data"
+        out_sink = pump.call_args.kwargs["output"]
+        assert type(out_sink).__name__ == "ParquetSink"
+        assert out_sink.root == "datasets/tester/labels/data"

@@ -685,13 +685,15 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
         assert (audio_dir / "c2.wav").read_bytes() == b"RIFFworld"
 
         # 2. TEI bare JSON array -> ParquetSink
+        import pyarrow as pa
+
         tei_dir = tmp_path / "tei"
         s_tei = pump(
             [{"id": "e1", "text": "abcd"}],
             lambda r: make_json_request("/embed", {"inputs": r["text"]}),
             lambda row, arr: {"vec": arr[0]},
             endpoint=srv.endpoint,
-            output=tei_dir,
+            output=ParquetSink(tei_dir, {"vec": pa.list_(pa.float64())}),
             window=Fixed(1),
             id_key="id",
         )
@@ -721,7 +723,7 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             lambda r: make_json_request(r["path"], {}),
             ResponseParser(lambda row, resp: {"status": resp.status_code, "was_none": resp.body is None}),
             endpoint=srv.endpoint,
-            output=null_dir,
+            output=ParquetSink(null_dir, {"status": int, "was_none": bool}),
             window=Fixed(2),
             id_key="id",
         )
@@ -741,7 +743,7 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             lambda r: make_json_request(r["path"], {}),
             lambda row, body: {"ok": True},
             endpoint=srv.endpoint,
-            output=sse_dir,
+            output=ParquetSink(sse_dir, {"ok": bool}),
             window=Fixed(2),
             read_timeout=30.0,
             id_key="id",
@@ -759,7 +761,7 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
             lambda r: make_json_request(r["path"], {}),
             lambda row, body: {"ok": body["ok"]},
             endpoint=srv.endpoint,
-            output=huge_dir,
+            output=ParquetSink(huge_dir, {"ok": bool}),
             window=Fixed(2),
             id_key="id",
         )
@@ -785,62 +787,10 @@ def test_end_to_end_audio_bytes_tei_array_srt_text_null_204_and_sse(tmp_path):
         asyncio.run(check_client())
 
 
-# --- Legacy post()-only subclasses, ResponseParser rejection, and Done.row dropping -----------
+# --- send() client contract and Done.row dropping -------------------------------------------
 
 
-def test_legacy_post_subclass_works_and_rejects_response_parser(tmp_path):
-    class PostOnlySubclass(AdaptiveClient):
-        def __init__(self) -> None:
-            super().__init__("http://localhost:9", window=Fixed(1))
-            self.calls = 0
-
-        async def post(self, request, route="/chat/completions", on_admit=None):
-            if on_admit is not None:
-                on_admit()
-            self.calls += 1
-            return {"val": self.calls, "usage": {"prompt_tokens": 3, "completion_tokens": 4}}, None
-
-    async def go():
-        sub = PostOnlySubclass()
-        async with sub as client:
-            # Legacy parse works through overridden post()
-            async with through(
-                client, [("r1", {"x": 1})], lambda r: r, lambda row, body: {"v": body["val"]}
-            ) as results:
-                items = [d async for d in results]
-            assert len(items) == 1 and items[0].out == {"v": 1} and items[0].row == {"x": 1}
-            assert sub.calls == 1
-
-            # ResponseParser explicitly refused instead of fabricating HTTP 200
-            with pytest.raises(TypeError, match="ResponseParser requires a client implementing send"):
-                async with through(
-                    client,
-                    [("r2", {"x": 2})],
-                    lambda r: r,
-                    ResponseParser(lambda row, resp: {"s": resp.status_code}),
-                ):
-                    pass
-
-            # Instance-level send override on a post-overriding subclass takes precedence.
-            async def custom_send(request, route="/chat/completions", on_admit=None):
-                if on_admit is not None:
-                    on_admit()
-                return Response({"ok": True}, {"X-Tag": "from-send"}, 201), None
-
-            client.send = custom_send
-            async with through(
-                client,
-                [("r3", {"x": 3})],
-                lambda r: r,
-                ResponseParser(lambda row, resp: {"s": resp.status_code, "tag": resp.headers["x-tag"]}),
-            ) as results:
-                items3 = [d async for d in results]
-            assert len(items3) == 1 and items3[0].out == {"s": 201, "tag": "from-send"}
-
-    asyncio.run(go())
-
-
-def test_duck_typed_post_only_client_rejects_response_parser():
+def test_through_rejects_post_only_client_without_send():
     class DuckPostOnly:
         limiter = StubLimiter()
 
@@ -848,37 +798,60 @@ def test_duck_typed_post_only_client_rejects_response_parser():
             return {"ok": True}, None
 
     async def go():
-        with pytest.raises(TypeError, match="ResponseParser requires"):
-            async with through(
-                cast(AdaptiveClient, DuckPostOnly()),
-                [("r1", {})],
-                lambda r: r,
-                ResponseParser(lambda row, resp: {}),
-            ):
-                pass
+        for parser in (
+            lambda row, body: {"ok": True},
+            ResponseParser(lambda row, resp: {"s": resp.status_code}),
+        ):
+            with pytest.raises(TypeError, match=r"through\(\) requires a client implementing send"):
+                async with through(cast(AdaptiveClient, DuckPostOnly()), [("r1", {})], lambda r: r, parser):
+                    pass
 
     asyncio.run(go())
 
 
-def test_instance_monkeypatched_post_is_honored_and_rejects_response_parser(monkeypatch):
+def test_send_override_works_for_body_and_response_parsers(monkeypatch):
+    class SendSubclass(AdaptiveClient):
+        def __init__(self) -> None:
+            super().__init__("http://localhost:9", window=Fixed(1))
+            self.calls = 0
+
+        async def send(self, request, route="/chat/completions", on_admit=None):
+            if on_admit is not None:
+                on_admit()
+            self.calls += 1
+            body = {"val": self.calls, "usage": {"prompt_tokens": 3, "completion_tokens": 4}}
+            return Response(body, {"X-Tag": "from-send"}, 201), None
+
     async def go():
-        async with AdaptiveClient("http://localhost:9", window=Fixed(1)) as client:
-
-            async def fake_post(request, route="/chat/completions", on_admit=None):
-                if on_admit is not None:
-                    on_admit()
-                return None, None  # valid JSON null through legacy post()
-
-            monkeypatch.setattr(client, "post", fake_post)
+        sub = SendSubclass()
+        async with sub as client:
             async with through(
-                client, [("r1", {"x": 1})], lambda r: r, lambda row, body: {"was_none": body is None}
+                client, [("r1", {"x": 1})], lambda r: r, lambda row, body: {"v": body["val"]}
             ) as results:
                 items = [d async for d in results]
-            assert len(items) == 1 and items[0].error is None and items[0].out == {"was_none": True}
+            assert len(items) == 1 and items[0].out == {"v": 1} and items[0].row == {"x": 1}
+            assert sub.calls == 1
 
-            with pytest.raises(TypeError, match="ResponseParser requires"):
-                async with through(client, [("r2", {})], lambda r: r, ResponseParser(lambda row, resp: {})):
-                    pass
+            async with through(
+                client,
+                [("r2", {"x": 2})],
+                lambda r: r,
+                ResponseParser(lambda row, resp: {"s": resp.status_code, "tag": resp.headers["x-tag"]}),
+            ) as results:
+                items2 = [d async for d in results]
+            assert len(items2) == 1 and items2[0].out == {"s": 201, "tag": "from-send"}
+
+            async def null_send(request, route="/chat/completions", on_admit=None):
+                if on_admit is not None:
+                    on_admit()
+                return Response(None, {}, 200), None
+
+            monkeypatch.setattr(client, "send", null_send)
+            async with through(
+                client, [("r3", {"x": 3})], lambda r: r, lambda body: {"was_none": body is None}
+            ) as results:
+                items3 = [d async for d in results]
+            assert len(items3) == 1 and items3[0].error is None and items3[0].out == {"was_none": True}
 
     asyncio.run(go())
 
@@ -909,13 +882,13 @@ def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path, monkey
     real_drain = sat_mod.drain
     drained_done_rows: list[tuple[str, dict[str, Any], str | None]] = []
 
-    async def spy_drain(results, sink, shard=(0, 1), stats=None):
+    async def spy_drain(results, sink, shard=(0, 1), stats=None, *, fail_fast=0):
         async def tap():
             async for d in results:
                 drained_done_rows.append((d.id, d.row, d.error))
                 yield d
 
-        return await real_drain(tap(), sink, shard=shard, stats=stats)
+        return await real_drain(tap(), sink, shard=shard, stats=stats, fail_fast=fail_fast)
 
     monkeypatch.setattr(sat_mod, "drain", spy_drain)
     parsed_inputs: list[bytes] = []
@@ -932,7 +905,7 @@ def test_done_row_preserved_in_through_and_dropped_on_pump_path(tmp_path, monkey
             lambda r: make_json_request("/null", {}),
             parse_one,
             endpoint=srv.endpoint,
-            output=ParquetSink(tmp_path / "pq"),
+            output=ParquetSink(tmp_path / "pq", {"ok": bool}),
             window=Fixed(2),
             fail_fast=0,
             id_key="id",
@@ -947,10 +920,10 @@ def test_writer_uses_structured_error_kind_directly():
     """drain() records Done.error_kind directly into Stats.error_counts without parsing prose."""
 
     class _NoopSink:
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return set()
 
-        def append(self, record: dict[str, Any], /) -> None:
+        def append(self, id: str, row: dict[str, Any], /) -> None:
             pass
 
         def flush(self) -> None:

@@ -788,23 +788,34 @@ def test_dataset_rows_limit_never_pulls_past_limit(monkeypatch):
 
 
 def test_skip_done_accepts_path_and_preserves_pathlike_resumable_precedence(tmp_path):
-    from saturate import ParquetSink, skip_done
+    from saturate import ParquetSink, Stats, skip_done
 
     out = tmp_path / "done_out"
-    sink = ParquetSink(out, flush_every=1)
-    sink.append({"id": "r1", "v": 1})
-    rows = [("r1", {"x": 1}), ("r2", {"x": 2})]
-    assert list(skip_done(rows, out)) == [("r2", {"x": 2})]
+    sink = ParquetSink(out, {"v": int}, flush_every=1)
+    sink.append("r1", {"v": 1})
+    sink.append_error("r_err", "http 422")
+    rows = [("r1", {"x": 1}), ("r_err", {"x": 2}), ("r2", {"x": 3})]
 
-    # A custom sink implementing BOTH existing_ids() and __fspath__() must use its own existing_ids().
+    st = Stats()
+    assert list(skip_done(rows, out, stats=st)) == [("r2", {"x": 3})]
+    assert (st.rows_done_prior, st.rows_errored_prior) == (2, 1)
+
+    st_retry = Stats()
+    assert list(skip_done(rows, out, retry_errors=True, stats=st_retry)) == [
+        ("r_err", {"x": 2}),
+        ("r2", {"x": 3}),
+    ]
+    assert (st_retry.rows_done_prior, st_retry.rows_errored_prior) == (1, 0)
+
+    # A custom sink implementing BOTH success_ids() and __fspath__() must use its own success_ids().
     class HybridSink:
         def __fspath__(self) -> str:
-            return str(out)  # ParquetSink at `out` only has r1, not r2!
+            return str(out)  # ParquetSink at `out` only has r1/r_err, not r2!
 
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
+        def success_ids(self) -> set[str]:
             return {"r2"}
 
-    assert list(skip_done(rows, HybridSink())) == [("r1", {"x": 1})]
+    assert list(skip_done(rows, HybridSink())) == [("r1", {"x": 1}), ("r_err", {"x": 2})]
 
 
 def test_source_ids_reject_lone_surrogates_upfront(tmp_path):

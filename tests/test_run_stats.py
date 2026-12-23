@@ -10,7 +10,7 @@ import pytest
 from stub_server import StubServer
 
 import saturate.core
-from saturate import Fixed, Stats, _done_line, pump
+from saturate import Fixed, ParquetSink, Stats, _done_line, pump
 from saturate.transport import finish_reasons
 from saturate.writer import error_class
 
@@ -124,7 +124,7 @@ def test_pump_counts_finish_reasons_and_truncation_hint(stub, tmp_path, caplog):
         to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["text"]}]},
         parse=lambda r, b: {"out": b["choices"][0]["message"]["content"]},
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"out": str}),
         window=Fixed(4),
         id_key="id",
     )
@@ -154,7 +154,7 @@ def test_pump_without_usage_or_choices_omits_tok_s(stub, tmp_path, caplog):
         to_request=lambda r: {"clip": r["clip"]},
         parse=lambda r, b: {"transcript": b["text"]},
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"transcript": str}),
         window=Fixed(3),
         id_key="id",
     )
@@ -201,7 +201,7 @@ def test_parse_failure_preserves_usage_and_finish_reason(stub, tmp_path):
         to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["id"]}]},
         parse=flaky_parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"text": str}),
         window=Fixed(4),
         fail_fast=0,
         id_key="id",
@@ -229,7 +229,7 @@ def test_error_counts_covers_http_client_probe_and_flush_demotion(stub, tmp_path
         if row["kind"] == "bad-parse":
             raise ValueError("parse boom")
         if row["kind"] == "bad-probe":
-            # Declared schema expects int `val`, so a string fails probe().
+            # Declared schema expects int `val`, so a string raises RowRejected in append().
             return {"val": "not-an-int"}
         return {"val": 42}
 
@@ -247,10 +247,9 @@ def test_error_counts_covers_http_client_probe_and_flush_demotion(stub, tmp_path
         to_request=to_request,
         parse=parse,
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, schema),
         window=Fixed(4),
         fail_fast=0,
-        schema=schema,
         id_key="id",
     )
 
@@ -261,40 +260,6 @@ def test_error_counts_covers_http_client_probe_and_flush_demotion(stub, tmp_path
         "client: ValueError": 1,
         "schema": 1,
     }
-    assert sum(stats.error_counts.values()) == stats.rows_failed
-
-
-def test_error_counts_includes_flush_time_schema_demotion(tmp_path):
-    """Rows demoted during sink.flush() (rather than probe()) are counted under 'schema'."""
-    import asyncio
-
-    from saturate import Done, ParquetSink, drain
-
-    sink = ParquetSink(str(tmp_path), flush_every=10)
-
-    class NoProbeSink:
-        def existing_ids(self, retry_errors: bool = False) -> set[str]:
-            return sink.existing_ids(retry_errors=retry_errors)
-
-        def append(self, record: dict, /) -> None:
-            sink.append(record)
-
-        def flush(self) -> None:
-            sink.flush()
-
-        @property
-        def rows_demoted(self) -> int:
-            return sink.rows_demoted
-
-    async def rows():
-        yield Done("0", {}, {"val": 1}, None)
-        yield Done("1", {}, {"val": "conflict"}, None)
-
-    stats = asyncio.run(drain(rows(), NoProbeSink()))
-
-    assert sink.rows_demoted == 1
-    assert (stats.rows_processed, stats.rows_failed) == (1, 1)
-    assert stats.error_counts == {"schema": 1}
     assert sum(stats.error_counts.values()) == stats.rows_failed
 
 
@@ -310,7 +275,7 @@ def test_error_counts_across_fail_fast_release_resume_and_retry_errors(stub, tmp
         to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["id"]}]},
         parse=lambda r, b: {"text": b["choices"][0]["message"]["content"]},
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"text": str}),
         window=Fixed(1),
         fail_fast=3,
         id_key="id",
@@ -324,7 +289,7 @@ def test_error_counts_across_fail_fast_release_resume_and_retry_errors(stub, tmp
         to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["id"]}]},
         parse=lambda r, b: {"text": b["choices"][0]["message"]["content"]},
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"text": str}),
         window=Fixed(1),
         id_key="id",
     )
@@ -339,7 +304,7 @@ def test_error_counts_across_fail_fast_release_resume_and_retry_errors(stub, tmp
         to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["id"]}]},
         parse=lambda r, b: {"text": b["choices"][0]["message"]["content"]},
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"text": str}),
         window=Fixed(1),
         retry_errors=True,
         id_key="id",
@@ -365,7 +330,7 @@ def test_input_and_output_tokens_count_in_stats_and_telemetry(stub, tmp_path):
         to_request=lambda r: {"model": "m", "messages": [{"role": "user", "content": r["id"]}]},
         parse=lambda r, b: {"spam": b["answers"]["spam"]["noul"]},
         endpoint=stub.endpoint,
-        output=str(tmp_path),
+        output=ParquetSink(tmp_path, {"spam": float}),
         window=Fixed(2),
         id_key="id",
     )

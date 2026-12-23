@@ -21,7 +21,10 @@ def test_hf_quickstart_agent_stdout_is_one_json_line(tmp_path, monkeypatch, caps
         patch("huggingface_hub.HfApi") as hub,
         patch("saturate.Engine") as engine,
         patch("saturate.dataset_rows", return_value=[{"instruction": "one"}, {"instruction": "two"}]),
-        patch("saturate.as_sink", return_value=ParquetSink(tmp_path)),
+        patch(
+            "saturate.ParquetSink",
+            return_value=ParquetSink(tmp_path, {"instruction": str, "response": str}),
+        ),
     ):
         api = hub.return_value
         api.whoami.return_value = {"name": "tester"}
@@ -62,7 +65,10 @@ def test_hf_quickstart_exits_nonzero_on_unresolved_errors(tmp_path, monkeypatch,
         patch("huggingface_hub.HfApi") as hub,
         patch("saturate.Engine") as engine,
         patch("saturate.dataset_rows", return_value=[{"instruction": "one"}, {"instruction": "two"}]),
-        patch("saturate.as_sink", return_value=ParquetSink(tmp_path)),
+        patch(
+            "saturate.ParquetSink",
+            return_value=ParquetSink(tmp_path, {"instruction": str, "response": str}),
+        ),
     ):
         stub.status_for = lambda req: 400 if req["messages"][0]["content"] == "two" else 200
         api = hub.return_value

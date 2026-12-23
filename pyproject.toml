@@ -1,7 +1,7 @@
 [project]
 name = "saturate"
-version = "0.4.1"
-description = "Adaptive batch-inference client: dataset in, any OpenAI-compatible endpoint, resumable parquet out"
+version = "0.5.0"
+description = "Adaptive batch-inference client: any dataset or iterable in, any OpenAI-compatible endpoint, resumable Parquet, JSONL, local files, or custom sinks out"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -10,7 +10,7 @@ dependencies = [
     "anyio>=4.16.0",  # CapacityLimiter: 4.14.2/4.15.0 fixed resize/release over-admission; 4.16.0 fixed immediate-acquire cancel
     "aiohttp>=3.14.4",  # the HTTP client (saturate/http.py); vLLM requires >=3.14.3
     "multidict>=6.0",  # case-insensitive headers (saturate/engine.py; also required by aiohttp)
-    "pyarrow>=21",  # struct casts match fields by name (schema.cast_columns, ParquetSink._conform)
+    "pyarrow>=21",  # ParquetSink fixed-schema validation and Parquet I/O (lazy-imported)
     "fsspec>=2024.3",
 ]
 

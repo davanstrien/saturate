@@ -158,7 +158,8 @@ clean rows directly. Two clean publishing patterns cover most runs:
   `existing_ids(out) - existing_ids(out, retry_errors=True)`). Pass `unresolved_only=False` to
   stream every historical failure attempt, including IDs later healed by `retry_errors=True`.
 - **`ParquetSink` / `JsonlSink` flush triggers:** `flush_every` rows (default 1,000),
-  `flush_bytes` soft estimated payload trigger (default 128 MiB; `None` disables), or
+  `flush_bytes` soft estimated payload trigger (default 128 MiB; `None` disables), buffered
+  encoded errors reaching 16 MiB (so each flush writes at most one error file), or
   `flush_interval_s` (default 10 s local / 60 s remote; `0` disables age-based flushing
   consistently in both `append()` and the writer — use `flush_every=1` for per-row durability).
 

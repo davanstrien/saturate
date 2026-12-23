@@ -481,17 +481,18 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
     ParquetSink(out_clean, {"v": int}, flush_every=1).append("ok", {"v": 1})
     assert not (out_clean / ERRORS_DIR).exists()
 
-    # (e) Buffered error bytes trigger a flush at ERROR_FLUSH_BYTES even when flush_bytes=None,
-    # keeping each error file bounded with at most one error file per flush.
+    # (e) Buffered error bytes count exact encoded ASCII bytes (e.g. "€" -> "\u20ac", 6 bytes)
+    # and trigger a flush at ERROR_FLUSH_BYTES even when flush_bytes=None.
     out_split = tmp_path / "split"
-    monkeypatch.setattr(store_mod, "ERROR_FLUSH_BYTES", 250)
+    monkeypatch.setattr(store_mod, "ERROR_FLUSH_BYTES", 200)
     sink_split = ParquetSink(out_split, {"v": str}, flush_every=100, flush_bytes=None)
     for i in range(6):
+        # Each "€" * 15 encodes to ~115 ASCII bytes -> every 2 records cross 200 bytes and flush!
         sink_split.append_error(f"u{i}", "€" * 15)
     sink_split.append_error("huge-single", "X" * 300)
     sink_split.flush()
     err_files = sorted((out_split / ERRORS_DIR).glob("err-*.jsonl"))
-    assert len(err_files) >= 3
+    assert len(err_files) == 4  # 3 pairs of 2 (~230B each) + 1 single huge line
     for ef in err_files:
         data = ef.read_bytes()
         assert data.isascii() and data.endswith(b"\n")
@@ -703,6 +704,34 @@ def test_hf_fake_caching_filesystem_invalidation(monkeypatch):
         assert sink.success_ids() == {"ok-1", "err-1", "ok-2"}
         assert dict(read_output(uri)) == {"ok-1": {"v": 1}, "err-1": {"v": 2}, "ok-2": {"v": 3}}
         assert set(dict(read_errors(uri))) == {"err-2", "err-3"}
+
+        # 4. Ambiguous remote upload timeout (bytes landed before close raised without invalidating):
+        # _write_file() invalidates cache best-effort so same-process reads still see the landed part.
+        monkeypatch.setattr(store_mod.time, "sleep", lambda _s: None)
+        orig_open = fake_fs.open
+
+        def ambiguous_timeout_open(path: str, mode: str = "rb", _orig=orig_open, **kw):
+            if "w" in mode:
+                buf = io.BytesIO()
+                orig_close = buf.close
+
+                def _timeout_close() -> None:
+                    fake_fs.files[path] = buf.getvalue()  # landed server-side, NO invalidate_cache!
+                    orig_close()
+                    raise OSError("timeout after upload landed")
+
+                buf.close = _timeout_close  # type: ignore[method-assign]
+                return buf
+            return _orig(path, mode, **kw)
+
+        assert sink.root in fake_fs.dircache
+        monkeypatch.setattr(fake_fs, "open", ambiguous_timeout_open)
+        with pytest.raises(OSError, match="timeout after upload landed"):
+            sink.append("ok-3", {"v": 4})
+            sink.flush()
+        monkeypatch.setattr(fake_fs, "open", orig_open)
+        assert sink.success_ids() == {"ok-1", "err-1", "ok-2", "ok-3"}
+        assert dict(read_output(uri))["ok-3"] == {"v": 4}
 
 
 # ---------------------------------------------------------------------------

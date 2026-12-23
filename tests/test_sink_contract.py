@@ -296,7 +296,7 @@ def test_builtin_sinks_row_rejected_leaves_state_unchanged(tmp_path: pathlib.Pat
     pq_sink = ParquetSink(pq_dir, {"val": int}, flush_every=10)
     with pytest.raises(RowRejected, match="int64"):
         pq_sink.append("bad", {"val": "not-an-int"})
-    assert pq_sink._store._buf == []
+    assert pq_sink._store.buffered_count == 0
     assert pq_sink._store._buf_bytes == 0
     assert pq_sink.buffered_since() is None
     assert pq_sink.rows_written == 0

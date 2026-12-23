@@ -120,7 +120,7 @@ def test_jsonl_sink_strict_validation_rejects_without_mutating_state(tmp_path: P
         with pytest.raises(RowRejected) as exc_info:
             sink.append(rid, payload)
         assert "JsonlSink: JsonlSink:" not in str(exc_info.value)
-        assert sink._store._buf == []
+        assert sink._store.buffered_count == 0
         assert sink._store._buf_bytes == 0
         assert sink.buffered_since() is None
         assert sink.rows_written == 0
@@ -316,7 +316,7 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
 
     monkeypatch.setattr(sink._store, "write", flaky_write)
     sink.append("ok1", {"text": "x" * 20})
-    assert len(sink._store._buf) == 1
+    assert sink._store.buffered_count == 1
     with pytest.raises(OSError, match="transient error dir failure"):
         sink.append_error("e1", "y" * 80)
 
@@ -332,7 +332,7 @@ def test_jsonl_sink_pending_flush_retry_settings_triggers_and_hf_batches(tmp_pat
     # Retry flush() writes ONLY the remaining error file, zero duplicate part-*.jsonl!
     fail_err["on"] = False
     sink.flush()
-    assert sink._store._pending is None and sink._store._buf == [] and sink._store._buf_bytes == 0
+    assert sink._store._pending is None and sink._store.buffered_count == 0 and sink._store._buf_bytes == 0
     assert sink.buffered_since() is None and sink.rows_written == 2
     assert len(list(out.glob("part-*.jsonl"))) == 1
     assert [p for p in attempted_paths if "part-" in p] == [str(next(out.glob("part-*.jsonl")))]

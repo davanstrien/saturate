@@ -1601,13 +1601,13 @@ def test_parquet_sink_flush_bytes_two_phase_reset_and_exact_boundary(tmp_path, m
     monkeypatch.setattr(flaky._store, "write", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         flaky.append("f1", {"blob": b"z" * 600})
-    assert len(flaky._store._buf) == 1
+    assert flaky._store.buffered_count == 1
     assert flaky._store._buf_bytes >= 600 and flaky.buffered_since() is not None
     with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
         flaky.append("f2", {"blob": b"y" * 100})
     monkeypatch.setattr(flaky._store, "write", real_write)
     flaky.flush()
-    assert len(flaky._store._buf) == 0 and flaky._store._buf_bytes == 0
+    assert flaky._store.buffered_count == 0 and flaky._store._buf_bytes == 0
     assert flaky.buffered_since() is None and flaky.success_ids() == {"f1"}
 
     # 4. flush_bytes=None disables byte flushing and keeps _buf_bytes at 0.
@@ -2188,14 +2188,14 @@ def test_flush_due_pure_predicate():
 
 def test_make_pending_flush_pure_builder():
     """_make_pending_flush builds stable part and single error filenames for both formats."""
-    from saturate._store import _make_pending_flush
+    from saturate._store import _encode_error_line, _make_pending_flush
 
     # Mixed Parquet flush with one error file
     p_pq = _make_pending_flush(
         3,
         b"PAR1...",
         ".parquet",
-        [("e1", "err-one"), ("e2", "err-two")],
+        [_encode_error_line("e1", "err-one"), _encode_error_line("e2", "err-two")],
         1700000000000,
         7,
         "deadbeef",
@@ -2209,7 +2209,9 @@ def test_make_pending_flush_pure_builder():
     assert not p_pq.part_written and not p_pq.err_written
 
     # All-error JSONL flush: no part file, one error file
-    p_err = _make_pending_flush(1, None, ".jsonl", [("e1", "boom")], 1700000000001, 8, "cafebabe")
+    p_err = _make_pending_flush(
+        1, None, ".jsonl", [_encode_error_line("e1", "boom")], 1700000000001, 8, "cafebabe"
+    )
     assert p_err.part_name is None and p_err.part_bytes is None
     assert p_err.err_name is not None and p_err.err_name.startswith("err-1700000000001-000008-cafebabe-n1-")
 
@@ -2217,3 +2219,38 @@ def test_make_pending_flush_pure_builder():
     p_jsonl = _make_pending_flush(2, b'{"id":"a"}\n', ".jsonl", [], 1700000000002, 9, "12345678")
     assert p_jsonl.part_name == "part-1700000000002-000009-12345678.jsonl"
     assert p_jsonl.err_name is None and p_jsonl.err_bytes is None
+
+
+def test_subclass_flush_override_called_on_auto_flush_and_close(tmp_path):
+    """ParquetSink and JsonlSink dispatch both auto-flushes and close() through self.flush()."""
+    from saturate import JsonlSink
+
+    pq_flushes = 0
+
+    class CustomParquet(ParquetSink):
+        def flush(self) -> None:
+            nonlocal pq_flushes
+            pq_flushes += 1
+            super().flush()
+
+    ps = CustomParquet(tmp_path / "pq", {"v": int}, flush_every=2)
+    ps.append("a", {"v": 1})
+    ps.append("b", {"v": 2})  # auto-flush
+    ps.append("c", {"v": 3})
+    ps.close()  # close -> self.flush()
+    assert pq_flushes == 2 and ps.rows_written == 3
+
+    jl_flushes = 0
+
+    class CustomJsonl(JsonlSink):
+        def flush(self) -> None:
+            nonlocal jl_flushes
+            jl_flushes += 1
+            super().flush()
+
+    js = CustomJsonl(tmp_path / "jl", flush_every=2)
+    js.append("a", {"v": 1})
+    js.append("b", {"v": 2})  # auto-flush
+    js.append("c", {"v": 3})
+    js.close()  # close -> self.flush()
+    assert jl_flushes == 2 and js.rows_written == 3

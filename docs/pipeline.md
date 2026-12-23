@@ -51,8 +51,9 @@ feeder admission through writer acceptance (plus an independent reader read-ahea
      sink implements `ErrorSink`.
    - `ParquetSink` and `JsonlSink` flush automatically inside `append`/`append_error` on
      `flush_every` rows, `flush_bytes` soft estimated payload bytes (128 MiB default; `None`
-     disables), or `flush_interval_s` (10 s local, 60 s remote; `0` disables). When no new row
-     arrives, the writer calls `flush()` once the oldest buffered row's interval is up.
+     disables), buffered encoded error bytes reaching 16 MiB, or `flush_interval_s` (10 s local,
+     60 s remote; `0` disables). When no new row arrives, the writer calls `flush()` once the
+     oldest buffered row's interval is up.
 
 ## What keeps memory and concurrency in check
 
@@ -160,11 +161,10 @@ is raised outside the task groups, so the caller gets the error itself, not an e
 **The writer thread.** One `ThreadPoolExecutor(1)`: every call that touches the sink's write state
 (`append`, `append_error`, `flush`) runs there, sequentially and in order — custom sinks never
 need internal threads or locks. Each turn, it takes every row already waiting (so batches form on
-their own under load, and a lone row is not held back). `ParquetSink` and `JsonlSink` check all
-three flush triggers inside `append`/`append_error`: `flush_every` rows, `flush_bytes` (a soft
-per-part threshold), and `flush_interval_s` (`0` disables age-based flushing consistently in both
-`append` and the writer); when no row arrives before the oldest buffered row reaches a positive
-flush interval, the writer calls `flush()` itself (mirroring `buffered_since()` after each batch).
+their own under load, and a lone row is not held back). `ParquetSink` and `JsonlSink` check their flush triggers inside `append`/`append_error`:
+`flush_every` rows, `flush_bytes` (a soft per-part threshold), buffered encoded errors reaching
+16 MiB, and `flush_interval_s` (`0` disables age-based flushing consistently in both `append` and
+the writer); when no row arrives before the oldest buffered row reaches a positive flush interval, the writer calls `flush()` itself (mirroring `buffered_since()` after each batch).
 Failed flushes retain their prepared part and error keys and retry idempotently so
 `_Writer._finish()` never duplicates successes. The final stats and marker are written after the
 writer has finished, on a worker thread. The thread is never abandoned: abandoning a write could

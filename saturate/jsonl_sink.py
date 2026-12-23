@@ -163,7 +163,7 @@ class JsonlSink:
 
     def close(self) -> None:
         """Flush any remaining buffered rows."""
-        self._store.flush()
+        self.flush()
 
     def begin_run(self, shard: Shard) -> None:
         """Start a new run on `shard`, refusing reuse while unpublished rows remain."""

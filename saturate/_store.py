@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import re
-import sys
 import time
 import uuid
 from collections import deque
@@ -67,7 +66,6 @@ _RETRY_HINT_SIDECAR: str = (
     "Failures are recorded in __saturate/errors/; a plain re-run skips them. "
     "Inspect them with read_errors(output), fix the cause, then re-run with retry_errors=True."
 )
-_ERROR_TAG = object()  # distinguishes buffered error records from format-specific success items
 
 
 class _CorruptErrorFile(ValueError):
@@ -180,23 +178,6 @@ def _validate_row_args(
             "(pass id as the first argument to append(id, row), and use append_error(id, error) for errors)"
         )
     return valid_id, row
-
-
-def _str_bytes(s: str) -> int:
-    """UTF-8 byte length of `s` (O(1) fast path for ASCII and large non-ASCII strings)."""
-    if s.isascii():
-        return len(s)
-    if len(s) <= 65536:
-        return len(s.encode("utf-8", "surrogatepass"))
-    return max(len(s) * 2, sys.getsizeof(s) - 80)
-
-
-def _safe_error_record_bytes(id_: str, err: str) -> int:
-    """Failure-safe byte weight of a capped error record buffered for the JSONL sidecar."""
-    try:
-        return 64 + _str_bytes(id_) + _str_bytes(err)
-    except Exception:
-        return 64
 
 
 def _is_local_fs(fs: Any) -> bool:
@@ -415,15 +396,17 @@ def _parse_error_stream_records(raw_file: Any, path: str) -> list[tuple[str, str
     return records
 
 
-def _encode_error_file(errors: list[tuple[str, str]], ms: int, seq: int, uid: str) -> tuple[str, bytes]:
-    """Encode `(id, error)` failures as one compact pure-ASCII JSONL file with count/byte framing."""
-    data = b"".join(
-        (json.dumps({"id": rid, "error": err}, separators=(",", ":"), ensure_ascii=True) + "\n").encode(
-            "ascii"
-        )
-        for rid, err in errors
+def _encode_error_line(id_: str, err: str) -> bytes:
+    """Encode one `(id, error)` record as a compact pure-ASCII JSONL line with trailing LF."""
+    return (json.dumps({"id": id_, "error": err}, separators=(",", ":"), ensure_ascii=True) + "\n").encode(
+        "ascii"
     )
-    name = f"err-{ms}-{seq:06d}-{uid}-n{len(errors)}-b{len(data)}.jsonl"
+
+
+def _encode_error_file(err_lines: list[bytes], ms: int, seq: int, uid: str) -> tuple[str, bytes]:
+    """Assemble pre-encoded error JSONL lines into one error file with count/byte framing."""
+    data = b"".join(err_lines)
+    name = f"err-{ms}-{seq:06d}-{uid}-n{len(err_lines)}-b{len(data)}.jsonl"
     return name, data
 
 
@@ -431,14 +414,14 @@ def _make_pending_flush(
     row_count: int,
     part_bytes: bytes | None,
     part_suffix: str,
-    errors: list[tuple[str, str]],
+    err_lines: list[bytes],
     ms: int,
     seq: int,
     uid: str,
 ) -> _PendingFlush:
     """Build an immutable `_PendingFlush` with stable part and error filenames."""
     part_name = f"part-{ms}-{seq:06d}-{uid}{part_suffix}" if part_bytes is not None else None
-    err_name, err_bytes = _encode_error_file(errors, ms, seq, uid) if errors else (None, None)
+    err_name, err_bytes = _encode_error_file(err_lines, ms, seq, uid) if err_lines else (None, None)
     return _PendingFlush(
         row_count=row_count,
         part_name=part_name,
@@ -574,8 +557,17 @@ def _write_file(fs: Any, local: bool, path: str, data: bytes, attempts: int = 4)
                 if fs.exists(tmp):
                     fs.rm(tmp)
         else:  # remote object stores & HfFileSystem publish a file only when it is closed
-            with fs.open(path, "wb") as f:
-                _write_all(f, data)
+            try:
+                with fs.open(path, "wb") as f:
+                    _write_all(f, data)
+            except BaseException:
+                # Ambiguous remote timeouts may have landed the file server-side before
+                # raising, bypassing fsspec/HfFileSystem's post-upload cache invalidation.
+                try:
+                    fs.invalidate_cache(path)
+                except Exception:
+                    pass
+                raise
 
     _with_write_retries(_write_once, path, attempts=attempts)
 
@@ -623,7 +615,8 @@ class _PartStore:
         self.rows_written: int = 0
         self.checked: bool = False
         self._has_written_success: bool = False
-        self._buf: list[Any] = []
+        self._goods: list[Any] = []
+        self._err_lines: list[bytes] = []
         self._buf_bytes: int = 0
         self._err_bytes: int = 0
         self._buf_since: float | None = None
@@ -632,6 +625,10 @@ class _PartStore:
         self._telemetry_names: dict[int, str] = {}
         self._encode_part = encode_part
         self._check_existing = check_existing
+
+    @property
+    def buffered_count(self) -> int:
+        return len(self._goods) + len(self._err_lines)
 
     def check_not_pending(self) -> None:
         if self._pending is not None:
@@ -642,26 +639,26 @@ class _PartStore:
 
     def buffer_success(self, item: Any, est_bytes: int) -> bool:
         """Buffer one validated success item and return True if a flush is due."""
-        if not self._buf:
+        if not self.buffered_count:
             self._buf_since = time.monotonic()
-        self._buf.append(item)
+        self._goods.append(item)
         self._buf_bytes += est_bytes
         return self._flush_due()
 
     def buffer_error(self, id_: str, error: str) -> bool:
-        """Validate and buffer one capped error record and return True if a flush is due."""
+        """Validate and encode one capped error record and return True if a flush is due."""
         self.check_not_pending()
         valid_id = _validate_id(id_, sink_name=self.owner)
         if not isinstance(error, str):
             raise TypeError(f"{self.owner}: error must be str, got {type(error).__name__}")
-        capped = cap_error(error)
-        err_est = _safe_error_record_bytes(valid_id, capped)
-        if not self._buf:
+        line = _encode_error_line(valid_id, cap_error(error))
+        if not self.buffered_count:
             self._buf_since = time.monotonic()
-        self._buf.append((_ERROR_TAG, valid_id, capped))
+        self._err_lines.append(line)
+        line_bytes = len(line)
         if self.flush_bytes is not None:
-            self._buf_bytes += err_est
-        self._err_bytes += err_est
+            self._buf_bytes += line_bytes
+        self._err_bytes += line_bytes
         return self._flush_due()
 
     def error_ids(self) -> set[str]:
@@ -675,7 +672,7 @@ class _PartStore:
         if self._err_bytes >= ERROR_FLUSH_BYTES:
             return True
         return _flush_due(
-            len(self._buf),
+            self.buffered_count,
             self._buf_bytes,
             self._buf_since,
             flush_every=self.flush_every,
@@ -685,25 +682,20 @@ class _PartStore:
         )
 
     def _prepare_flush(self) -> _PendingFlush:
-        goods: list[Any] = []
-        errors: list[tuple[str, str]] = []
-        for item in self._buf:
-            if isinstance(item, tuple) and len(item) == 3 and item[0] is _ERROR_TAG:
-                errors.append((item[1], item[2]))
-            else:
-                goods.append(item)
         ms = int(time.time() * 1000)
         seq = self._seq
         self._seq += 1
         uid = uuid.uuid4().hex[:8]
-        part_bytes = self._encode_part(goods) if goods else None
-        return _make_pending_flush(len(self._buf), part_bytes, self.part_suffix, errors, ms, seq, uid)
+        part_bytes = self._encode_part(self._goods) if self._goods else None
+        return _make_pending_flush(
+            self.buffered_count, part_bytes, self.part_suffix, self._err_lines, ms, seq, uid
+        )
 
     def write(self, path: str, data: bytes, attempts: int = 4) -> None:
         _write_file(self.fs, self.local, path, data, attempts=attempts)
 
     def flush(self) -> None:
-        if self._pending is None and not self._buf:
+        if self._pending is None and not self.buffered_count:
             return
         if not self.checked:
             self._check_existing()
@@ -728,7 +720,8 @@ class _PartStore:
         if pending.part_name is not None:
             self._has_written_success = True
         self.rows_written += pending.row_count
-        self._buf.clear()
+        self._goods.clear()
+        self._err_lines.clear()
         self._buf_bytes = 0
         self._err_bytes = 0
         self._buf_since = None
@@ -736,7 +729,7 @@ class _PartStore:
 
     def begin_run(self, shard: Shard) -> None:
         """Refuse reuse while unpublished buffered/pending rows remain, and start fresh telemetry."""
-        if self._pending is not None or self._buf:
+        if self._pending is not None or self.buffered_count:
             raise RuntimeError(
                 f"cannot start a new run on a {self.owner} with unpublished buffered or pending rows "
                 "from an earlier failed flush — call sink.flush() to resolve them, or use a fresh "

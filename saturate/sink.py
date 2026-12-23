@@ -378,10 +378,10 @@ class ParquetSink:
     - `pyarrow.Schema` or any object exposing `.arrow_schema` (e.g. `datasets.Features`,
       preserving `b"huggingface"` metadata); `id` may be omitted or declared as string.
 
-    Flushes are triggered inside `append()` by `flush_every` rows (default 1000), `flush_bytes`
-    buffered Arrow payload bytes (default 128 MiB; `None` disables), or the oldest buffered row
-    reaching `flush_interval_s` (`None` uses 10 s locally / 60 s remotely; `0` disables age
-    flushing).
+    Flushes are triggered inside `append()`/`append_error()` by `flush_every` rows (default 1000),
+    `flush_bytes` buffered Arrow/error bytes (default 128 MiB; `None` disables), buffered encoded
+    error bytes reaching 16 MiB (`ERROR_FLUSH_BYTES`), or the oldest buffered row reaching
+    `flush_interval_s` (`None` uses 10 s locally / 60 s remotely; `0` disables age flushing).
     """
 
     retry_hint: str = _RETRY_HINT_SIDECAR
@@ -563,7 +563,7 @@ class ParquetSink:
 
     def close(self) -> None:
         """Flush any remaining buffered rows."""
-        self._store.flush()
+        self.flush()
 
     def begin_run(self, shard: Shard) -> None:
         """Start a new run on `shard`, refusing reuse while unpublished rows remain."""

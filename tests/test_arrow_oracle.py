@@ -539,10 +539,10 @@ def _assert_schema_matches(declared: pa.Schema, actual: pa.Schema) -> None:
 
 
 def _assert_buffer_invariants(sink: ParquetSink) -> None:
-    if not sink._buf or sink.flush_bytes is None:
-        assert sink._buf_bytes == 0
+    if not sink._store._buf or sink.flush_bytes is None:
+        assert sink._store._buf_bytes == 0
     else:
-        assert sink._buf_bytes > 0
+        assert sink._store._buf_bytes > 0
 
 
 def _assert_error_sidecar(out: str, expected_ids: set[str]) -> None:
@@ -633,14 +633,14 @@ def test_declared_schema_differential_oracle(
                         f"schema={input_schema}; payload={payload!r}"
                     )
             else:
-                buf_len_before = len(sink._buf)
-                buf_bytes_before = sink._buf_bytes
+                buf_len_before = len(sink._store._buf)
+                buf_bytes_before = sink._store._buf_bytes
                 try:
                     sink.append(rid, payload)
                 except RowRejected as exc:
                     # Rejected rows must leave sink buffer state untouched before recording the error.
-                    assert len(sink._buf) == buf_len_before
-                    assert sink._buf_bytes == buf_bytes_before
+                    assert len(sink._store._buf) == buf_len_before
+                    assert sink._store._buf_bytes == buf_bytes_before
                     sink.append_error(rid, cap_error(f"parse output not storable: {exc}"))
                 else:
                     pytest.fail(
@@ -648,7 +648,7 @@ def test_declared_schema_differential_oracle(
                         f"({reason}): schema={input_schema}; payload={payload!r}"
                     )
             _assert_buffer_invariants(sink)
-            saw_nonempty_buffer = saw_nonempty_buffer or bool(sink._buf)
+            saw_nonempty_buffer = saw_nonempty_buffer or bool(sink._store._buf)
         sink.flush()
         _assert_buffer_invariants(sink)
         assert saw_nonempty_buffer, "declared-mode oracle never observed a non-empty buffer"

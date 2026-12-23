@@ -4,34 +4,23 @@ The resume contract is one invariant (CONTRACT §3): an id returned by
 success_ids() implies its record is durable; an id not returned implies
 re-processing it is safe. Any object satisfying `success_ids/append/flush`
 (duck-typed) is a sink; `ErrorSink` (`error_ids/append_error`), markers, and
-telemetry hooks are optional. A sink that offers `write_telemetry(shard, lines)`
-receives the run's cumulative tick lines repeatedly (periodically from a worker
-thread, once more at exit): implement it as a whole-file rewrite, never an
-append, and keep it independent of the append/flush state.
+telemetry hooks are optional.
 
 ParquetSink — fixed-schema storage CONTRACT (success-only parts + authoritative JSONL
-error sidecar + healing). Shared zero-pyarrow storage helpers live in `saturate._store`;
+error sidecar + healing), composed over `_PartStore` in `saturate._store`.
 `FileSink` lives in `saturate.file_sink` and is re-exported here for compatibility.
 """
 
 from __future__ import annotations
 
 import logging
-import os as os
-import time
-import uuid
-from collections.abc import Callable, Generator, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from . import _store
-from ._protocol import (
-    _TRUNCATION_MARKER as _TRUNCATION_MARKER,
-)
 from ._protocol import (
     MAX_ERROR_BYTES as MAX_ERROR_BYTES,
 )
@@ -54,10 +43,8 @@ from ._protocol import (
     SinkHooks as SinkHooks,
 )
 from ._protocol import (
-    _LegacyLayoutError as _LegacyLayoutError,
-)
-from ._protocol import (
-    _SchemaMismatchError as _SchemaMismatchError,
+    _LegacyLayoutError,
+    _SchemaMismatchError,
 )
 from ._protocol import (
     cap_error as cap_error,
@@ -66,40 +53,26 @@ from ._protocol import (
     sink_hooks as sink_hooks,
 )
 from ._store import (
-    _ERR_META_RE as _ERR_META_RE,
-)
-from ._store import (
-    _ERR_TS_RE as _ERR_TS_RE,
-)
-from ._store import (
-    _FLUSH_BYTES_SETTING as _FLUSH_BYTES_SETTING,
-)
-from ._store import (
-    _FLUSH_EVERY_SETTING as _FLUSH_EVERY_SETTING,
-)
-from ._store import (
-    _FLUSH_INTERVAL_SETTING as _FLUSH_INTERVAL_SETTING,
-)
-from ._store import (
-    _LEGACY_MANIFEST_DIR as _LEGACY_MANIFEST_DIR,
-)
-from ._store import (
-    _NON_RETRYABLE_ERRNOS as _NON_RETRYABLE_ERRNOS,
-)
-from ._store import (
-    _NON_RETRYABLE_HTTP as _NON_RETRYABLE_HTTP,
-)
-from ._store import (
-    _RETRY_HINT_SIDECAR as _RETRY_HINT_SIDECAR,
+    _RETRY_HINT_SIDECAR,
+    _check_no_legacy_layout,
+    _check_no_other_format,
+    _error_file_key,
+    _list_error_files,
+    _list_parts,
+    _open_part_read,
+    _parallel_map,
+    _PartStore,
+    _read_error_records,
+    _read_file_with_retry,
+    _scan_error_ids,
+    _scan_part_ids,
+    _validate_row_args,
 )
 from ._store import (
     COMPLETIONS_DIR as COMPLETIONS_DIR,
 )
 from ._store import (
     DEFAULT_FLUSH_BYTES as DEFAULT_FLUSH_BYTES,
-)
-from ._store import (
-    ERROR_CHUNK_BYTES as ERROR_CHUNK_BYTES,
 )
 from ._store import (
     ERRORS_DIR as ERRORS_DIR,
@@ -117,67 +90,6 @@ from ._store import (
     TELEMETRY_DIR as TELEMETRY_DIR,
 )
 from ._store import (
-    _begin_run,
-    _check_no_legacy_layout,
-    _check_no_other_format,
-    _coerce_flush_settings,
-    _error_file_key,
-    _flush_due,
-    _hf_target,
-    _invalidate_hf_cache,
-    _list_error_files,
-    _list_parts,
-    _make_pending_flush,
-    _open_part_read,
-    _open_store_fs,
-    _PendingFlush,
-    _read_error_records,
-    _safe_error_record_bytes,
-    _scan_part_ids,
-    _validate_row_args,
-    _write_file,
-    _write_marker,
-    _write_pending,
-    _write_stats,
-    _write_telemetry,
-)
-from ._store import (
-    _CorruptErrorFile as _CorruptErrorFile,
-)
-from ._store import (
-    _ErrorChunk as _ErrorChunk,
-)
-from ._store import (
-    _glob_or_empty as _glob_or_empty,
-)
-from ._store import (
-    _is_local_fs as _is_local_fs,
-)
-from ._store import (
-    _is_non_retryable_write_error as _is_non_retryable_write_error,
-)
-from ._store import (
-    _parse_error_stream as _parse_error_stream,
-)
-from ._store import (
-    _parse_error_stream_ids as _parse_error_stream_ids,
-)
-from ._store import (
-    _parse_error_stream_records as _parse_error_stream_records,
-)
-from ._store import (
-    _read_existing_id_sets as _read_existing_id_sets,
-)
-from ._store import (
-    _str_bytes as _str_bytes,
-)
-from ._store import (
-    _strict_glob as _strict_glob,
-)
-from ._store import (
-    _validate_id as _validate_id,
-)
-from ._store import (
     read_errors as read_errors,
 )
 from ._store import (
@@ -186,12 +98,7 @@ from ._store import (
 from ._store import (
     read_output as read_output,
 )
-from .file_sink import (
-    LOGGED_REJECTIONS as LOGGED_REJECTIONS,
-)
-from .file_sink import (
-    FileSink as FileSink,
-)
+from .file_sink import FileSink as FileSink
 from .schema import (
     check_non_nullable,
     check_python_materializable,
@@ -231,9 +138,6 @@ _LEGACY_ERROR_COL_MSG = (
     "finish or read it with saturate 0.4.x, or write 0.5.0 output to a new directory"
 )
 
-_T = TypeVar("_T")
-_U = TypeVar("_U")
-
 
 class ArrowSchemaLike(Protocol):
     """Any schema carrier exposing `.arrow_schema` (e.g. `datasets.Features`), duck-typed."""
@@ -243,35 +147,6 @@ class ArrowSchemaLike(Protocol):
 
 
 SchemaInput: TypeAlias = pa.Schema | ArrowSchemaLike | Mapping[str, type | pa.DataType]
-
-
-def _parallel_map(
-    items: list[_U], fn: Callable[[_U], _T], workers: int = 16
-) -> Generator[tuple[_U, _T], None, None]:
-    """Yield `(item, fn(item))` in input order using this module's `ThreadPoolExecutor`."""
-    return _store._parallel_map(items, fn, workers=workers, executor_cls=ThreadPoolExecutor)
-
-
-def _read_file_with_retry(
-    fs: Any,
-    path: str,
-    reader: Callable[[Any], Any],
-    corrupt_errors: tuple[type[BaseException], ...],
-    *,
-    attempts: int = 3,
-    log_prefix: str = "",
-    open_fn: Callable[[str], Any] | None = None,
-) -> Any:
-    return _store._read_file_with_retry(
-        fs,
-        path,
-        reader,
-        corrupt_errors,
-        attempts=attempts,
-        log_prefix=log_prefix,
-        open_fn=open_fn,
-        fatal_errors=_PARQUET_FATAL_ERRORS,
-    )
 
 
 def _shorthand_arrow_type(name: str, val: object, *, owner: str = "ParquetSink") -> pa.DataType:
@@ -524,81 +399,102 @@ class ParquetSink:
     ):
         """`create=False` opens an existing output without creating a repo, bucket, or directory
         upfront; a missing output reads as empty (`success_ids()` / `error_ids()`)."""
-        checked_every, checked_bytes, checked_interval = _coerce_flush_settings(
-            "ParquetSink", flush_every, flush_bytes, flush_interval_s
-        )
-        resolved = _resolve_schema(schema)
-        parquet_schema = _parquet_roundtrip_schema(resolved)
+        resolved: pa.Schema | None = None
+        parquet_schema: pa.Schema | None = None
 
-        self.fs, self.root, self._local, self._hf_fs = _open_store_fs(outdir, create=create)
-        self.flush_every: int = checked_every
-        self.flush_bytes: int | None = checked_bytes
-        self.flush_interval_s: float = (
-            checked_interval
-            if checked_interval is not None
-            else (LOCAL_FLUSH_INTERVAL_S if self._local else REMOTE_FLUSH_INTERVAL_S)
+        def _validate_schema() -> None:
+            nonlocal resolved, parquet_schema
+            resolved = _resolve_schema(schema)
+            parquet_schema = _parquet_roundtrip_schema(resolved)
+
+        self._store = _PartStore(
+            "ParquetSink",
+            outdir,
+            ".parquet",
+            ".jsonl",
+            flush_every=flush_every,
+            flush_bytes=flush_bytes,
+            flush_interval_s=flush_interval_s,
+            create=create,
+            read_workers=read_workers,
+            encode_part=lambda batches: _parquet_bytes(pa.Table.from_batches(batches, schema=self._schema)),
+            check_existing=self._check_existing_schema,
+            before_open=_validate_schema,
         )
-        self.read_workers = read_workers  # resume read concurrency; 1 = sequential
+        assert resolved is not None and parquet_schema is not None
         self._schema: pa.Schema = resolved
         self._parquet_schema: pa.Schema = parquet_schema
         self._payload_order: tuple[str, ...] = tuple(n for n in resolved.names if n != "id")
         self._has_non_nullable: bool = has_non_nullable(pa.schema([f for f in resolved if f.name != "id"]))
         self._has_temporal: bool = any(has_temporal_leaf(f.type) for f in resolved)
-        self._schema_checked: bool = False
-        self._has_written_success: bool = False
-        self._buf: list[pa.RecordBatch | tuple[str, str]] = []
-        self._buf_bytes: int = 0
-        self._buf_since: float | None = None  # monotonic time of the oldest buffered row
-        self._pending: _PendingFlush | None = None  # stable pending flush for idempotent retries
-        self._seq = 0  # per-sink flush counter: sorted(names) == write order on ms collisions
-        self._telemetry_names: dict[int, str] = {}  # shard rank -> this run's telemetry file
-        # periodic telemetry cadence in controller ticks (~2 s each): about a minute locally;
-        # on a remote store every rewrite is a commit, so about five minutes there
-        self.telemetry_every_ticks = 30 if self._local else 150
-        self.rows_written = 0
+
+    @property
+    def fs(self) -> Any:
+        return self._store.fs
+
+    @property
+    def root(self) -> str:
+        return self._store.root
+
+    @property
+    def flush_every(self) -> int:
+        return self._store.flush_every
+
+    @property
+    def flush_bytes(self) -> int | None:
+        return self._store.flush_bytes
+
+    @property
+    def flush_interval_s(self) -> float:
+        return self._store.flush_interval_s
+
+    @property
+    def read_workers(self) -> int:
+        return self._store.read_workers
+
+    @property
+    def telemetry_every_ticks(self) -> int:
+        return self._store.telemetry_every_ticks
+
+    @property
+    def rows_written(self) -> int:
+        return self._store.rows_written
 
     def success_ids(self) -> set[str]:
         """Scan `part-*.parquet` ONLY (validating `_manifest/`, mixed `.jsonl`, and each valid
         part's footer schema against this sink's declared schema on the same open handle).
         Corrupt parts are warned and skipped; schema mismatches, legacy pre-0.5 layouts, mixed
         Parquet+JSONL directories, and exhausted operational I/O failures raise."""
-        self._schema_checked = False
+        self._store.checked = False
         done, _ = _scan_existing(
-            self.fs,
-            self.root,
-            local=self._local,
-            read_workers=self.read_workers,
+            self._store.fs,
+            self._store.root,
+            local=self._store.local,
+            read_workers=self._store.read_workers,
             expected_schema=self._parquet_schema,
             retry_errors=True,
         )
-        self._schema_checked = True
+        self._store.checked = True
         return done
 
     def error_ids(self) -> set[str]:
         """Scan `__saturate/errors/err-*.jsonl` directly and return all recorded failure IDs."""
-        return _store._scan_error_ids(
-            self.fs,
-            self.root,
-            read_workers=self.read_workers,
-            sink_name="ParquetSink",
-            pmap=_parallel_map,
-        )
+        return self._store.error_ids()
 
     def _check_existing_schema(self) -> None:
         """Verify existing on-disk part footers match `self._parquet_schema` once before the first
         write when `success_ids()` was not called first (footer-only; 0 ID rows read)."""
         try:
-            parts = _list_parts(self.fs, self.root)
+            parts = _list_parts(self._store.fs, self._store.root)
         except FileNotFoundError:
-            self._schema_checked = True
             return
-        _check_no_legacy_layout(self.fs, self.root)
-        _check_no_other_format(self.fs, self.root, ".jsonl", "ParquetSink")
+        _check_no_legacy_layout(self._store.fs, self._store.root)
+        _check_no_other_format(self._store.fs, self._store.root, ".jsonl", "ParquetSink")
 
-        def _open_part(path: str):
-            return _open_part_read(self.fs, path, local=self._local)
+        def _open_part(path: str) -> Any:
+            return _open_part_read(self._store.fs, path, local=self._store.local)
 
-        def _check_footer(f, path: str) -> bool:
+        def _check_footer(f: Any, path: str) -> bool:
             schema = pq.ParquetFile(f, pre_buffer=False).schema_arrow
             _check_part_columns(schema)
             _check_part_schema(path, schema, self._parquet_schema)
@@ -607,17 +503,17 @@ class ParquetSink:
         for _path, _ in _parallel_map(
             parts,
             lambda p: _read_file_with_retry(
-                self.fs,
+                self._store.fs,
                 p,
                 lambda f, _p=p: _check_footer(f, _p),
                 _PARQUET_CORRUPT_ERRORS,
                 log_prefix="schema-check",
                 open_fn=_open_part,
+                fatal_errors=_PARQUET_FATAL_ERRORS,
             ),
-            workers=self.read_workers,
+            workers=self._store.read_workers,
         ):
             pass
-        self._schema_checked = True
 
     def _validate_and_size(self, id_: str, row: dict[str, Any]) -> tuple[pa.RecordBatch, int]:
         """Validate a success payload against `self._schema` and materialize an immutable 1-row
@@ -641,14 +537,10 @@ class ParquetSink:
             check_non_nullable(table)
         if self._has_temporal:
             check_python_materializable(table)
-        return table.to_batches()[0], max(1, table.nbytes) if self.flush_bytes is not None else 0
+        return table.to_batches()[0], max(1, table.nbytes) if self._store.flush_bytes is not None else 0
 
     def append(self, id: str, row: dict[str, Any], /) -> None:
-        if self._pending is not None:
-            raise RuntimeError(
-                "ParquetSink has an unacknowledged failed flush; "
-                "call flush() to retry before appending more rows"
-            )
+        self._store.check_not_pending()
         try:
             valid_id, valid_row = _validate_row_args(id, row, sink_name="ParquetSink")
             stored, est = self._validate_and_size(valid_id, valid_row)
@@ -656,151 +548,35 @@ class ParquetSink:
             raise
         except (ValueError, TypeError, OverflowError) as e:
             raise RowRejected(str(e)) from e
-        if not self._buf:
-            self._buf_since = time.monotonic()
-        self._buf.append(stored)
-        self._buf_bytes += est
-        if self._flush_due():
+        if self._store.buffer_success(stored, est):
             self.flush()
 
     def append_error(self, id: str, error: str, /) -> None:
-        if self._pending is not None:
-            raise RuntimeError(
-                "ParquetSink has an unacknowledged failed flush; "
-                "call flush() to retry before appending more rows"
-            )
-        valid_id = _validate_id(id, sink_name="ParquetSink")
-        if not isinstance(error, str):
-            raise TypeError(f"ParquetSink: error must be str, got {type(error).__name__}")
-        capped = cap_error(error)
-        est = _safe_error_record_bytes(valid_id, capped) if self.flush_bytes is not None else 0
-        if not self._buf:
-            self._buf_since = time.monotonic()
-        self._buf.append((valid_id, capped))
-        self._buf_bytes += est
-        if self._flush_due():
+        if self._store.buffer_error(id, error):
             self.flush()
+
+    def buffered_since(self) -> float | None:
+        return self._store.buffered_since()
+
+    def flush(self) -> None:
+        self._store.flush()
 
     def close(self) -> None:
         """Flush any remaining buffered rows."""
-        self.flush()
-
-    def buffered_since(self) -> float | None:
-        """Monotonic time of the oldest buffered row, or None when the buffer is empty."""
-        return self._buf_since
-
-    def _flush_due(self) -> bool:
-        """Enough rows buffered, enough buffered Arrow bytes, or the oldest buffered row older
-        than the flush interval (`flush_interval_s <= 0` disables age-based flushing)."""
-        return _flush_due(
-            len(self._buf),
-            self._buf_bytes,
-            self._buf_since,
-            flush_every=self.flush_every,
-            flush_bytes=self.flush_bytes,
-            flush_interval_s=self.flush_interval_s,
-            clock=time.monotonic,
-        )
-
-    def flush(self) -> None:
-        if self._pending is None and not self._buf:
-            return
-        if not self._schema_checked:
-            self._check_existing_schema()
-        if self._pending is None:
-            self._pending = self._prepare_flush()
-        if self._pending.part_name is not None and not self._has_written_success:
-            try:
-                _check_no_other_format(self.fs, self.root, ".jsonl", "ParquetSink")
-            except FileNotFoundError:
-                pass
-        self._write_pending(self._pending)
-        self._commit_pending()
-
-    def _prepare_flush(self) -> _PendingFlush:
-        """Partition `_buf` into immutable Arrow batches and error tuples, and materialize an
-        immutable `_PendingFlush` with stable filenames."""
-        good_batches: list[pa.RecordBatch] = []
-        errors: list[tuple[str, str]] = []
-        for item in self._buf:
-            if isinstance(item, pa.RecordBatch):
-                good_batches.append(item)
-            else:
-                errors.append(item)
-
-        ms = int(time.time() * 1000)
-        seq = self._seq
-        self._seq += 1
-        uid = uuid.uuid4().hex[:8]
-        part_bytes = (
-            _parquet_bytes(pa.Table.from_batches(good_batches, schema=self._schema)) if good_batches else None
-        )
-        return _make_pending_flush(
-            len(self._buf),
-            part_bytes,
-            ".parquet",
-            errors,
-            ms,
-            seq,
-            uid,
-            max_chunk_bytes=ERROR_CHUNK_BYTES,
-        )
-
-    def _commit_pending(self) -> None:
-        """Advance sink state once all authoritative components of `_pending` are durable."""
-        pending = self._pending
-        assert pending is not None
-        if pending.part_name is not None:
-            self._has_written_success = True
-        self.rows_written += pending.row_count
-        self._buf.clear()
-        self._buf_bytes = 0
-        self._buf_since = None
-        self._pending = None
-
-    def _write_pending(self, pending: _PendingFlush) -> None:
-        """Publish all remaining components of `pending` under their stable keys."""
-        _write_pending(
-            self.fs,
-            self.root,
-            self._hf_fs,
-            pending,
-            write_fn=self._write,
-            target=self._hf_target(),
-            invalidate_fn=self._invalidate_hf_cache,
-        )
-
-    def _hf_target(self) -> tuple[str, str, str] | None:
-        return _hf_target(self.root, self._hf_fs)
-
-    def _invalidate_hf_cache(self, pending: _PendingFlush) -> None:
-        _invalidate_hf_cache(self.fs, self.root, pending)
-
-    def _write(self, path: str, data: bytes, attempts: int = 4) -> None:
-        """Write one file atomically (local temp + os.replace) or directly (remote object stores).
-        Transient I/O errors are retried under the SAME key; deterministic errors (ENOSPC, 413,
-        permission denied) fail fast."""
-        self._write_file(path, data, attempts=attempts, cleanup_remote=True)
-
-    def _write_file(self, path: str, data: bytes, attempts: int = 4, *, cleanup_remote: bool = True) -> None:
-        """Shared atomic-local / retried-remote write path. Pass `cleanup_remote=False` when
-        overwriting a sticky marker so an ambiguous remote failure cannot delete an earlier one."""
-        _write_file(self.fs, self._local, path, data, attempts=attempts, cleanup_remote=cleanup_remote)
+        self._store.flush()
 
     def begin_run(self, shard: Shard) -> None:
-        """A new run on this shard: refuses reuse while unpublished buffered/pending rows remain
-        from an earlier failed flush (preventing duplicate admission after resume scan), and
-        starts a fresh telemetry file."""
-        _begin_run("ParquetSink", shard, self._pending, self._buf, self._telemetry_names)
+        """Start a new run on `shard`, refusing reuse while unpublished rows remain."""
+        self._store.begin_run(shard)
 
     def write_marker(self, shard: Shard) -> None:
-        _write_marker(self.fs, self.root, shard, self._telemetry_names, self._write_file)
+        self._store.write_marker(shard)
 
     def write_stats(self, shard: Shard, stats_json: str) -> None:
-        _write_stats(self.fs, self.root, shard, stats_json)
+        self._store.write_stats(shard, stats_json)
 
     def write_telemetry(self, shard: Shard, lines: list[str]) -> None:
-        _write_telemetry(self.fs, self.root, shard, lines, self._telemetry_names)
+        self._store.write_telemetry(shard, lines)
 
 
 if not TYPE_CHECKING:
@@ -835,7 +611,7 @@ def _scan_existing(
         _check_no_legacy_layout(fs, root)
         _check_no_other_format(fs, root, ".jsonl", "ParquetSink")
 
-    def _open_part(path: str):
+    def _open_part(path: str) -> Any:
         return _open_part_read(fs, path, local=local)
 
     done = _scan_part_ids(
@@ -847,15 +623,12 @@ def _scan_existing(
         log_prefix="resume",
         sink_name="ParquetSink",
         open_fn=_open_part,
-        pmap=_parallel_map,
-        read_fn=_read_file_with_retry,
+        fatal_errors=_PARQUET_FATAL_ERRORS,
     )
 
     if retry_errors:
         return done, set()
-    failed = _store._scan_error_ids(
-        fs, root, read_workers=read_workers, sink_name="ParquetSink", pmap=_parallel_map
-    )
+    failed = _scan_error_ids(fs, root, read_workers=read_workers, sink_name="ParquetSink")
     return done, failed - done
 
 
@@ -914,14 +687,14 @@ def _read_parquet_errors(
     """Read failure diagnostics for a Parquet output directory."""
     error_files = sorted(_list_error_files(fs, root), key=_error_file_key)
 
-    def _open_part(path: str):
+    def _open_part(path: str) -> Any:
         return _open_part_read(fs, path, local=local)
 
     if not error_files:
         if parts:
             # No JSONL sidecars yet: inspect one valid part footer (0 columns read) so a legacy
             # 0.4.0 inline-error directory raises ValueError instead of silently yielding nothing.
-            def _check_footer(f) -> bool:
+            def _check_footer(f: Any) -> bool:
                 _check_part_columns(pq.ParquetFile(f, pre_buffer=False).schema_arrow)
                 return True
 
@@ -933,14 +706,13 @@ def _read_parquet_errors(
                     _PARQUET_CORRUPT_ERRORS,
                     log_prefix="read_errors",
                     open_fn=_open_part,
+                    fatal_errors=_PARQUET_FATAL_ERRORS,
                 ):
                     break
         return
 
     if not unresolved_only:
-        yield from _read_error_records(
-            fs, error_files, None, unresolved_only=False, parallel_map=_parallel_map
-        )
+        yield from _read_error_records(fs, error_files, None, unresolved_only=False)
         return
 
     succeeded = _scan_part_ids(
@@ -950,10 +722,7 @@ def _read_parquet_errors(
         _PARQUET_CORRUPT_ERRORS,
         log_prefix="read_errors",
         open_fn=_open_part,
-        pmap=_parallel_map,
-        read_fn=_read_file_with_retry,
+        fatal_errors=_PARQUET_FATAL_ERRORS,
     )
 
-    yield from _read_error_records(
-        fs, error_files, succeeded, unresolved_only=True, parallel_map=_parallel_map
-    )
+    yield from _read_error_records(fs, error_files, succeeded, unresolved_only=True)

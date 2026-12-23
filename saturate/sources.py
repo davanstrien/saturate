@@ -874,7 +874,7 @@ def parquet_rows(
     import fsspec
     import pyarrow.parquet as pq
 
-    from saturate.sink import _is_local_fs, _open_part_read
+    from saturate._store import _is_local_fs, _open_part_read
 
     raw_path = os.fspath(path)
     fs, root = fsspec.core.url_to_fs(raw_path)

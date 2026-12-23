@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 import pytest
 from stub_server import StubServer
 
+import saturate._store as store_mod
 import saturate.sink as sink_mod
 from saturate import (
     Fixed,
@@ -213,18 +214,16 @@ def test_read_errors_unresolved_historical_and_legacy(tmp_path, caplog):
 
 
 def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch):
-    """Inject failure after EVERY publication step (part, err chunk 0, err chunk 1)
-    and verify idempotent retries reuse exact keys, skip acknowledged components, write zero
-    duplicate successes, refuse append() while _pending is unresolved, and never downgrade error
-    write failures."""
-    monkeypatch.setattr(sink_mod, "ERROR_CHUNK_BYTES", 80)  # force 2 error chunks
-    monkeypatch.setattr(sink_mod.time, "sleep", lambda _s: None)
+    """Inject failure after data part publication and verify idempotent retries reuse exact keys,
+    skip the acknowledged part, write zero duplicate successes, refuse append() while _pending
+    is unresolved, and never downgrade error write failures."""
+    monkeypatch.setattr(store_mod.time, "sleep", lambda _s: None)
 
-    # Case A: fail on err chunk 0 AFTER part landed -> retry (including via _Writer._finish)
-    # writes ONLY remaining error chunks, zero duplicate Parquet parts!
-    out_a = tmp_path / "fail_err0"
+    # Case A: fail on error file AFTER part landed -> retry writes ONLY the error file,
+    # zero duplicate Parquet parts!
+    out_a = tmp_path / "fail_err"
     sink = ParquetSink(out_a, {"v": int}, flush_every=10)
-    real_write = sink._write
+    real_write = sink._store.write
     calls: list[str] = []
     fail_once = {"done": False}
 
@@ -235,7 +234,7 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
             raise OSError("transient error-file failure")
         real_write(path, data, attempts=attempts)
 
-    monkeypatch.setattr(sink, "_write", fail_on_first_err)
+    monkeypatch.setattr(sink._store, "write", fail_on_first_err)
     sink.append("ok-1", {"v": 1})
     sink.append_error("err-0", "z" * 40)
     sink.append_error("err-1", "x" * 60)
@@ -245,7 +244,8 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
         sink.flush()
 
     assert sink.rows_written == 0
-    assert sink._pending is not None and sink._pending.part_written is True
+    assert sink._store._pending is not None and sink._store._pending.part_written is True
+    assert not sink._store._pending.err_written
     assert len(list(out_a.glob("part-*.parquet"))) == 1
     part_before = next(out_a.glob("part-*.parquet")).name
     err_name_attempted = calls[-1]
@@ -255,15 +255,14 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match="unacknowledged failed flush"):
         sink.append("ok-later", {"v": 2})
 
-    # Retry flush: part MUST NOT be written again; err chunk 0 retried under EXACT SAME name.
+    # Retry flush: part MUST NOT be written again; error file retried under EXACT SAME name.
     calls.clear()
     sink.flush()
     assert sink.rows_written == 4
-    assert sink._pending is None
+    assert sink._store._pending is None
     assert [p.name for p in out_a.glob("part-*.parquet")] == [part_before]
-    assert not any(c.endswith(part_before) for c in calls)
-    assert calls[0] == err_name_attempted
-    assert len(list((out_a / ERRORS_DIR).glob("err-*.jsonl"))) >= 2
+    assert calls == [err_name_attempted]
+    assert len(list((out_a / ERRORS_DIR).glob("err-*.jsonl"))) == 1
     assert sink.success_ids() == {"ok-1"}
     assert set(dict(read_errors(out_a))) == {"err-0", "err-1", "err-2"}
 
@@ -272,41 +271,10 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
     sink.flush()
     assert sink.success_ids() == {"ok-1", "ok-later"}
 
-    # Case B: fail on err chunk 1 AFTER part AND err chunk 0 landed -> retry writes ONLY chunk 1.
-    out_b = tmp_path / "fail_err1"
-    sink_b = ParquetSink(out_b, {"v": int}, flush_every=10)
-    real_write_b = sink_b._write
-    err_writes_b: list[str] = []
-    failed_chunk1 = {"done": False}
-
-    def fail_on_second_err(path: str, data: bytes, attempts: int = 4) -> None:
-        if f"/{ERRORS_DIR}/" in path:
-            err_writes_b.append(path)
-            if len(err_writes_b) == 2 and not failed_chunk1["done"]:
-                failed_chunk1["done"] = True
-                raise OSError("chunk 1 failed")
-        real_write_b(path, data, attempts=attempts)
-
-    monkeypatch.setattr(sink_b, "_write", fail_on_second_err)
-    sink_b.append("ok", {"v": 1})
-    sink_b.append_error("e1", "a" * 60)
-    sink_b.append_error("e2", "b" * 60)
-    with pytest.raises(OSError, match="chunk 1 failed"):
-        sink_b.flush()
-    assert len(list((out_b / ERRORS_DIR).glob("err-*.jsonl"))) == 1
-    chunk0_path, chunk1_path = err_writes_b[0], err_writes_b[1]
-
-    err_writes_b.clear()
-    sink_b.flush()
-    assert err_writes_b == [chunk1_path]  # chunk 0 skipped, chunk 1 retried under same name
-    assert chunk0_path != chunk1_path
-    assert len(list(out_b.glob("part-*.parquet"))) == 1
-    assert set(dict(read_errors(out_b))) == {"e1", "e2"}
-
-    # Case C: _Writer._finish() cleanup retry after error-write failure never duplicates successes.
+    # Case B: _Writer._finish() cleanup retry after error-write failure never duplicates successes.
     out_c = tmp_path / "writer_finish_retry"
     sink_c = ParquetSink(out_c, {"v": int}, flush_every=2)
-    real_write_c = sink_c._write
+    real_write_c = sink_c._store.write
     part_writes_c: list[str] = []
     err_fail_c = {"n": 0}
 
@@ -317,7 +285,7 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
         part_writes_c.append(path)
         real_write_c(path, data, attempts=attempts)
 
-    monkeypatch.setattr(sink_c, "_write", fail_err_twice)
+    monkeypatch.setattr(sink_c._store, "write", fail_err_twice)
     with pytest.raises(OSError, match="persistent error dir failure"):
         asyncio.run(
             drain(
@@ -335,7 +303,7 @@ def test_stepwise_fault_injection_idempotent_pending_flush(tmp_path, monkeypatch
 def test_deterministic_non_retryable_write_errors_fail_fast(tmp_path, monkeypatch):
     """Local ENOSPC must fail immediately on attempt 1 without sleeping through retries."""
     sleeps: list[float] = []
-    monkeypatch.setattr(sink_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(store_mod.time, "sleep", lambda s: sleeps.append(s))
 
     sink = ParquetSink(tmp_path / "enospc", {"v": int}, flush_every=1)
     opens = 0
@@ -353,96 +321,83 @@ def test_deterministic_non_retryable_write_errors_fail_fast(tmp_path, monkeypatc
 
 
 def test_hf_deterministic_413_and_all_error_mixed_flush_idempotency(monkeypatch):
-    """HF Dataset HTTP 413 fails fast; mixed and all-error HF Dataset/Bucket flushes pack
-    part + error chunks in one call (zero manifests) and retry idempotently under identical keys."""
+    """HTTP 413 fails fast without retry sleeps; mixed and all-error HF flushes write through
+    uniform fsspec fs.open('wb') (zero manifests) and retry idempotently under identical keys."""
+    import io
+
     huggingface_hub = pytest.importorskip("huggingface_hub")
 
     sleeps: list[float] = []
-    monkeypatch.setattr(sink_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(store_mod.time, "sleep", lambda s: sleeps.append(s))
 
     # 1. HTTP 413 fails immediately on attempt 1.
     class Http413Error(Exception):
         status_code = 413
 
-    commits = 0
-
-    class Api413:
+    class NoopApi:
         def create_repo(self, repo, **kw):
             pass
 
-        def create_commit(self, **kw):
-            nonlocal commits
-            commits += 1
-            raise Http413Error("Payload Too Large")
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", Api413)
-    ds_sink = ParquetSink("hf://datasets/owner/ds/data", {"v": int}, flush_every=1)
-    monkeypatch.setattr(ds_sink.fs, "glob", lambda *a, **k: [])
-    monkeypatch.setattr(ds_sink.fs, "invalidate_cache", lambda path=None: None)
-    with pytest.raises(Http413Error):
-        ds_sink.append_error("r1", "boom")
-    assert commits == 1 and sleeps == []
-
-    # 2. Mixed + all-error HF Dataset commits and HF Bucket batch cleanup/retry reuse exact keys.
-    ds_ops: list[list[str]] = []
-    ds_fail = {"once": True}
-
-    class MixedDsApi:
-        def create_repo(self, repo, **kw):
-            pass
-
-        def create_commit(self, *, operations, **kw):
-            ds_ops.append([op.path_in_repo for op in operations])
-            if ds_fail["once"]:
-                ds_fail["once"] = False
-                raise OSError("transient commit error")
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", MixedDsApi)
-    ds_mixed = ParquetSink("hf://datasets/owner/ds/data", {"v": int}, flush_every=2)
-    monkeypatch.setattr(ds_mixed.fs, "glob", lambda *a, **k: [])
-    monkeypatch.setattr(ds_mixed.fs, "invalidate_cache", lambda path=None: None)
-    ds_mixed.append("ok1", {"v": 1})
-    ds_mixed.append_error("err1", "http 400")
-    assert len(ds_ops) == 2 and ds_ops[0] == ds_ops[1] and len(ds_ops[0]) == 2
-    assert ds_ops[0][1].startswith(f"data/{ERRORS_DIR}/err-")
-
-    # All-error HF Dataset commit has ONLY the error JSONL op (zero Parquet part).
-    ds_ops.clear()
-    ds_mixed.append_error("err2", "http 500")
-    ds_mixed.append_error("err3", "http 422")
-    assert len(ds_ops) == 1 and len(ds_ops[0]) == 1 and ds_ops[0][0].startswith(f"data/{ERRORS_DIR}/err-")
-
-    # HF Bucket persistent failure deletes [err, part], keeps _pending, and retry uses exact keys.
-    b_adds: list[list[str]] = []
-    b_deletes: list[list[str]] = []
-    b_fail = {"broken": True}
-
-    class MixedBucketApi:
         def create_bucket(self, repo, **kw):
             pass
 
-        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
-            if delete is not None:
-                b_deletes.append(list(delete))
-                return
-            b_adds.append([k for _, k in add or ()])
-            if b_fail["broken"]:
-                raise OSError("bucket 503")
+    monkeypatch.setattr(huggingface_hub, "HfApi", NoopApi)
+    ds_sink = ParquetSink("hf://datasets/owner/ds/data", {"v": int}, flush_every=1)
+    monkeypatch.setattr(ds_sink.fs, "glob", lambda *a, **k: [])
+    opens = 0
 
-    monkeypatch.setattr(huggingface_hub, "HfApi", MixedBucketApi)
-    b_sink = ParquetSink("hf://buckets/owner/buck/out", {"v": int}, flush_every=2)
-    monkeypatch.setattr(b_sink.fs, "glob", lambda *a, **k: [])
-    monkeypatch.setattr(b_sink.fs, "invalidate_cache", lambda path=None: None)
-    b_sink.append("ok1", {"v": 1})
-    with pytest.raises(OSError, match="bucket 503"):
-        b_sink.append_error("err1", "http 400")
-    assert len(b_adds) == 4 and len(set(map(tuple, b_adds))) == 1
-    part_k, err_k = b_adds[0]
-    assert b_deletes == [[err_k, part_k]]
-    b_fail["broken"] = False
-    b_adds.clear()
-    b_sink.flush()
-    assert b_adds == [[part_k, err_k]]  # exact same stable keys on post-failure retry!
+    def open_413(path, mode="rb", **kw):
+        nonlocal opens
+        opens += 1
+        raise Http413Error("Payload Too Large")
+
+    monkeypatch.setattr(ds_sink.fs, "open", open_413)
+    with pytest.raises(Http413Error):
+        ds_sink.append_error("r1", "boom")
+    assert opens == 1 and sleeps == []
+
+    # 2. Mixed + all-error remote flushes retry under exact keys and skip acknowledged parts.
+    for uri in ("hf://datasets/owner/ds/data", "hf://buckets/owner/buck/out"):
+        written: dict[str, bytes] = {}
+        opened: list[str] = []
+        fail_err = {"on": True}
+        sink = ParquetSink(uri, {"v": int}, flush_every=2)
+        monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
+
+        def _fake_open(path: str, mode: str = "rb", _written=written, _opened=opened, _fail=fail_err, **kw):
+            _opened.append(path)
+            if _fail["on"] and f"/{ERRORS_DIR}/" in path:
+                raise OSError("transient 503")
+            buf = io.BytesIO()
+            orig_close = buf.close
+
+            def _close():
+                _written[path] = buf.getvalue()
+                orig_close()
+
+            buf.close = _close  # type: ignore[method-assign]
+            return buf
+
+        monkeypatch.setattr(sink.fs, "open", _fake_open)
+        sink.append("ok1", {"v": 1})
+        with pytest.raises(OSError, match="transient 503"):
+            sink.append_error("err1", "http 400")
+        assert sink._store._pending is not None and sink._store._pending.part_written
+        err_attempts = [p for p in opened if f"/{ERRORS_DIR}/" in p]
+        assert len(err_attempts) == 4 and len(set(err_attempts)) == 1
+        err_key = err_attempts[0]
+
+        fail_err["on"] = False
+        opened.clear()
+        sink.flush()
+        assert opened == [err_key]  # part skipped, exact same error key written!
+        assert sink._store._pending is None
+
+        # All-error flush writes ONLY the error JSONL file (zero Parquet part).
+        opened.clear()
+        sink.append_error("err2", "http 500")
+        sink.append_error("err3", "http 422")
+        assert len(opened) == 1 and f"/{ERRORS_DIR}/err-" in opened[0]
 
 
 # ---------------------------------------------------------------------------
@@ -526,23 +481,20 @@ def test_error_bounds_encoding_framing_and_splitting(tmp_path, monkeypatch, capl
     ParquetSink(out_clean, {"v": int}, flush_every=1).append("ok", {"v": 1})
     assert not (out_clean / ERRORS_DIR).exists()
 
-    # (e) Chunk splitting counts actual encoded ASCII bytes (Unicode expands under ensure_ascii=True).
+    # (e) Buffered error bytes trigger a flush at ERROR_FLUSH_BYTES even when flush_bytes=None,
+    # keeping each error file bounded with at most one error file per flush.
     out_split = tmp_path / "split"
-    monkeypatch.setattr(sink_mod, "ERROR_CHUNK_BYTES", 200)
-    sink_split = ParquetSink(out_split, {"v": str}, flush_every=100)
+    monkeypatch.setattr(store_mod, "ERROR_FLUSH_BYTES", 250)
+    sink_split = ParquetSink(out_split, {"v": str}, flush_every=100, flush_bytes=None)
     for i in range(6):
-        # Each "€" is 3 UTF-8 bytes but 6 ASCII bytes ("\u20ac") in JSON!
         sink_split.append_error(f"u{i}", "€" * 15)
-    # Plus one single oversized error line exceeding 200 bytes -> gets its own intact 1-line chunk.
     sink_split.append_error("huge-single", "X" * 300)
     sink_split.flush()
-    chunks = sorted((out_split / ERRORS_DIR).glob("err-*.jsonl"))
-    assert len(chunks) >= 4
-    for ch in chunks:
-        data = ch.read_bytes()
-        assert data.endswith(b"\n")
-        if data.count(b"\n") > 1:
-            assert len(data) <= 200
+    err_files = sorted((out_split / ERRORS_DIR).glob("err-*.jsonl"))
+    assert len(err_files) >= 3
+    for ef in err_files:
+        data = ef.read_bytes()
+        assert data.isascii() and data.endswith(b"\n")
     assert set(dict(read_errors(out_split))) == {f"u{i}" for i in range(6)} | {"huge-single"}
 
     # (g) Framing & truncation detection (including clean newline-boundary truncation!).
@@ -611,7 +563,7 @@ def test_flush_interval_s_zero_and_validation(tmp_path, monkeypatch):
         assert not bad_dir.exists()
 
     clock = [100.0]
-    monkeypatch.setattr(sink_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(store_mod.time, "monotonic", lambda: clock[0])
     out = tmp_path / "no_age"
     sink = ParquetSink(out, {"v": int}, flush_every=10, flush_interval_s=0)
     assert sink.flush_interval_s == 0.0
@@ -678,7 +630,16 @@ def test_hf_fake_caching_filesystem_invalidation(monkeypatch):
                 if path not in self.files:
                     raise FileNotFoundError(path)
                 return io.BytesIO(self.files[path])
-            raise AssertionError("HF bucket/dataset fast path should not call fs.open for writes")
+            buf = io.BytesIO()
+            orig_close = buf.close
+
+            def _close() -> None:
+                self.files[path] = buf.getvalue()
+                self.invalidate_cache(path)  # matches HfFileSystemFile._upload_chunk()
+                orig_close()
+
+            buf.close = _close  # type: ignore[method-assign]
+            return buf
 
         def makedirs(self, path: str, exist_ok: bool = False) -> None:
             pass
@@ -700,16 +661,6 @@ def test_hf_fake_caching_filesystem_invalidation(monkeypatch):
 
         def create_repo(self, repo, **kw):
             pass
-
-        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
-            for data, key in add or ():
-                fake_fs.files[f"buckets/{bucket_id}/{key}"] = data
-            for key in delete or ():
-                fake_fs.files.pop(f"buckets/{bucket_id}/{key}", None)
-
-        def create_commit(self, *, repo_id, repo_type, operations, commit_message, **kw):
-            for op in operations:
-                fake_fs.files[f"datasets/{repo_id}/{op.path_in_repo}"] = op.path_or_fileobj
 
     import fsspec
 
@@ -884,56 +835,6 @@ def test_read_output_corrupt_part_is_atomic_and_never_pollutes_best(tmp_path, ca
     assert "skipping unreadable" in caplog.text
 
 
-def test_hf_bucket_cache_invalidation_failure_never_deletes_acknowledged_upload(monkeypatch, caplog):
-    """If batch_bucket_files(add=...) succeeds and cache invalidation then fails (or raises a
-    BaseException), acknowledged keys must NEVER be deleted; if upload fails, acknowledgement
-    flags are cleared so retry re-uploads cleanly."""
-    huggingface_hub = pytest.importorskip("huggingface_hub")
-    monkeypatch.setattr(sink_mod.time, "sleep", lambda _s: None)
-
-    adds: list[list[str]] = []
-    deletes: list[list[str]] = []
-
-    class RecordingBucketApi:
-        def create_bucket(self, repo, **kw):
-            pass
-
-        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
-            if delete is not None:
-                deletes.append(list(delete))
-                return
-            adds.append([k for _, k in add or ()])
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", RecordingBucketApi)
-    sink = ParquetSink("hf://buckets/owner/buck/out", {"v": int}, flush_every=2)
-    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
-
-    # 1. Both targeted and fallback invalidate_cache() raise Exception after successful upload:
-    # upload MUST NOT be deleted, flush succeeds cleanly, rows_written advances.
-    monkeypatch.setattr(
-        sink.fs, "invalidate_cache", lambda path=None: (_ for _ in ()).throw(OSError("cache broke"))
-    )
-    caplog.clear()
-    sink.append("ok1", {"v": 1})
-    sink.append_error("err1", "http 400")
-    assert len(adds) == 1 and deletes == []
-    assert sink.rows_written == 2 and sink._pending is None
-    assert "cache invalidation after bucket flush failed (non-fatal)" in caplog.text
-
-    # 2. BaseException during cache invalidation after successful upload still must NOT delete!
-    class StopNow(BaseException):
-        pass
-
-    adds.clear()
-    deletes.clear()
-    monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: (_ for _ in ()).throw(StopNow()))
-    sink.append("ok2", {"v": 2})
-    with pytest.raises(StopNow):
-        sink.append_error("err2", "http 500")
-    assert len(adds) == 1 and deletes == []
-    assert sink._pending is not None and sink._pending.part_written is True
-
-
 def test_resume_and_readers_propagate_ambiguous_io_and_resource_errors(tmp_path, monkeypatch):
     """PermissionError on authoritative files (uncovered parts or error JSONL) and Arrow resource
     errors (ArrowMemoryError / ArrowCancelled) must raise in existing_ids(), read_output(), and
@@ -963,13 +864,13 @@ def test_resume_and_readers_propagate_ambiguous_io_and_resource_errors(tmp_path,
 
     # PermissionError on error JSONL raises in error_ids() and read_errors().
     ro_err = ParquetSink(out, {"v": int}, create=False, read_workers=1)
-    ro_err.fs = DenySubstrFS(ro_err.fs, f"/{ERRORS_DIR}/")
+    ro_err._store.fs = DenySubstrFS(ro_err.fs, f"/{ERRORS_DIR}/")
     with pytest.raises(PermissionError):
         ro_err.error_ids()
 
     # PermissionError on uncovered part raises in success_ids() and read_errors().
     ro_part = ParquetSink(out, {"v": int}, create=False, read_workers=1)
-    ro_part.fs = DenySubstrFS(ro_part.fs, "part-")
+    ro_part._store.fs = DenySubstrFS(ro_part.fs, "part-")
     with pytest.raises(PermissionError):
         ro_part.success_ids()
 
@@ -1066,13 +967,13 @@ def test_parallel_map_bounded_window_and_historical_streaming(tmp_path, monkeypa
                     outstanding -= 1
                 raise
 
-    monkeypatch.setattr(sink_mod, "ThreadPoolExecutor", CountingPool)
-    got = list(sink_mod._parallel_map(list(range(30)), lambda x: (time.sleep(0.005), x * 2)[1], workers=2))
+    monkeypatch.setattr(store_mod, "ThreadPoolExecutor", CountingPool)
+    got = list(store_mod._parallel_map(list(range(30)), lambda x: (time.sleep(0.005), x * 2)[1], workers=2))
     assert got == [(i, i * 2) for i in range(30)]
     assert max_outstanding <= 4  # exact 2 * workers cap (never 2*workers + 1)
 
     # Real historical read_errors(unresolved_only=False) streams lazily & skips clean 0.5 parts.
-    monkeypatch.setattr(sink_mod, "ThreadPoolExecutor", real_tpe)
+    monkeypatch.setattr(store_mod, "ThreadPoolExecutor", real_tpe)
     out = tmp_path / "hist_stream"
     sink = ParquetSink(out, {"v": int}, flush_every=1)
     for i in range(5):
@@ -1105,9 +1006,9 @@ def test_parallel_map_bounded_window_and_historical_streaming(tmp_path, monkeypa
         lambda uri: (TrackingFS(real_url_to_fs(uri)[0]), real_url_to_fs(uri)[1]),
     )
     # Use small worker pool by patching default via _parallel_map wrapper.
-    real_pmap = sink_mod._parallel_map
+    real_pmap = store_mod._parallel_map
     monkeypatch.setattr(
-        sink_mod, "_parallel_map", lambda items, fn, workers=16: real_pmap(items, fn, workers=2)
+        store_mod, "_parallel_map", lambda items, fn, workers=16: real_pmap(items, fn, workers=2)
     )
     from collections.abc import Generator
 
@@ -1162,7 +1063,7 @@ def test_directory_permission_errors_and_operational_valueerror_propagate(tmp_pa
             return self._inner.open(path, mode)
 
     ro = ParquetSink(out, {"v": int}, create=False, read_workers=1)
-    ro.fs = StrictDenyGlobFS(ro.fs)
+    ro._store.fs = StrictDenyGlobFS(ro.fs)
     with pytest.raises(PermissionError, match="cannot list errors dir"):
         ro.error_ids()
 
@@ -1205,10 +1106,10 @@ def test_directory_permission_errors_and_operational_valueerror_propagate(tmp_pa
                 return ClosedFileStream()
             return self._inner.open(path, mode)
 
-    monkeypatch.setattr(sink_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(store_mod.time, "sleep", lambda _s: None)
     for stage in ("open", "iter"):
         ro_op = ParquetSink(out, {"v": int}, create=False, read_workers=1)
-        ro_op.fs = OperationalValueErrorFS(ro_op.fs, stage)
+        ro_op._store.fs = OperationalValueErrorFS(ro_op.fs, stage)
         with pytest.raises(ValueError, match="closed file"):
             ro_op.error_ids()
         monkeypatch.setattr(
@@ -1262,91 +1163,13 @@ def test_error_append_order_and_chronological_mixed_history(tmp_path):
     assert dict(read_errors(chrono)) == {"x": "t1000"}
 
 
-def test_hf_dataset_commit_fails_when_gitignore_omits_authoritative_error_file(monkeypatch):
-    """P0: huggingface_hub marks .gitignore-matched CommitOperationAdd ops `_should_ignore=True`
-    and still returns normally from create_commit(). ParquetSink must fail without clearing
-    _pending or advancing rows_written, acknowledge only committed components, and upload ONLY
-    the omitted error file on retry once .gitignore is fixed."""
-    import huggingface_hub
-
-    committed_batches: list[list[str]] = []
-    ignore_jsonl = {"on": True}
-
-    class GitignoreDsApi:
-        def create_repo(self, repo, **kw):
-            pass
-
-        def create_commit(self, *, operations, **kw):
-            committed_batches.append([op.path_in_repo for op in operations])
-            for op in operations:
-                if ignore_jsonl["on"] and op.path_in_repo.endswith(".jsonl"):
-                    op._should_ignore = True
-                else:
-                    op._should_ignore = False
-                op._is_committed = True  # matches huggingface_hub hf_api.py:5307
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", GitignoreDsApi)
-    sink = ParquetSink("hf://datasets/owner/ds/data", {"v": int}, flush_every=2)
-    monkeypatch.setattr(sink.fs, "glob", lambda *a, **k: [])
-    monkeypatch.setattr(sink.fs, "invalidate_cache", lambda path=None: None)
-
-    sink.append("ok1", {"v": 1})
-    with pytest.raises(RuntimeError, match=r"ignored authoritative saturate output file"):
-        sink.append_error("err1", "http 422")
-    # Failed fast (no 4x retry loop), pending preserved, rows_written NOT advanced!
-    assert len(committed_batches) == 1 and len(committed_batches[0]) == 2
-    assert sink._pending is not None and sink.rows_written == 0
-    assert sink._pending.part_written is True
-    assert all(not c.written for c in sink._pending.error_chunks)
-
-    # Once .gitignore is fixed, retrying flush() uploads ONLY the missing error JSONL!
-    ignore_jsonl["on"] = False
-    sink.flush()
-    assert len(committed_batches) == 2
-    assert len(committed_batches[1]) == 1 and committed_batches[1][0].endswith(".jsonl")
-    assert sink._pending is None and sink.rows_written == 2
-
-    # Normalized path_in_repo (e.g. "./data" stripped to "data" by CommitOperationAdd) must still
-    # be matched back to the original item key so ignored authoritative files cannot be acked.
-    committed_norm: list[list[str]] = []
-    ignore_jsonl["on"] = True
-
-    class NormGitignoreDsApi:
-        def create_repo(self, repo, **kw):
-            pass
-
-        def create_commit(self, *, operations, **kw):
-            committed_norm.append([op.path_in_repo for op in operations])
-            for op in operations:
-                op._should_ignore = ignore_jsonl["on"] and op.path_in_repo.endswith(".jsonl")
-                op._is_committed = True
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", NormGitignoreDsApi)
-    sink_dot = ParquetSink("hf://datasets/owner/ds/./data", {"v": int}, flush_every=2)
-    monkeypatch.setattr(sink_dot.fs, "glob", lambda *a, **k: [])
-    monkeypatch.setattr(sink_dot.fs, "invalidate_cache", lambda path=None: None)
-    sink_dot.append("ok1", {"v": 1})
-    with pytest.raises(RuntimeError, match=r"ignored authoritative saturate output file"):
-        sink_dot.append_error("err1", "http 422")
-    assert sink_dot._pending is not None and sink_dot.rows_written == 0
-    assert sink_dot._pending.part_written is True
-    assert all(not c.written for c in sink_dot._pending.error_chunks)
-    # CommitOperationAdd actually normalized "./data/..." -> "data/..."
-    assert all(not p.startswith("./") for p in committed_norm[0])
-    ignore_jsonl["on"] = False
-    sink_dot.flush()
-    assert len(committed_norm) == 2
-    assert len(committed_norm[1]) == 1 and committed_norm[1][0].endswith(".jsonl")
-    assert sink_dot._pending is None and sink_dot.rows_written == 2
-
-
 def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp_path, monkeypatch):
     """P1: Reusing a ParquetSink with unpublished _pending rows from a failed flush must raise
     in begin_run() BEFORE skip_done() can re-admit those IDs and produce duplicate Parquet rows;
     once flush() resolves _pending, a subsequent pump() cleanly skips them."""
     out = tmp_path / "reuse_failed"
     sink = ParquetSink(out, {"v": str}, flush_every=2)
-    real_write = sink._write
+    real_write = sink._store.write
     fail_writes = {"on": True}
 
     def flaky_write(path: str, data: bytes, attempts: int = 4) -> None:
@@ -1354,8 +1177,8 @@ def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp
             raise OSError("transient disk error")
         real_write(path, data, attempts=attempts)
 
-    monkeypatch.setattr(sink, "_write", flaky_write)
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sink._store, "write", flaky_write)
+    monkeypatch.setattr(store_mod.time, "sleep", lambda _s: None)
 
     rows_in = [{"id": "s1", "text": "a"}, {"id": "e1", "text": "b"}]
 
@@ -1376,7 +1199,7 @@ def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp
                 id_key="id",
                 fail_fast=0,
             )
-        assert sink._pending is not None
+        assert sink._store._pending is not None
 
         # Storage recovers, but reusing the unresolved sink directly in pump() MUST fail fast!
         fail_writes["on"] = False
@@ -1394,7 +1217,7 @@ def test_reusing_failed_sink_across_pump_runs_refuses_until_pending_resolved(tmp
 
         # Resolving _pending via flush() then re-running pump() produces ZERO duplicate rows!
         sink.flush()
-        assert sink._pending is None
+        assert sink._store._pending is None
         stats2 = pump(
             rows_in,
             lambda r: {"model": "stub", "messages": [{"role": "user", "content": r["text"]}]},
@@ -1483,30 +1306,27 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
 
         with monkeypatch.context() as mp:
             mp.setattr(sink_s.fs, "open", wrapped_open)
-            mp.setattr(time, "sleep", lambda _s: None)
+            mp.setattr(store_mod.time, "sleep", lambda _s: None)
             with pytest.raises(OSError, match="short write"):
                 sink_s.append_error("s1", "must-not-truncate")
-            assert sink_s._pending is not None and not sink_s._pending.error_chunks[0].written
-            expected_name = sink_s._pending.error_chunks[0].name
+            assert sink_s._store._pending is not None and not sink_s._store._pending.err_written
+            expected_name = sink_s._store._pending.err_name
             assert seen_paths and all(not Path(p).exists() for p in seen_paths)  # hidden .tmp files removed!
             assert list((out_stall / ERRORS_DIR).iterdir()) == []
 
             # Recovery writes under the exact same key and reads back cleanly!
             stall_mode["on"] = False
             sink_s.flush()
-        assert sink_s._pending is None
+        assert sink_s._store._pending is None
         (landed,) = list((out_stall / ERRORS_DIR).glob("err-*.jsonl"))
         assert landed.name == expected_name
         assert dict(read_errors(out_stall)) == {"s1": "must-not-truncate"}
 
-    # (c) Remote (_local=False) short-write failure removes the partial remote path via fs.rm()
-    # and preserves _pending for retry under the same key.
+    # (c) Remote (local=False) short-write failure preserves _pending for retry under the same key.
     out_rem = tmp_path / "short_remote"
     sink_r = ParquetSink(out_rem, {"v": int}, flush_every=1)
-    sink_r._local = False
+    sink_r._store.local = False
     real_open_r = sink_r.fs.open
-    real_rm_r = sink_r.fs.rm
-    removed_remote: list[str] = []
     remote_fail = {"on": True}
 
     class NoneWriteHandle:
@@ -1528,23 +1348,15 @@ def test_short_writes_complete_on_partial_and_fail_preserving_pending_on_stall(t
             return NoneWriteHandle(real_open_r(path, mode, **kw))
         return real_open_r(path, mode, **kw)
 
-    def tracking_rm(path, *a, **kw):
-        removed_remote.append(str(path))
-        return real_rm_r(path, *a, **kw)
-
     with monkeypatch.context() as mp:
         mp.setattr(sink_r.fs, "open", remote_open)
-        mp.setattr(sink_r.fs, "rm", tracking_rm)
-        mp.setattr(time, "sleep", lambda _s: None)
+        mp.setattr(store_mod.time, "sleep", lambda _s: None)
         with pytest.raises(OSError, match="short write"):
             sink_r.append_error("r1", "remote-short")
-        assert sink_r._pending is not None and not sink_r._pending.error_chunks[0].written
-        rem_key = f"{sink_r.root}/{ERRORS_DIR}/{sink_r._pending.error_chunks[0].name}"
-        assert removed_remote and all(p == rem_key for p in removed_remote)
-        assert not Path(rem_key).exists()
+        assert sink_r._store._pending is not None and not sink_r._store._pending.err_written
         remote_fail["on"] = False
         sink_r.flush()
-    assert sink_r._pending is None
+    assert sink_r._store._pending is None
     assert dict(read_errors(out_rem)) == {"r1": "remote-short"}
 
 
@@ -1564,137 +1376,23 @@ def test_read_file_with_retry_propagates_memory_and_cancel_errors(tmp_path):
             raise _exc("resource failure")
 
         with pytest.raises(exc_type):
-            sink_mod._read_file_with_retry(
+            store_mod._read_file_with_retry(
                 sink.fs,
                 str(p),
                 boom,
                 sink_mod._PARQUET_CORRUPT_ERRORS,
                 attempts=3,
+                fatal_errors=sink_mod._PARQUET_FATAL_ERRORS,
             )
         assert calls == 1  # propagated immediately with zero retries
-
-
-def test_hf_cache_invalidation_non_fatal_on_revision_and_retried_after_ack_interrupt(monkeypatch):
-    """1) Explicit @revision HF paths (generic _write_pending path) treat cache-invalidation
-    failures as non-fatal so they never block _commit_pending() or mask write errors.
-    2) If KeyboardInterrupt interrupts cache invalidation after an acknowledged HF flush, a retry
-    flush() skips re-uploading while still retrying cache invalidation."""
-    import huggingface_hub
-
-    # (1) @revision fallback: cache invalidation raises on both path and full clear -> flush still
-    # commits pending rows without raising, and an authoritative write error is not masked.
-    class FakeRevFS:
-        def __init__(self, *, fail_write: bool = False):
-            self.files: dict[str, bytes] = {}
-            self.fail_write = fail_write
-
-        def makedirs(self, *_a, **_kw):
-            pass
-
-        def glob(self, *_a, **_kw):
-            return []
-
-        def open(self, path, mode="rb", **_kw):
-            if "w" in mode:
-                if self.fail_write:
-                    raise OSError("disk full")
-
-                class _Buf:
-                    def __init__(self, store, key):
-                        self._store, self._key = store, key
-                        self._parts: list[bytes] = []
-
-                    def write(self, data: bytes) -> int:
-                        self._parts.append(data)
-                        return len(data)
-
-                    def __enter__(self):
-                        return self
-
-                    def __exit__(self, *exc):
-                        self._store[self._key] = b"".join(self._parts)
-
-                return _Buf(self.files, path)
-            raise FileNotFoundError(path)
-
-        def rm(self, path):
-            self.files.pop(path, None)
-
-        def invalidate_cache(self, path=None):
-            raise RuntimeError("cache clear failed")
-
-    import fsspec
-
-    class _NoopApi:
-        def create_repo(self, *a, **kw):
-            pass
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", _NoopApi)
-
-    def _make_rev_sink(*, fail_write: bool = False) -> ParquetSink:
-        fs = FakeRevFS(fail_write=fail_write)
-        with monkeypatch.context() as mp:
-            mp.setattr(fsspec, "url_to_fs", lambda _uri: (fs, "datasets/owner/ds@rev/data"))
-            sink = ParquetSink("hf://datasets/owner/ds@rev/data", {"v": int}, flush_every=1)
-        sink._local = False
-        sink._hf_fs = True
-        assert sink._hf_target() is None  # explicit @revision uses generic _write_pending path
-        return sink
-
-    sink_ok = _make_rev_sink(fail_write=False)
-    sink_ok.append("rev1", {"v": 1})
-    assert sink_ok._pending is None and sink_ok.rows_written == 1  # committed despite invalidation error!
-
-    sink_err = _make_rev_sink(fail_write=True)
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-    with pytest.raises(OSError, match="disk full"):  # original write error NOT masked by cache failure!
-        sink_err.append("rev2", {"v": 2})
-
-    # (2) KeyboardInterrupt during cache invalidation after acknowledged bucket upload:
-    # subsequent flush() skips re-uploading (0 extra batch_bucket_files calls) AND retries invalidation!
-    uploads: list[list[str]] = []
-    inv_calls: list[str | None] = []
-    interrupt_first = {"on": True}
-
-    class AckBucketApi:
-        def create_bucket(self, *a, **kw):
-            pass
-
-        def batch_bucket_files(self, repo_id, *, add=None, delete=None):
-            if add:
-                uploads.append([k for _, k in add])
-
-    monkeypatch.setattr(huggingface_hub, "HfApi", AckBucketApi)
-    sink_b = ParquetSink("hf://buckets/owner/bkt/out", {"v": int}, flush_every=1)
-    monkeypatch.setattr(sink_b.fs, "glob", lambda *a, **k: [])
-
-    def flaky_inv(path=None):
-        inv_calls.append(path)
-        if interrupt_first["on"]:
-            interrupt_first["on"] = False
-            raise KeyboardInterrupt("ctrl-c during cache clear")
-
-    monkeypatch.setattr(sink_b.fs, "invalidate_cache", flaky_inv)
-    with pytest.raises(KeyboardInterrupt):
-        sink_b.append("b1", {"v": 1})
-    assert len(uploads) == 1 and len(inv_calls) == 1
-    assert sink_b._pending is not None and sink_b._pending.part_written
-
-    # Retry flush(): must NOT upload again, MUST retry cache invalidation, and clear _pending!
-    sink_b.flush()
-    assert len(uploads) == 1  # zero duplicate uploads
-    assert len(inv_calls) == 2  # cache invalidation retried!
-    assert sink_b._pending is None and sink_b.rows_written == 1
 
 
 def test_write_marker_is_atomic_locally_and_retried_without_deleting_sticky_marker_remotely(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ParquetSink.write_marker() routes through _write() for local atomicity and remote retries,
-    without calling fs.rm() on an existing sticky remote marker on transient failure."""
+    """ParquetSink.write_marker() routes through _write_file() for local atomicity and remote
+    retries, never calling fs.rm() on an existing sticky remote marker on failure."""
     import os
-
-    import saturate.sink as sink_mod
 
     # Local atomic replace path:
     local_out = tmp_path / "local_marker"
@@ -1706,7 +1404,7 @@ def test_write_marker_is_atomic_locally_and_retried_without_deleting_sticky_mark
         replaces.append((str(src), str(dst)))
         return real_replace(src, dst)
 
-    monkeypatch.setattr(sink_mod.os, "replace", spy_replace)
+    monkeypatch.setattr(store_mod.os, "replace", spy_replace)
     local_sink.write_marker((0, 1))
     assert any(dst.endswith("shard-0.done") and ".tmp" in src for src, dst in replaces)
     assert (local_out / "__saturate/completions/shard-0.done").read_bytes() == b"done"
@@ -1715,7 +1413,7 @@ def test_write_marker_is_atomic_locally_and_retried_without_deleting_sticky_mark
     # AND exhausted failures leave the sticky marker intact (never calling fs.rm()).
     remote_out = tmp_path / "remote_sim"
     remote_sink = ParquetSink(remote_out, {"v": int})
-    remote_sink._local = False
+    remote_sink._store.local = False
     marker_path = remote_out / "__saturate/completions/shard-1.done"
     marker_path.parent.mkdir(parents=True, exist_ok=True)
     marker_path.write_bytes(b"done")
@@ -1734,7 +1432,7 @@ def test_write_marker_is_atomic_locally_and_retried_without_deleting_sticky_mark
 
     monkeypatch.setattr(remote_sink.fs, "open", flaky_open)
     monkeypatch.setattr(remote_sink.fs, "rm", lambda path, *a, **k: rm_calls.append(str(path)))
-    monkeypatch.setattr(sink_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(store_mod.time, "sleep", lambda _s: None)
     remote_sink.write_marker((1, 2))
     assert open_attempts == 2
     assert rm_calls == []
@@ -1806,8 +1504,7 @@ def test_zero_manifests_written_local_and_hf(tmp_path: Path, monkeypatch: pytest
     assert not (local_out / "__saturate" / "manifest").exists()
     assert not list(local_out.rglob("ids-*.parquet"))
 
-    bucket_keys: list[str] = []
-    dataset_keys: list[str] = []
+    import io
 
     class RecordingApi:
         def create_bucket(self, *a, **kw):
@@ -1816,25 +1513,22 @@ def test_zero_manifests_written_local_and_hf(tmp_path: Path, monkeypatch: pytest
         def create_repo(self, *a, **kw):
             pass
 
-        def batch_bucket_files(self, bucket_id, *, add=None, delete=None, **kw):
-            bucket_keys.extend(k for _, k in (add or ()))
-
-        def create_commit(self, *, operations, **kw):
-            dataset_keys.extend(op.path_in_repo for op in operations)
-
     monkeypatch.setattr(huggingface_hub, "HfApi", RecordingApi)
-    for uri, sink_keys in (
-        ("hf://buckets/owner/buck/out", bucket_keys),
-        ("hf://datasets/owner/ds/out", dataset_keys),
-    ):
+    for uri in ("hf://buckets/owner/buck/out", "hf://datasets/owner/ds/out"):
+        sink_keys: list[str] = []
         hf_sink = ParquetSink(uri, {"v": int}, flush_every=2)
         monkeypatch.setattr(hf_sink.fs, "glob", lambda *a, **k: [])
-        monkeypatch.setattr(hf_sink.fs, "invalidate_cache", lambda path=None: None)
+
+        def _fake_open(path: str, mode: str = "rb", _keys=sink_keys, **kw):
+            _keys.append(path)
+            return io.BytesIO()
+
+        monkeypatch.setattr(hf_sink.fs, "open", _fake_open)
         hf_sink.append("ok1", {"v": 1})
         hf_sink.append_error("err1", "http 400")
         assert len(sink_keys) == 2
-        assert any(k.startswith("out/part-") and k.endswith(".parquet") for k in sink_keys)
-        assert any(k.startswith(f"out/{ERRORS_DIR}/err-") and k.endswith(".jsonl") for k in sink_keys)
+        assert any("/part-" in k and k.endswith(".parquet") for k in sink_keys)
+        assert any(f"/{ERRORS_DIR}/err-" in k and k.endswith(".jsonl") for k in sink_keys)
         assert not any("manifest" in k for k in sink_keys)
 
 
@@ -1982,7 +1676,7 @@ def test_legacy_inline_error_column_in_part_raises_value_error(tmp_path: Path) -
 
     with pytest.raises(ValueError, match=r"legacy pre-0\.5\.0 'error' column"):
         asyncio.run(drain(feed(), sink))
-    assert not sink._schema_checked
+    assert not sink._store.checked
     assert list(out.glob("part-*.parquet")) == parts_before
     # Repeating flush on the same sink must still reject the legacy directory.
     with pytest.raises(ValueError, match=r"legacy pre-0\.5\.0 'error' column"):

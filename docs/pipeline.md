@@ -165,7 +165,7 @@ three flush triggers inside `append`/`append_error`: `flush_every` rows, `flush_
 per-part threshold), and `flush_interval_s` (`0` disables age-based flushing consistently in both
 `append` and the writer); when no row arrives before the oldest buffered row reaches a positive
 flush interval, the writer calls `flush()` itself (mirroring `buffered_since()` after each batch).
-Failed flushes retain their prepared part and error-chunk keys and retry idempotently so
+Failed flushes retain their prepared part and error keys and retry idempotently so
 `_Writer._finish()` never duplicates successes. The final stats and marker are written after the
 writer has finished, on a worker thread. The thread is never abandoned: abandoning a write could
 leave half a file, so shutdown waits for the call in progress. Outputs must bound their own I/O

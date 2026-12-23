@@ -8,7 +8,7 @@ saturate is experimental. Before 1.0, any minor release (0.x) can change the API
 defaults or the output layout, often with no deprecation period. Pin an exact version
 (for example `saturate==0.5.0`) if you depend on current behaviour.
 
-## [0.5.0] - 2026-12-22
+## [0.5.0] - 2026-12-23
 
 Architecture reset separating the zero-I/O inference core from pluggable storage sinks,
 moving to fixed-schema Parquet + schemaless JSONL + 3-method custom sinks, dropping `[id]`
@@ -105,9 +105,12 @@ zero-join schema augmentation.
   separately capped at `min(64, backlog)` rows of read-ahead (#198).
 - **Python 3.11 `Breaker` & transport:** stdlib `asyncio.Lock` + `asyncio.timeout` half-open
   FIFO breaker and `remaining_s` active row budget accounting (#185).
-- **Idempotent pending-flush retry & strict `read_output()`:** failed flushes retry under
-  stable keys without duplicating successes (no append-behind-pending), and `read_output()`
-  enforces no-split-brain against resume (#184, #201, #202).
+- **Idempotent pending-flush retry & uniform `fsspec` publication:** each flush writes at most
+  one data part and one disjoint error file (buffered errors trigger a flush at ~16 MiB) through
+  one uniform `fsspec` write path (local atomic `os.replace` or remote `fs.open("wb")`, dropping
+  HF-specific multi-chunk/rollback plumbing); failed flushes retry under stable keys without
+  duplicating successes (no append-behind-pending), and `read_output()` enforces no-split-brain
+  against resume (#184, #201, #202).
 
 ### Fixed
 

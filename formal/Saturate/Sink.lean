@@ -28,7 +28,7 @@ def Part.project : Part → Option IDs
 inductive Key where
   | part (name : Nat)
   | jsonlPart (name : Nat)
-  | jsonl (name index : Nat)
+  | jsonl (name : Nat)
   deriving DecidableEq
 
 inductive Blob where
@@ -74,7 +74,7 @@ def successes (fs : Disk) : IDs := fun id =>
   (∃ name done, resolveJsonl fs name = some done ∧ done id)
 
 def failures (fs : Disk) : IDs := fun id =>
-  ∃ name index records msg, fs (.jsonl name index) = some (.jsonl records) ∧ (id, msg) ∈ records
+  ∃ name records msg, fs (.jsonl name) = some (.jsonl records) ∧ (id, msg) ∈ records
 
 def errorOnly (fs : Disk) : IDs := fun id => failures fs id ∧ ¬successes fs id
 
@@ -205,13 +205,11 @@ def bad : Row → Option Diagnostic
   | _ => none
 
 /-- Frozen prepared flush. `name` is the stable `(ms, seq, uuid)` identity shared
-by the part and every numbered JSONL error chunk; `format` selects Parquet vs JSONL. -/
+by at most one data part and at most one JSONL error file; `format` selects Parquet vs JSONL. -/
 structure PendingFlush where
   format : Format
   name : Nat
   rows : List Row
-  chunks : List (List Diagnostic)
-  encoded : chunks.flatten = rows.filterMap bad
 
 def PendingFlush.done (p : PendingFlush) : IDs :=
   fun id => id ∈ p.rows.filterMap good
@@ -221,7 +219,7 @@ def PendingFlush.partKey (p : PendingFlush) : Key :=
   | .parquet => .part p.name
   | .jsonl => .jsonlPart p.name
 
-/-- `_prepare_flush`: no part in an all-error flush. -/
+/-- `_prepare_flush`: no part in an all-error flush, and no error file in a clean flush. -/
 def payload (p : PendingFlush) : Key → Option Blob
   | .part n =>
       if p.format = .parquet ∧ n = p.name ∧ p.rows.filterMap good ≠ []
@@ -229,8 +227,9 @@ def payload (p : PendingFlush) : Key → Option Blob
   | .jsonlPart n =>
       if p.format = .jsonl ∧ n = p.name ∧ p.rows.filterMap good ≠ []
       then some (.jsonlPart (some p.done)) else none
-  | .jsonl n i =>
-      if n = p.name then p.chunks[i]?.map Blob.jsonl else none
+  | .jsonl n =>
+      if n = p.name ∧ p.rows.filterMap bad ≠ []
+      then some (.jsonl (p.rows.filterMap bad)) else none
 
 /-- Format-purity guard (`_check_no_other_format` before writing a success part). -/
 def FormatCompatible (p : PendingFlush) (fs : Disk) : Prop :=
@@ -423,12 +422,10 @@ private theorem success_durable (p : PendingFlush) (fs : Disk) (id : ID)
 private theorem error_durable (p : PendingFlush) (fs : Disk) (id : ID) (msg : Nat)
     (mem : .failure id msg ∈ p.rows) :
     readErrors (disk (writePending p (startWrite fs) allKeys)) false id := by
-  have hm : (id, msg) ∈ p.chunks.flatten := by
-    rw [p.encoded]; exact List.mem_filterMap.mpr ⟨_, mem, rfl⟩
-  obtain ⟨chunk, hc, hm⟩ := List.mem_flatten.mp hm
-  obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hc
-  refine ⟨⟨p.name, i, chunk, msg, ?_, hm⟩, by simp⟩
-  simp [disk, writePending, startWrite, remaining, allKeys, payload, hi]
+  have hm : (id, msg) ∈ p.rows.filterMap bad := List.mem_filterMap.mpr ⟨_, mem, rfl⟩
+  have ne : p.rows.filterMap bad ≠ [] := by intro he; simp [he] at hm
+  refine ⟨⟨p.name, p.rows.filterMap bad, msg, ?_, hm⟩, by simp⟩
+  simp [disk, writePending, startWrite, remaining, allKeys, payload, ne]
 
 private theorem disk_writeOutcome_preserves_existing (p : PendingFlush) (fs : Disk)
     (landed acked : Mask) (fresh : FreshFor p fs) (k : Key) (b : Blob)
@@ -452,7 +449,7 @@ private theorem payload_disjoint_of_ne_name (p q : PendingFlush) (hne : q.name �
     by_cases h : n = p.name
     · right; simp [payload, h, hne.symm]
     · left; simp [payload, h]
-  | jsonl n i =>
+  | jsonl n =>
     by_cases h : n = p.name
     · right; simp [payload, h, hne.symm]
     · left; simp [payload, h]

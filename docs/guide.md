@@ -104,11 +104,11 @@ data, not the query:
   IDs into `FileSink`.
 
 Do not mix `ParquetSink` and `JsonlSink` in the same directory (mixing raises `ValueError`).
-Each flush lands its data part and any `__saturate/errors/*.jsonl` chunks together — one batch
-upload on `hf://buckets/...`, one commit on `hf://datasets/...`. Dataset repos are git-backed,
-so several shards flushing concurrently means commit contention, while buckets are object storage
-with no commit path. Rule of thumb: buckets while a multi-shard or high-throughput run is hot,
-dataset repos for single-writer runs and as the final publish target.
+Clean flushes write a single data part (one object upload on `hf://buckets/...`, one commit on
+`hf://datasets/...`); mixed flushes also write one `__saturate/errors/*.jsonl` file. Dataset repos
+are git-backed, so several shards flushing concurrently means commit contention, while buckets are
+object storage with no commit path. Rule of thumb: buckets while a multi-shard or high-throughput
+run is hot, dataset repos for single-writer runs and as the final publish target.
 
 ### Publishing outputs (Buckets vs Datasets)
 

@@ -49,7 +49,7 @@ out/
     ├── errors/err-{ms}-{seq}-{uuid8}-n{n}-b{b}.jsonl          # authoritative failure records
     ├── completions/shard-{rank}.done            # advisory completion marker per shard
     ├── completions/stats-{rank}.json            # exact run summary (Stats + rank/world)
-    └── telemetry/telemetry-shard{rank}-….jsonl  # per-tick controller trajectory
+    └── telemetry/telemetry-shard{rank}-….jsonl  # opt-in per-tick controller trajectory
 ```
 
 - **Success-only parts:** `part-*.parquet` (zstd-compressed) and `part-*.jsonl` (strict UTF-8
@@ -225,12 +225,34 @@ shard_of(id, K) = int.from_bytes(sha1(id.encode("utf-8")).digest()[:8], "big") %
 
 ## 6. Telemetry
 
-One `__saturate/telemetry/telemetry-shard{rank}-….jsonl` per run/shard, one JSON object per
-controller tick (~2 s), rewritten periodically and once more on normal exit.
+`pump(telemetry=...)` controls **file persistence only**. An explicit mode overrides
+`SATURATE_TELEMETRY` (trimmed, case-insensitive; unset or empty means `off`). Unknown modes
+raise `ValueError`.
+
+- `"off"` (default): no telemetry file or periodic rewrites. The controller still ticks;
+  `Stats`, hints and error files are unaffected.
+- `"lean"`: `lean_tick(tick)` projects each full tick to a 19-key `LeanTick`: `run_id`,
+  `elapsed_s`, `interval_s`, `concurrency_limit` (after the decision), `in_flight`,
+  `requests_succeeded` (decoded HTTP 2xx responses, before parsing or sink validation),
+  `rows_failed`, `tokens_per_sec`, `latency_p50_s`, `latency_p90_s`, `retries`, `errors_429`,
+  `errors_5xx`, `errors_4xx`, `errors_timeout`, `paused_s`, `controller_phase`, `bottleneck`,
+  `decisions`.
+- `"full"`: the original 39-key `Tick` schema below.
+
+With persistence enabled, sinks supporting `write_telemetry` rewrite one
+`__saturate/telemetry/telemetry-shard{rank}-….jsonl` per shard-run periodically and on normal
+exit, one JSON object per tick (~2 s). No ticks means no file. `EventController` also flushes
+pending observations on clean exit; `Auto` and `Fixed` report only completed intervals. `Stats`
+counts errors and retries over **all** attempts, including those after the last tick.
+
+In every mode, `pump(on_tick=..., on_attempt=...)` accepts synchronous observers. `on_tick`
+receives a full `Tick` on each tick. `on_attempt` receives each `Attempt` observation, including
+a separate `retry=True` event when a resend starts. Keep callbacks fast: they run on the event
+loop. `pump()` logs observer exceptions without aborting the run.
 
 | key | meaning |
 |---|---|
-| `run_id` | unique per-run identifier shared with `Stats` (joins telemetry across shards/resumes without filename parsing) |
+| `run_id` | unique per shard-run; joins that shard’s ticks to its own `Stats` |
 | `ts` | wall-clock Unix epoch seconds when the tick closed (aligns multi-client / noisy-neighbor traces) |
 | `t` | seconds since run start |
 | `dt_s` | actual elapsed seconds since the previous tick |
@@ -238,8 +260,8 @@ controller tick (~2 s), rewritten periodically and once more on normal exit.
 | `inflight` / `active` | admitted rows in flight / on-wire POSTs (`null` when untracked) |
 | `breaker_open` | `true` while the circuit breaker paused controller updates this tick |
 | `bp` | backpressure events this tick (saturation-shaped 429 without `Retry-After`, 408, timeout, 5xx) |
-| `ok` | HTTP requests that succeeded this tick |
-| `failed` | rows permanently failed during this tick (transport exhaustion, `to_request()`, `parse()`, or sink `RowRejected`; sums to `stats.rows_failed`) |
+| `ok` | decoded HTTP 2xx responses this tick, before parsing or sink validation |
+| `failed` | rows permanently failed during this tick (transport exhaustion, `to_request()`, `parse()`, or sink `RowRejected`) |
 | `retries` | retry attempts started this tick (`bp` counts each row once; this counts every resend) |
 | `input_bound` | `true` when `bound_by` is `source`, `prep`, or `sink` with `inflight < 0.5 * limit` |
 | `tok_s` | delivered tokens/sec this tick (`null` when responses report no token usage) |

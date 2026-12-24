@@ -333,6 +333,7 @@ def test_input_and_output_tokens_count_in_stats_and_telemetry(stub, tmp_path):
         output=ParquetSink(tmp_path, {"spam": float}),
         window=Fixed(2),
         id_key="id",
+        telemetry="full",
     )
 
     assert (stats.rows_processed, stats.rows_failed) == (8, 0)
@@ -345,3 +346,29 @@ def test_input_and_output_tokens_count_in_stats_and_telemetry(stub, tmp_path):
     ticks = [json.loads(line) for f in files for line in f.read_text().splitlines() if line]
     assert ticks, "expected at least one telemetry tick"
     assert any(t["tok_s"] > 0 for t in ticks)
+
+
+@pytest.mark.parametrize("window", [saturate.Auto(), Fixed(2)])
+def test_attempt_errors_are_exact_before_first_tick(stub, tmp_path, monkeypatch, window):
+    monkeypatch.setattr(saturate.core, "TICK_S", 60)
+    stub.status_for = lambda request: request["status"]
+    stats = pump(
+        [{"status": status} for status in (200, 400, 408, 429, 503)],
+        lambda row: row,
+        lambda body: {"ok": True},
+        stub.endpoint,
+        ParquetSink(tmp_path, {"ok": bool}),
+        window=window,
+        retry_budget_s=0,
+    )
+    assert stats.limit_mean is None  # no tick
+    assert stats.rows_failed == 4
+    assert stats.errors_429 == stats.errors_5xx == stats.errors_4xx == stats.errors_timeout == 1
+    summary = json.loads((tmp_path / "__saturate/completions/stats-0.json").read_text())
+    assert summary == {**json.loads(stats.to_json()), "rank": 0, "world": 1}
+
+
+def test_empty_run_paused_seconds_is_float(tmp_path):
+    pump([], dict, dict, "http://unused", ParquetSink(tmp_path, {"ok": bool}))
+    summary = json.loads((tmp_path / "__saturate/completions/stats-0.json").read_text())
+    assert isinstance(summary["paused_s"], float) and summary["paused_s"] == 0.0

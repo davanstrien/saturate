@@ -44,10 +44,10 @@ class Stats:
     input_bound: bool = False
     breaker_opens: int = 0
     retries: int = 0  # retry attempts over the run (a row that failed three times and then succeeded: 3)
-    errors_429: int = 0  # total HTTP 429 attempts observed across ticks
-    errors_5xx: int = 0  # total saturation 5xx/transport (non-timeout) attempts observed across ticks
-    errors_4xx: int = 0  # total non-429/408 client-error HTTP attempts observed across ticks
-    errors_timeout: int = 0  # total timeout / HTTP 408 attempts observed across ticks
+    errors_429: int = 0  # total HTTP 429 attempts observed over the run
+    errors_5xx: int = 0  # total saturation 5xx/transport (non-timeout) attempts observed over the run
+    errors_4xx: int = 0  # total non-429/408 client-error HTTP attempts observed over the run
+    errors_timeout: int = 0  # total timeout / HTTP 408 attempts observed over the run
     hints: list[str] = dataclasses.field(default_factory=list)
     # window reductions by controller reason
     cut_reasons: dict[str, int] = dataclasses.field(default_factory=dict)

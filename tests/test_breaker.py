@@ -800,14 +800,16 @@ def test_seam_2_deadline_dominance_sticky_death_and_budget_release(monkeypatch):
                         cleanup_done_d = True
                 return Reply(200, {}, b'{"ok": true}')
 
+        limiter = saturate.core.AdaptiveLimiter(Fixed(1))
         r_exp, f_exp = await call_endpoint(
             cast(HttpClient, _RealLocalTimeoutClient()),
             "http://x",
             make_json_request("/r", {}),
             b2,
-            lambda _: None,
+            limiter.observe,
             budget_s=0.10,
         )
+        assert limiter.errors_5xx_total == limiter.errors_timeout_total == 1
         assert r_exp is None and f_exp is not None and cleanup_done_d
         assert seen_reads_d[1] is not None and seen_reads_d[1] <= 0.05
         assert b2.is_open and not b2._probe_lock.locked()

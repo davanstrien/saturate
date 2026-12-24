@@ -373,7 +373,7 @@ out/
     ├── errors/err-1785318644693-….jsonl         # failure diagnostics (omitted on clean runs)
     ├── completions/shard-0.done                 # advisory completion marker per shard
     ├── completions/stats-0.json                 # exact run summary (Stats)
-    └── telemetry/telemetry-shard0-….jsonl       # per-tick controller records
+    └── telemetry/telemetry-shard0-….jsonl       # only with telemetry="lean" or "full"
 ```
 
 - **Manifest-free direct resume:** `ParquetSink` reads `part-*.parquet` directly (remote opens

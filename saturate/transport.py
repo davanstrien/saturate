@@ -856,6 +856,7 @@ async def call_endpoint(
                             prompt_tokens=prompt_tok,
                             completion_tokens=comp_tok,
                             retried=attempt_is_retry,
+                            outcome="success",
                         )
                     )
                     stale = (not slot.is_trial) and (slot.epoch != breaker.opens)
@@ -875,6 +876,7 @@ async def call_endpoint(
                 # probe must NOT blame the server (or push back next_probe_at): fail the row cleanly
                 # and release the probe lock so a fresh row can test recovery immediately.
                 if local_timeout:
+                    observe(Attempt(pressure=False, outcome="server_error", error_kind=result.kind))
                     errors.append(result.error)
                     last_trial_error = None
                     last_kind = result.kind
@@ -892,6 +894,7 @@ async def call_endpoint(
                         pressure=result.pressure and not pressured,
                         outcome=fail_outcome,
                         error_kind=result.kind,
+                        retry_after_s=result.retry_after,
                     )
                 )
                 pressured = pressured or result.pressure

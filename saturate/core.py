@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import logging
 import math
 import random
@@ -452,6 +453,7 @@ class AdaptiveLimiter:
         window: Fixed | Auto | EventController | None = None,
         *,
         on_tick: Callable[[Tick], None] | None = None,
+        on_attempt: Callable[[Attempt], None] | None = None,
         _breaker: Breaker | None = None,
         _track_active: bool = False,
     ):
@@ -470,6 +472,11 @@ class AdaptiveLimiter:
         self._track_active = _track_active
         self._active: dict[object, tuple[float, bool]] = {}  # attempt token -> (start monotonic, is_retry)
         self._peak_active = 0
+        if on_tick is not None and not callable(on_tick):
+            raise ValueError(f"on_tick must be callable or None, got {on_tick!r}")
+        if on_attempt is not None and not callable(on_attempt):
+            raise ValueError(f"on_attempt must be callable or None, got {on_attempt!r}")
+        self.on_attempt = on_attempt
         self.on_tick = on_tick
         self._breaker = _breaker
         if _breaker is not None and self._wire_events is not None:
@@ -485,7 +492,7 @@ class AdaptiveLimiter:
         self._capacity = anyio.CapacityLimiter(init_lim)
         self._prev_tick_limit = init_lim
         self._counts = _TickCounts()
-        self.retries_total = 0  # retry attempts over the run (backpressure counts rows, not attempts)
+        self._reset_attempt_totals()
         self.ticks: list[Tick] = []
         self.tokens_total = 0
         self._wait = {
@@ -604,6 +611,14 @@ class AdaptiveLimiter:
         finally:
             self._active.pop(token, None)
 
+    def _reset_attempt_totals(self) -> None:
+        # Auto and Fixed can finish between ticks, so tick sums miss trailing attempts.
+        self.retries_total = 0
+        self.errors_429_total = 0
+        self.errors_5xx_total = 0
+        self.errors_4xx_total = 0
+        self.errors_timeout_total = 0
+
     def observe(self, attempt: Attempt) -> None:
         """The one way outcomes reach tick-driven controllers: AdaptiveClient's transport calls it
         after every attempt, and an embedder driving its own transport does the same. For
@@ -650,13 +665,23 @@ class AdaptiveLimiter:
             self.retries_total += 1
         if attempt.outcome == "rate_limited":
             counts.err_429 += 1
+            self.errors_429_total += 1
         elif attempt.outcome == "server_error":
             if _is_timeout_kind(attempt.error_kind):
                 counts.err_timeout += 1
+                self.errors_timeout_total += 1
             else:
                 counts.err_5xx += 1
+                self.errors_5xx_total += 1
         elif attempt.outcome == "client_error":
             counts.err_4xx += 1
+            self.errors_4xx_total += 1
+
+        if self.on_attempt is not None:
+            try:
+                self.on_attempt(attempt)
+            except Exception as exc:
+                log.warning(f"on_attempt observer failed (non-fatal): {exc}")
 
     def _record_run_latency(self, latency_s: float) -> None:
         self._run_lat_seen += 1
@@ -790,7 +815,7 @@ class AdaptiveLimiter:
         self._closing = False  # entered again after an earlier exit: supervise the new loop
         self._counts = _TickCounts()  # fresh run: discard any unticked counts from a prior exit
         self.ticks = []
-        self.retries_total = 0
+        self._reset_attempt_totals()
         self._direct_complete_calls = 0
         self._direct_observe_without_complete = 0
         self._wait = dict.fromkeys(self._wait, 0.0)
@@ -1012,6 +1037,14 @@ class AdaptiveLimiter:
                     if "t" in d_copy and isinstance(d_copy["t"], (int, float)) and math.isfinite(d_copy["t"]):
                         d_copy["t"] = round(max(0.0, float(d_copy["t"]) - self._t0), 2)
                     tick_decisions.append(d_copy)
+                if tick_decisions:
+                    try:
+                        json.dumps(tick_decisions, allow_nan=False)
+                    except (TypeError, ValueError) as exc:
+                        log.warning(
+                            f"telemetry serialization dropped invalid custom decisions (non-fatal): {exc}"
+                        )
+                        tick_decisions.clear()
             raw_phase = getattr(event_ctrl, "phase", None)
             tick_phase = str(raw_phase) if raw_phase is not None else None
             raw_ceil = getattr(event_ctrl, "ceiling", None)
@@ -1143,6 +1176,7 @@ class AdaptiveClient:
         read_timeout: float | Decimal | Fraction | None = 1800.0,
         *,
         on_tick: Callable[[Tick], None] | None = None,
+        on_attempt: Callable[[Attempt], None] | None = None,
         retry_budget_s: float | Decimal | Fraction | None = None,
         timeouts: Mapping[str, float | Decimal | Fraction | None] | None = None,
         proxy: str | bool | None = None,
@@ -1155,6 +1189,8 @@ class AdaptiveClient:
         clean_timeouts = settings.check_timeouts("AdaptiveClient", timeouts)
         if on_tick is not None and not callable(on_tick):
             raise ValueError(f"AdaptiveClient requires on_tick to be callable or None, got {on_tick!r}")
+        if on_attempt is not None and not callable(on_attempt):
+            raise ValueError(f"AdaptiveClient requires on_attempt to be callable or None, got {on_attempt!r}")
         # a row's attempts share one wall-clock budget; it must hold a retry of a long request,
         # so by default it grows with the read timeout (300 s floor: 3600 s at the default 1800)
         if retry_budget_s is not None:
@@ -1165,6 +1201,7 @@ class AdaptiveClient:
         self._timeouts = Timeouts(read=read_timeout, **(clean_timeouts or {}))
         self._headers, self._proxy = headers or {}, proxy
         self._window, self._on_tick = window, on_tick
+        self._on_attempt = on_attempt
         self._client, self.limiter, self.breaker = self._build()
 
     def _build(self) -> tuple[HttpClient, AdaptiveLimiter, Breaker]:
@@ -1176,6 +1213,7 @@ class AdaptiveClient:
         limiter = AdaptiveLimiter(
             self._window,
             on_tick=self._on_tick,
+            on_attempt=self._on_attempt,
             _breaker=breaker,
             _track_active=True,
         )

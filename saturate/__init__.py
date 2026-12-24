@@ -36,6 +36,7 @@ from saturate._protocol import (
 from saturate._protocol import RowRejected, Shard, Sink, SinkHooks, sink_hooks
 from saturate._store import read_errors, read_output
 from saturate.controller import Auto, Fixed, Obs
+from saturate.controller_v2 import EventAuto, EventController
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.file_sink import FileSink
@@ -101,6 +102,8 @@ __all__ = [
     "RowsLostError",
     "Fixed",
     "Auto",
+    "EventAuto",
+    "EventController",
     "Obs",
     "Attempt",
     "Engine",
@@ -340,7 +343,7 @@ def pump(
     parse: ParseFn,
     endpoint: str,
     output: Sink,
-    window: Fixed | Auto | None = None,
+    window: Fixed | Auto | EventController | None = None,
     shard: tuple[int, int] = (0, 1),
     *,
     read_timeout: float | None = 1800.0,
@@ -567,7 +570,7 @@ async def _pump(
     parse: ParseFn,
     endpoint: str,
     sink: Sink,
-    window: Fixed | Auto | None,
+    window: Fixed | Auto | EventController | None,
     shard: tuple[int, int],
     read_timeout: float | None,
     route: str,

@@ -20,10 +20,10 @@ import math
 import random
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from datetime import UTC
 from email.message import Message
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import anyio
 from multidict import CIMultiDict, CIMultiDictProxy
@@ -643,6 +643,28 @@ def next_wait(delay: float, retry_after: float | None = None, uniform=random.uni
     return wait, min(delay * 2, 60.0)
 
 
+class _WireEvents(Protocol):
+    """Internal per-wire-attempt bridge between `call_endpoint()` and an `EventController`."""
+
+    async def wait_paused(self) -> None: ...
+
+    def start(self) -> int: ...
+
+    def complete(
+        self,
+        epoch: int,
+        latency_s: float,
+        outcome: Literal["success", "rate_limited", "server_error", "client_error"],
+        *,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+        retry_after_s: float | None = None,
+        is_retry: bool = False,
+    ) -> None: ...
+
+    def cancel(self, epoch: int) -> None: ...
+
+
 async def call_endpoint(
     client: HttpClient,
     base: str,
@@ -653,6 +675,7 @@ async def call_endpoint(
     on_admit: Callable[[], None] | None = None,
     *,
     on_attempt: Callable[[bool], contextlib.AbstractContextManager[None]] | None = None,
+    wire_events: _WireEvents | None = None,
 ) -> tuple[Response | None, Failure | None]:
     """Send `req` with retries and circuit-breaker coordination; returns `(Response, None)` on
     2xx or `(None, Failure)` on terminal row failure.
@@ -700,6 +723,8 @@ async def call_endpoint(
     while attempt < 5:
         if sent_once and (not RETRY_ACTIVE or remaining <= 0):
             return fail_out()
+        if wire_events is not None and not breaker.is_open:
+            await wire_events.wait_paused()
         async with breaker.attempt(can_probe=can_retry_req) as slot:
             if not slot.is_trial:
                 breaker.check_alive()
@@ -715,9 +740,10 @@ async def call_endpoint(
             a0 = time.monotonic()
             local_trial_cap = False
             attempt_is_retry = sent_once
+            wire_epoch: int | None = None
 
             def _before_post() -> float | None:
-                nonlocal sent_once, a0, local_trial_cap, remaining
+                nonlocal sent_once, a0, local_trial_cap, remaining, wire_epoch
                 prep_elapsed = time.monotonic() - a0
                 trial_left: float | None = None
                 if slot.is_trial:
@@ -734,6 +760,8 @@ async def call_endpoint(
                         raise _BudgetExpired
                     observe(Attempt(retry=True))  # CONTRACT §6: emitted only once dispatch starts
                     a0 = time.monotonic()
+                    if wire_events is not None:
+                        wire_epoch = wire_events.start()
                     if trial_left is not None:
                         if not math.isinf(remaining) and remaining < trial_left:
                             local_trial_cap = True
@@ -742,53 +770,95 @@ async def call_endpoint(
                     return remaining if not math.isinf(remaining) else None
                 sent_once = True
                 a0 = time.monotonic()
+                if wire_events is not None:
+                    wire_epoch = wire_events.start()
                 return trial_left
 
             attempt_cm = (
                 (lambda _r=attempt_is_retry, _fn=on_attempt: _fn(_r)) if on_attempt is not None else None
             )
+            pause_gate = wire_events.wait_paused if (wire_events is not None and not slot.is_trial) else None
             local_timeout = False
             try:
-                reply = await _send(client, url, req, before_send=_before_post, on_attempt=attempt_cm)
-                result = _read(reply, req.response)
-            except _Reacquire:
-                continue
-            except _BudgetExpired:
-                return fail_out()
-            except TimeoutError as e:
-                result = transport_failure(e)
-                local_timeout = local_trial_cap
-            except TransportError as e:
-                result = transport_failure(e)
-            elapsed = time.monotonic() - a0
-
-            if isinstance(result, Response):
-                slot.succeeded()
-                prompt_tok, comp_tok, reported = response_usage(result)
-                observe(
-                    Attempt(
-                        ok=True,
-                        latency_s=elapsed,
-                        tokens=prompt_tok + comp_tok,
-                        tokens_reported=reported,
-                        prompt_tokens=prompt_tok,
-                        completion_tokens=comp_tok,
-                        retried=attempt_is_retry,
+                try:
+                    reply = await _send(
+                        client,
+                        url,
+                        req,
+                        before_send=_before_post,
+                        on_attempt=attempt_cm,
+                        before_wait=pause_gate,
                     )
-                )
-                return result, None
+                    result = _read(reply, req.response)
+                except _Reacquire:
+                    continue
+                except _BudgetExpired:
+                    return fail_out()
+                except TimeoutError as e:
+                    result = transport_failure(e)
+                    local_timeout = local_trial_cap
+                except TransportError as e:
+                    result = transport_failure(e)
+                elapsed = time.monotonic() - a0
 
-            # A retrying row whose own shorter `remaining` budget timed out during a half-open
-            # probe must NOT blame the server (or push back next_probe_at): fail the row cleanly
-            # and release the probe lock so a fresh row can test recovery immediately.
-            if local_timeout:
-                errors.append(result.error)
-                last_trial_error = None
-                last_kind = result.kind
-                return fail_out()
+                if isinstance(result, Response):
+                    slot.succeeded()
+                    prompt_tok, comp_tok, reported = response_usage(result)
+                    observe(
+                        Attempt(
+                            ok=True,
+                            latency_s=elapsed,
+                            tokens=prompt_tok + comp_tok,
+                            tokens_reported=reported,
+                            prompt_tokens=prompt_tok,
+                            completion_tokens=comp_tok,
+                            retried=attempt_is_retry,
+                        )
+                    )
+                    if wire_events is not None and wire_epoch is not None:
+                        ep = wire_epoch
+                        wire_epoch = None
+                        wire_events.complete(
+                            ep,
+                            elapsed,
+                            "success",
+                            prompt_tokens=prompt_tok if reported else None,
+                            completion_tokens=comp_tok if reported else None,
+                            is_retry=attempt_is_retry,
+                        )
+                    return result, None
 
-            observe(Attempt(pressure=result.pressure and not pressured))
-            pressured = pressured or result.pressure
+                # A retrying row whose own shorter `remaining` budget timed out during a half-open
+                # probe must NOT blame the server (or push back next_probe_at): fail the row cleanly
+                # and release the probe lock so a fresh row can test recovery immediately.
+                if local_timeout:
+                    errors.append(result.error)
+                    last_trial_error = None
+                    last_kind = result.kind
+                    return fail_out()
+
+                observe(Attempt(pressure=result.pressure and not pressured))
+                pressured = pressured or result.pressure
+                if wire_events is not None and wire_epoch is not None:
+                    ep = wire_epoch
+                    wire_epoch = None
+                    if result.kind == "http 429":
+                        ev_out: Literal["rate_limited", "server_error", "client_error"] = "rate_limited"
+                    elif result.breaker_fail:
+                        ev_out = "server_error"
+                    else:
+                        ev_out = "client_error"
+                    wire_events.complete(
+                        ep,
+                        elapsed,
+                        ev_out,
+                        retry_after_s=result.retry_after,
+                        is_retry=attempt_is_retry,
+                    )
+            finally:
+                if wire_events is not None and wire_epoch is not None:
+                    wire_events.cancel(wire_epoch)
+                    wire_epoch = None
 
             if result.breaker_fail:
                 bad_ra = excessive_retry_after(result, is_trial=slot.is_trial)
@@ -861,6 +931,7 @@ async def _send(
     cap_s: float | None = None,
     before_send: Callable[[], float | None] | None = None,
     on_attempt: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
+    before_wait: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> Reply:
     """One attempt on the wire. Reconstructs multipart bodies (opening any local `Path` files
     fresh for this attempt and closing them on exit), then inside an isolated child task
@@ -883,6 +954,8 @@ async def _send(
 
         async def _run_post() -> Reply:
             nonlocal eff_cap
+            if before_wait is not None:
+                await before_wait()
             if before_send is not None:
                 live_cap = before_send()
                 if live_cap is not None and math.isfinite(live_cap):

@@ -388,11 +388,12 @@ def evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev : EvalEvidence) : S
             enterSteady cfg s' bl (some (br, bm')) .down 0
         | .probe .down bl (br, bm') _ =>
           if 100 * curRate ≥ 94 * br then
+            let anchor : Baseline := (max curRate br, curMetric)
             if s'.limit > cfg.minLimit then
               { s' with limit := clampLimit cfg (stepDn s'.limit 4 5 cfg.minLimit), dispatched := 0,
-                        phase := .probe .down s'.limit cur now }
+                        phase := .probe .down s'.limit anchor now }
             else
-              enterSteady cfg s' s'.limit (some cur) .up 0
+              enterSteady cfg s' s'.limit (some anchor) .up 0
           else
             enterSteady cfg s' bl (some (br, bm')) .up 0
     | none =>
@@ -763,10 +764,11 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
         | down =>
           dsimp only
           split
-          · split
+          · have hanc : 1 ≤ max curRate br := Nat.le_trans hRate (Nat.le_max_left _ _)
+            split
             · have hb := clampLimit_bounds cfg (stepDn s.limit 4 5 cfg.minLimit)
-              exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
-            · exact enterSteady_valid cfg _ s.limit (some (curRate, curMetric)) .up 0 hv.conservation hce' hRate
+              exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hv.limitLo, hv.limitHi, hanc⟩⟩
+            · exact enterSteady_valid cfg _ s.limit (some (max curRate br, curMetric)) .up 0 hv.conservation hce' hanc
           · exact enterSteady_valid cfg _ bl (some (br, bm)) .up 0 hv.conservation hce' hpv.2.2
 
 theorem valid_preserved_onComplete (cfg : Config) (s : State) (now : Nat) (out : Outcome)

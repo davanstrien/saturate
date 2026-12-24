@@ -1047,13 +1047,16 @@ class EventAuto:
             case _Probe(direction="down", base_limit=bl, base=b):
                 ratio_log = cur[0] / b[0]
                 if ratio_log >= DROP_FLOOR:
+                    # Keep the higher anchor rate while chaining downward so gentle -4% steps
+                    # on concave curves cannot compound into a -20% downward ratchet.
+                    anchor = (max(cur[0], b[0]), cur[1])
                     if self._limit > self.min_limit:
                         self._open_probe(
-                            "down", self._limit, cur, _dn(self._limit, 0.80, self.min_limit), now
+                            "down", self._limit, anchor, _dn(self._limit, 0.80, self.min_limit), now
                         )
                     else:
                         self._last_reason = "hold:kept"
-                        self._enter_steady(self._limit, cur, "up")
+                        self._enter_steady(self._limit, anchor, "up")
                 else:
                     self._last_reason = "revert"
                     self._enter_steady(bl, b, "up")

@@ -540,3 +540,14 @@ def test_cleanroom_audit_regressions():
     c_pure._last_t = 10.0
     assert c_pure.ceiling is None
     assert c_pure._ov.ceiling == 16  # pure read left stored state untouched until transition!
+
+    # 13. R3 IMDb anti-ratchet: chained probe_down keeps max(cur, anchor) so -4% steps cannot compound!
+    c_rat = EventAuto(min_limit=1, max_limit=64, initial=16, seed=0)
+    c_rat._enter_steady(16, (1000.0, "weighted_tokens"), "down", windows_seen=1)
+    t_r = _eval_at_rate(c_rat, 0.0, tok_per_s=1000.0)  # opens probe_down 16 -> 12 with anchor 1000
+    assert isinstance(c_rat._phase, _Probe) and c_rat.limit == 12
+    t_r = _eval_at_rate(c_rat, t_r, tok_per_s=950.0)  # -5% (>= 0.94) -> chains 12 -> 9, anchor STAYS 1000!
+    assert isinstance(c_rat._phase, _Probe) and c_rat.limit == 9
+    assert c_rat._phase.base[0] >= 995.0
+    t_r = _eval_at_rate(c_rat, t_r, tok_per_s=905.0)  # -9.5% from anchor 1000 (< 0.94) -> REVERTS to 12!
+    assert isinstance(c_rat._phase, _Steady) and c_rat.limit == 12 and c_rat.last_reason == "revert"

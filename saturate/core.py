@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import logging
 import math
 import random
@@ -471,6 +472,8 @@ class AdaptiveLimiter:
         self._track_active = _track_active
         self._active: dict[object, tuple[float, bool]] = {}  # attempt token -> (start monotonic, is_retry)
         self._peak_active = 0
+        if on_tick is not None and not callable(on_tick):
+            raise ValueError(f"on_tick must be callable or None, got {on_tick!r}")
         if on_attempt is not None and not callable(on_attempt):
             raise ValueError(f"on_attempt must be callable or None, got {on_attempt!r}")
         self.on_attempt = on_attempt
@@ -1034,6 +1037,14 @@ class AdaptiveLimiter:
                     if "t" in d_copy and isinstance(d_copy["t"], (int, float)) and math.isfinite(d_copy["t"]):
                         d_copy["t"] = round(max(0.0, float(d_copy["t"]) - self._t0), 2)
                     tick_decisions.append(d_copy)
+                if tick_decisions:
+                    try:
+                        json.dumps(tick_decisions, allow_nan=False)
+                    except (TypeError, ValueError) as exc:
+                        log.warning(
+                            f"telemetry serialization dropped invalid custom decisions (non-fatal): {exc}"
+                        )
+                        tick_decisions.clear()
             raw_phase = getattr(event_ctrl, "phase", None)
             tick_phase = str(raw_phase) if raw_phase is not None else None
             raw_ceil = getattr(event_ctrl, "ceiling", None)
@@ -1178,6 +1189,8 @@ class AdaptiveClient:
         clean_timeouts = settings.check_timeouts("AdaptiveClient", timeouts)
         if on_tick is not None and not callable(on_tick):
             raise ValueError(f"AdaptiveClient requires on_tick to be callable or None, got {on_tick!r}")
+        if on_attempt is not None and not callable(on_attempt):
+            raise ValueError(f"AdaptiveClient requires on_attempt to be callable or None, got {on_attempt!r}")
         # a row's attempts share one wall-clock budget; it must hold a retry of a long request,
         # so by default it grows with the read timeout (300 s floor: 3600 s at the default 1800)
         if retry_budget_s is not None:

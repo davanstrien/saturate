@@ -395,19 +395,21 @@ def test_pump_rejects_unknown_telemetry_before_starting(tmp_path, monkeypatch, m
     assert not (tmp_path / "__saturate").exists()
 
 
-@pytest.mark.parametrize("mode", ["lean", "full"])
+@pytest.mark.parametrize("mode", ["off", "lean", "full"])
 def test_invalid_decisions_are_dropped_before_stats_and_observers(tmp_path, caplog, mode):
     class InvalidDecisions(EventAuto):
         def drain_decisions(self):
             return [{"reason": "hold", "rate": float("nan")}]
 
     ticks = []
+    attempts = []
 
     def observe_tick(tick):
         ticks.append(tick)
         raise RuntimeError("tick exporter unavailable")
 
     def observe_attempt(attempt):
+        attempts.append(attempt)
         raise RuntimeError("attempt exporter unavailable")
 
     with StubServer() as stub:
@@ -424,9 +426,51 @@ def test_invalid_decisions_are_dropped_before_stats_and_observers(tmp_path, capl
         )
     assert stats.rows_processed == 1 and stats.decisions_total == 0
     assert ticks and all(tick["decisions"] == [] for tick in ticks)
-    (trajectory,) = tmp_path.rglob("telemetry-*.jsonl")
-    assert all(json.loads(line)["decisions"] == [] for line in trajectory.read_text().splitlines())
+    assert any(a.ok and a.outcome == "success" for a in attempts)
+    trajectories = list(tmp_path.rglob("telemetry-*.jsonl"))
+    if mode == "off":
+        assert trajectories == []
+    else:
+        assert len(trajectories) == 1
+        assert all(json.loads(line)["decisions"] == [] for line in trajectories[0].read_text().splitlines())
     assert "tick exporter unavailable" in caplog.text and "attempt exporter unavailable" in caplog.text
+
+
+def test_on_attempt_observer_receives_success_outcome_and_retry_after():
+    import asyncio
+    from typing import cast
+
+    from saturate.core import AdaptiveLimiter
+    from saturate.http import HttpClient, Reply, Timeouts
+    from saturate.transport import Breaker, call_endpoint, make_json_request
+
+    attempts = []
+    replies = [
+        Reply(429, {"retry-after": "0.05"}, b"slow down"),
+        Reply(200, {}, b'{"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}'),
+    ]
+
+    class _FakeClient:
+        timeouts = Timeouts()
+
+        async def post(self, *a, **kw):
+            return replies.pop(0)
+
+    limiter = AdaptiveLimiter(EventAuto(initial=1), on_attempt=attempts.append)
+    resp, fail = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, _FakeClient()),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            Breaker(),
+            limiter.observe,
+        )
+    )
+    assert fail is None and resp is not None and limiter.errors_429_total == 1
+    rate_limited = [a for a in attempts if a.outcome == "rate_limited"]
+    succeeded = [a for a in attempts if a.outcome == "success"]
+    assert len(rate_limited) == 1 and rate_limited[0].retry_after_s == pytest.approx(0.05)
+    assert len(succeeded) == 1 and succeeded[0].ok and succeeded[0].retried
 
 
 def test_stats_and_telemetry_publish_complete_lines_atomically(tmp_path, monkeypatch):

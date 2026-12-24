@@ -484,8 +484,10 @@ def pump(
         checked["backlog"],
     )
     _check_window(window, "pump()")
-    if order is not None and not callable(order):
-        raise ValueError(f"pump() requires order to be callable or None, got {order!r}")
+    telemetry = _resolve_telemetry_mode(telemetry)
+    for name, observer in (("order", order), ("on_tick", on_tick), ("on_attempt", on_attempt)):
+        if observer is not None and not callable(observer):
+            raise ValueError(f"pump() requires {name} to be callable or None, got {observer!r}")
     shard = check_shard(shard)
     select_shard = shard[1] > 1
     if select_shard:
@@ -546,15 +548,18 @@ async def _periodic_telemetry(
                 line = json.dumps(record, allow_nan=False)
             except (TypeError, ValueError) as exc:
                 log.warning(f"telemetry serialization dropped invalid custom payload (non-fatal): {exc}")
-                # Both schemas share the decision list with the tick used for Stats.
-                tick["decisions"].clear()
-                line = json.dumps(record, allow_nan=False)
-            lines.append(line)
-            if len(lines) >= next_at and (writer is None or writer.done()):
-                writer = asyncio.get_running_loop().create_task(write_telemetry(write_lines, lines[:]))
-                # Each rewrite sends the whole trajectory: stretch the cadence with the run
-                # to keep total bytes under ~5x the final file.
-                next_at = len(lines) + max(every, len(lines) // 4)
+                line = None
+                try:
+                    line = json.dumps({**record, "decisions": []}, allow_nan=False)
+                except (TypeError, ValueError) as inner_exc:
+                    log.warning(f"telemetry serialization skipped tick (non-fatal): {inner_exc}")
+            if line is not None:
+                lines.append(line)
+                if len(lines) >= next_at and (writer is None or writer.done()):
+                    writer = asyncio.get_running_loop().create_task(write_telemetry(write_lines, lines[:]))
+                    # Each rewrite sends the whole trajectory: stretch the cadence with the run
+                    # to keep total bytes under ~5x the final file.
+                    next_at = len(lines) + max(every, len(lines) // 4)
         if on_tick is not None:
             try:
                 on_tick(copy.deepcopy(tick))  # observers cannot change the run's Stats

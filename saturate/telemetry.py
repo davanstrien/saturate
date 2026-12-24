@@ -96,7 +96,7 @@ def lean_tick(tick: Tick) -> LeanTick:
         "paused_s": tick["paused_s"],
         "controller_phase": tick["phase"],
         "bottleneck": tick["bound_by"],
-        "decisions": tick["decisions"],
+        "decisions": list(tick["decisions"]),
     }
 
 

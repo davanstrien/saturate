@@ -98,7 +98,7 @@ class LedgerEventAuto(EventAuto):
         self._assert_invariants()
         return ep
 
-    def on_cancel(self, now: float, epoch: int) -> None:
+    def on_cancel(self, now: float, epoch: object) -> None:
         assert self.live_starts > 0, "cancel without live start"
         self.live_starts -= 1
         self.total_cancels += 1
@@ -255,9 +255,9 @@ class RealStackEventAutoMachine(RuleBasedStateMachine):
     def _patch_clocks(self, clock: VirtualClock) -> None:
         self._orig_core = core_mod.time
         self._orig_tr = transport_mod.time
-        fake_time = types.SimpleNamespace(monotonic=clock.monotonic, time=clock.time)
-        core_mod.time = fake_time  # type: ignore[assignment]
-        transport_mod.time = fake_time  # type: ignore[assignment]
+        fake_time: Any = types.SimpleNamespace(monotonic=clock.monotonic, time=clock.time)
+        core_mod.time = fake_time
+        transport_mod.time = fake_time
 
     def _unpatch_clocks(self) -> None:
         if hasattr(self, "_orig_core"):
@@ -301,7 +301,7 @@ class RealStackEventAutoMachine(RuleBasedStateMachine):
         self.client._client = self.server  # type: ignore[assignment]
         self.client.breaker.threshold = 4
         self.client.breaker.probe_interval = 1.0
-        self.client.breaker.outage_timeout = 30.0
+        self.client.breaker.max_open_s = 30.0
         self.loop.run_until_complete(self.client.__aenter__())
 
         self.submitted = 0
@@ -407,11 +407,7 @@ class RealStackEventAutoMachine(RuleBasedStateMachine):
         assert 0 <= lim.active <= we._live_wire, (lim.active, we._live_wire)
         assert lim.inflight <= len(self.inflight_tasks), (lim.inflight, len(self.inflight_tasks))
         assert (
-            self.completed_ok
-            + self.completed_fail
-            + self.cancelled
-            + self.fatal
-            + len(self.inflight_tasks)
+            self.completed_ok + self.completed_fail + self.cancelled + self.fatal + len(self.inflight_tasks)
             == self.submitted
         )
         ticks = lim.ticks

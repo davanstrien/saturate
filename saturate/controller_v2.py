@@ -29,15 +29,15 @@ _VALID_OUTCOMES = frozenset(("success", "rate_limited", "server_error", "client_
 _VALID_PHASES = frozenset(("ramp", "steady", "probe_up", "probe_down"))
 _VALID_METRICS = frozenset(("weighted_tokens", "rows"))
 
-GAIN_BAR = 1.08       # require +8% goodput to justify higher concurrency
-DROP_FLOOR = 0.94     # walk down while keeping >=94% of baseline goodput
-UTIL_MIN = 0.70       # below 70% occupancy = client/app-limited, discard window
-MIN_WINDOW_S = 1.0    # minimum busy time unless startup has turned over a full window
-MAX_SAMPLES = 16      # cap cohort samples so high limits still react in <=1 wave
-CEIL_HOLD_S = 15.0    # ceiling memory hold after 429 / capacity-5xx
-PAUSE_S = 2.0         # default drain pause on bare 429 / backoff cooldown
-ERR_BURST = 3         # consecutive fresh 5xx/transport errors required to cut
-PROMPT_WEIGHT = 0.1   # prefill-to-decode token work ratio (~10x faster prefill than decode)
+GAIN_BAR = 1.08  # require +8% goodput to justify higher concurrency
+DROP_FLOOR = 0.94  # walk down while keeping >=94% of baseline goodput
+UTIL_MIN = 0.70  # below 70% occupancy = client/app-limited, discard window
+MIN_WINDOW_S = 1.0  # minimum busy time unless startup has turned over a full window
+MAX_SAMPLES = 16  # cap cohort samples so high limits still react in <=1 wave
+CEIL_HOLD_S = 15.0  # ceiling memory hold after 429 / capacity-5xx
+PAUSE_S = 2.0  # default drain pause on bare 429 / backoff cooldown
+ERR_BURST = 3  # consecutive fresh 5xx/transport errors required to cut
+PROMPT_WEIGHT = 0.1  # prefill-to-decode token work ratio (~10x faster prefill than decode)
 STARVE_PROBE_S = 6.0  # revert an open probe if starved of cohort starts for this long
 MAX_DECISIONS_BUF = 256
 MAX_TOKENS_PER_REQ = 10**12  # finite guard against unbounded int->float overflow
@@ -82,9 +82,7 @@ class AttemptEvent:
         if self.retry_after_s is not None and (
             isinstance(self.retry_after_s, bool) or not isinstance(self.retry_after_s, (int, float))
         ):
-            raise TypeError(
-                f"AttemptEvent.retry_after_s must be numeric or None, got {self.retry_after_s!r}"
-            )
+            raise TypeError(f"AttemptEvent.retry_after_s must be numeric or None, got {self.retry_after_s!r}")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -613,9 +611,7 @@ class EventAuto:
                     else round(base_rate, 2)
                 ),
                 ratio=(
-                    None
-                    if (ratio is None or not math.isfinite(ratio) or ratio < 0.0)
-                    else round(ratio, 3)
+                    None if (ratio is None or not math.isfinite(ratio) or ratio < 0.0) else round(ratio, 3)
                 ),
                 metric=None if reading is None else reading.metric,
                 avg_inflight=None if reading is None else round(reading.avg_inflight, 2),
@@ -681,9 +677,7 @@ class EventAuto:
     def note_input_bound(self, now: float) -> int:
         """Invalidate client/source/sink-starved evidence; escape starved probes cleanly."""
         now = self._advance(now)
-        if self._maybe_escape_starved_probe(
-            now, in_flight_ref=self._in_flight, require_zero_pending=False
-        ):
+        if self._maybe_escape_starved_probe(now, in_flight_ref=self._in_flight, require_zero_pending=False):
             return self._limit
         self._win.reset(in_flight=self._in_flight)
         return self._limit
@@ -888,9 +882,7 @@ class EventAuto:
 
     def _on_overload(self, now: float, retry_after_s: float | None, *, is_429: bool) -> None:
         raw_ra = (
-            max(0.0, retry_after_s)
-            if retry_after_s is not None and math.isfinite(retry_after_s)
-            else None
+            max(0.0, retry_after_s) if retry_after_s is not None and math.isfinite(retry_after_s) else None
         )
         ra = min(60.0, raw_ra) if raw_ra is not None else 0.0
         ov = self._ov

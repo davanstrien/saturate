@@ -897,9 +897,8 @@ async def call_endpoint(
                 pressured = pressured or result.pressure
 
                 bad_ra_trial = excessive_retry_after(result)
-                rogue_ra = (
-                    result.retry_after is not None
-                    and (not math.isfinite(result.retry_after) or result.retry_after > MAX_RETRY_WAIT_S)
+                rogue_ra = result.retry_after is not None and (
+                    not math.isfinite(result.retry_after) or result.retry_after > MAX_RETRY_WAIT_S
                 )
                 breaker_tripped = False
                 if result.breaker_fail:

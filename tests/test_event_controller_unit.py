@@ -5,6 +5,7 @@ transition (`_Ramp` / `_Steady` / `_Probe`, `_EpochWindow`, `_OverloadState`) in
 from __future__ import annotations
 
 import math
+from typing import Any, cast
 
 import pytest
 
@@ -96,7 +97,7 @@ def test_constructor_validation_and_can_acquire():
         {"initial": True},
     ):
         with pytest.raises(ValueError):
-            EventAuto(**bad)  # type: ignore[arg-type]
+            EventAuto(**cast(dict[str, Any], bad))
 
     c3 = EventAuto(min_limit=1, max_limit=8, initial=2, seed=0)
     assert c3.can_acquire(0.0) is True
@@ -531,7 +532,7 @@ def test_cleanroom_audit_regressions():
 
     # 7. AttemptEvent & Decision boundary validation (parse, don't validate!)
     with pytest.raises(ValueError, match="outcome"):
-        AttemptEvent(now=1.0, epoch=0, latency_s=0.1, outcome="bogus")  # type: ignore[arg-type]
+        AttemptEvent(now=1.0, epoch=0, latency_s=0.1, outcome=cast(Any, "bogus"))
     ev_big = AttemptEvent(now=1.0, epoch=0, latency_s=0.1, completion_tokens=10**400)
     assert ev_big.completion_tokens == 10**12
     with pytest.raises(ValueError, match="finite"):
@@ -575,9 +576,9 @@ def test_cleanroom_audit_regressions():
 
     # 10. Breaker rejects NaN / float thresholds!
     with pytest.raises(ValueError):
-        Breaker(threshold=float("nan"))  # type: ignore[arg-type]
+        Breaker(threshold=cast(Any, float("nan")))
     with pytest.raises(ValueError):
-        Breaker(threshold=2.5)  # type: ignore[arg-type]
+        Breaker(threshold=cast(Any, 2.5))
 
     # 11. 5xx cut followed by coalesced 429 lifts backoff_until >= drain_pause_until (no double-cut!)
     c_mix = EventAuto(min_limit=1, max_limit=64, initial=16, seed=0)

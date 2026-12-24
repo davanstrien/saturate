@@ -26,7 +26,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from aiohttp import web
@@ -52,7 +52,9 @@ async def _start_app(handler: Any) -> tuple[web.AppRunner, str]:
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    sockets = getattr(site._server, "sockets", None)
+    assert sockets
+    port = sockets[0].getsockname()[1]
     return runner, f"http://127.0.0.1:{port}"
 
 
@@ -81,27 +83,19 @@ def test_p0_1_retries_cannot_bypass_shrunk_limit():
                 if first_wave_seen >= 8:
                     all_8_entered.set()
                 await asyncio.wait_for(all_8_entered.wait(), timeout=5.0)
-                return web.json_response(
-                    {"error": "rate_limit"}, status=429, headers={"Retry-After": "0.15"}
-                )
+                return web.json_response({"error": "rate_limit"}, status=429, headers={"Retry-After": "0.15"})
             retry_live += 1
             retry_peak = max(retry_peak, retry_live)
             try:
                 await asyncio.sleep(0.18)
-                return web.json_response(
-                    {"id": rid, "usage": {"prompt_tokens": 10, "completion_tokens": 20}}
-                )
+                return web.json_response({"id": rid, "usage": {"prompt_tokens": 10, "completion_tokens": 20}})
             finally:
                 retry_live -= 1
 
         runner, base = await _start_app(handler)
         try:
-            async with AdaptiveClient(
-                base, window=ctrl, read_timeout=10.0, retry_budget_s=15.0
-            ) as client:
-                results = await asyncio.gather(
-                    *[client.send({"id": i}, route="/v1") for i in range(8)]
-                )
+            async with AdaptiveClient(base, window=ctrl, read_timeout=10.0, retry_budget_s=15.0) as client:
+                results = await asyncio.gather(*[client.send({"id": i}, route="/v1") for i in range(8)])
             assert all(err is None for _, err in results)
             assert ctrl.limit <= 5, f"expected cut <= 5, got {ctrl.limit}"
             assert retry_peak <= ctrl.limit, (
@@ -140,9 +134,7 @@ def test_p0_2_pause_fails_fast_on_tight_retry_budget_and_no_multipart_fd_held(tm
         runner, base = await _start_app(handler)
         try:
             t0 = time.monotonic()
-            async with AdaptiveClient(
-                base, window=ctrl, read_timeout=5.0, retry_budget_s=0.4
-            ) as client:
+            async with AdaptiveClient(base, window=ctrl, read_timeout=5.0, retry_budget_s=0.4) as client:
                 req = Request(route="/upload", files={"file": payload_file}, data={"k": "v"})
                 resp, err = await client.send(req)
             elapsed = time.monotonic() - t0
@@ -171,9 +163,7 @@ def test_p0_2_breaker_open_wakes_wire_pause_waiter_immediately():
 
         runner, base = await _start_app(handler)
         try:
-            async with AdaptiveClient(
-                base, window=ctrl, read_timeout=5.0, retry_budget_s=5.0
-            ) as client:
+            async with AdaptiveClient(base, window=ctrl, read_timeout=5.0, retry_budget_s=5.0) as client:
                 ctrl.force_pause(30.0)
                 we = client.limiter._wire_events
                 assert we is not None
@@ -240,13 +230,15 @@ def test_p0_3_direct_limiter_slot_complete_exact_pairing_out_of_order():
             events.append(("start", self._seq, None))
             return self._seq
 
-        def on_cancel(self, now: float, epoch: int) -> None:
+        def on_cancel(self, now: float, epoch: object) -> None:
             self.in_flight -= 1
+            assert isinstance(epoch, int)
             events.append(("cancel", epoch, None))
 
         def on_complete(self, event: AttemptEvent) -> int:
             self.in_flight -= 1
-            events.append(("complete", int(event.epoch), event.outcome))  # type: ignore[arg-type]
+            assert isinstance(event.epoch, int)
+            events.append(("complete", event.epoch, event.outcome))
             return self._limit
 
         def note_pause(self, now: float) -> int:
@@ -310,7 +302,7 @@ def test_p0_3_faulty_custom_controller_aborts_fatally_with_zero_leaks(fault_hook
                 raise RuntimeError("boom start")
             return 1
 
-        def on_cancel(self, now: float, epoch: int) -> None:
+        def on_cancel(self, now: float, epoch: object) -> None:
             if fault_hook == "on_cancel":
                 raise RuntimeError("boom cancel")
 
@@ -379,9 +371,9 @@ def test_p0_4_partial_protocol_rejected_at_construction_and_exclusive_ownership(
             return 4
 
     with pytest.raises(ValueError):
-        AdaptiveLimiter(window=PartialCtrl())  # type: ignore[arg-type]
+        AdaptiveLimiter(window=cast(Any, PartialCtrl()))
     with pytest.raises(ValueError):
-        AdaptiveClient("http://127.0.0.1:1", window=PartialCtrl())  # type: ignore[arg-type]
+        AdaptiveClient("http://127.0.0.1:1", window=cast(Any, PartialCtrl()))
 
     async def _run() -> None:
         shared = EventAuto(initial=4)
@@ -394,6 +386,7 @@ def test_p0_4_partial_protocol_rejected_at_construction_and_exclusive_ownership(
 
         err_box: list[BaseException] = []
         async with AdaptiveLimiter(window=shared):
+
             def _other_thread() -> None:
                 async def _inner() -> None:
                     async with AdaptiveLimiter(window=shared):
@@ -483,8 +476,11 @@ def test_p1_6_synchronous_breaker_note_pause_and_stale_503_retirement():
                 ev_out = now_or_event.outcome if isinstance(now_or_event, AttemptEvent) else outcome
                 ev_ep = now_or_event.epoch if isinstance(now_or_event, AttemptEvent) else epoch
                 if recovered and ev_out == "server_error":
-                    server_errors_after_recovery.append(int(ev_ep))  # type: ignore[arg-type]
-                return super().on_complete(now_or_event, epoch, latency_s, outcome, **kw)  # type: ignore[call-overload]
+                    assert isinstance(ev_ep, int)
+                    server_errors_after_recovery.append(ev_ep)
+                if isinstance(now_or_event, AttemptEvent):
+                    return super().on_complete(now_or_event)
+                return super().on_complete(now_or_event, epoch, latency_s, outcome, **kw)
 
         ctrl = SpyEventAuto(min_limit=1, max_limit=16, initial=8, seed=4)
         stale_hold = asyncio.Event()
@@ -499,24 +495,18 @@ def test_p1_6_synchronous_breaker_note_pause_and_stale_503_retirement():
                 return web.json_response({"error": "late 503"}, status=503)
             if mode["fail"]:
                 return web.json_response({"error": "down"}, status=503)
-            return web.json_response(
-                {"ok": True, "usage": {"prompt_tokens": 5, "completion_tokens": 10}}
-            )
+            return web.json_response({"ok": True, "usage": {"prompt_tokens": 5, "completion_tokens": 10}})
 
         runner, base = await _start_app(handler)
         try:
-            async with AdaptiveClient(
-                base, window=ctrl, read_timeout=5.0, retry_budget_s=10.0
-            ) as client:
+            async with AdaptiveClient(base, window=ctrl, read_timeout=5.0, retry_budget_s=10.0) as client:
                 client.breaker.threshold = 3
                 client.breaker.probe_interval = 0.05
                 stale_task = asyncio.create_task(client.send({"stale": True}, route="/v1"))
                 await asyncio.sleep(0.05)
 
                 t0 = time.monotonic()
-                trip_tasks = [
-                    asyncio.create_task(client.send({"id": i}, route="/v1")) for i in range(3)
-                ]
+                trip_tasks = [asyncio.create_task(client.send({"id": i}, route="/v1")) for i in range(3)]
                 await asyncio.wait_for(pause_ev.wait(), timeout=1.5)
                 assert client.breaker.is_open
                 assert len(pauses) >= 1
@@ -562,21 +552,15 @@ def test_p1_7_rogue_retry_after_86401_does_not_pause_healthy_rows_and_html200_no
         runner, base = await _start_app(handler)
         try:
             t0 = time.monotonic()
-            async with AdaptiveClient(
-                base, window=ctrl, read_timeout=5.0, retry_budget_s=0.3
-            ) as client:
+            async with AdaptiveClient(base, window=ctrl, read_timeout=5.0, retry_budget_s=0.3) as client:
                 r_rogue = await client.send({"kind": "rogue_ra"}, route="/v1")
                 assert r_rogue[1] is not None
-                r_ok = await asyncio.gather(
-                    *[client.send({"kind": "ok"}, route="/v1") for _ in range(4)]
-                )
+                r_ok = await asyncio.gather(*[client.send({"kind": "ok"}, route="/v1") for _ in range(4)])
                 assert all(err is None for _, err in r_ok)
                 assert time.monotonic() - t0 < 2.0
 
                 lim_before = ctrl.limit
-                await asyncio.gather(
-                    *[client.send({"kind": "html200"}, route="/v1") for _ in range(4)]
-                )
+                await asyncio.gather(*[client.send({"kind": "html200"}, route="/v1") for _ in range(4)])
                 assert ctrl.last_reason != "cut:5xx"
                 assert ctrl.limit == lim_before
         finally:
@@ -625,19 +609,14 @@ def test_cancel_at_every_await_matrix_zero_leaks():
             await asyncio.sleep(0.03)
             if calls % 3 == 1:
                 return web.json_response({"err": "429"}, status=429, headers={"Retry-After": "0.08"})
-            return web.json_response(
-                {"ok": True, "usage": {"prompt_tokens": 4, "completion_tokens": 8}}
-            )
+            return web.json_response({"ok": True, "usage": {"prompt_tokens": 4, "completion_tokens": 8}})
 
         runner, base = await _start_app(handler)
         try:
-            async with AdaptiveClient(
-                base, window=ctrl, read_timeout=5.0, retry_budget_s=5.0
-            ) as client:
+            async with AdaptiveClient(base, window=ctrl, read_timeout=5.0, retry_budget_s=5.0) as client:
                 for k in range(19):
                     tasks = [
-                        asyncio.create_task(client.send({"k": k, "i": i}, route="/v1"))
-                        for i in range(3)
+                        asyncio.create_task(client.send({"k": k, "i": i}, route="/v1")) for i in range(3)
                     ]
                     for _ in range(k):
                         await asyncio.sleep(0.005)
@@ -701,25 +680,19 @@ def test_local_http_quota_and_fault_proxy_e2e():
                 return web.json_response({"err": "rpm"}, status=429)
             if cur_tpm + toks > tpm_cap:
                 ra = max(0.05, window_s - (now - tpm_window[0][0]))
-                return web.json_response(
-                    {"err": "tpm"}, status=429, headers={"Retry-After": f"{ra:.2f}"}
-                )
+                return web.json_response({"err": "tpm"}, status=429, headers={"Retry-After": f"{ra:.2f}"})
 
             rpm_window.append(now)
             tpm_window.append((now, toks))
             await asyncio.sleep(0.04)
-            return web.json_response(
-                {"id": rid, "usage": {"prompt_tokens": 20, "completion_tokens": 40}}
-            )
+            return web.json_response({"id": rid, "usage": {"prompt_tokens": 20, "completion_tokens": 40}})
 
         runner, base = await _start_app(handler)
         try:
             rows = [(str(i), {"id": i}) for i in range(40)]
             ctrl = EventAuto(min_limit=1, max_limit=16, initial=8, seed=42)
             done = []
-            async with AdaptiveClient(
-                base, window=ctrl, read_timeout=10.0, retry_budget_s=15.0
-            ) as client:
+            async with AdaptiveClient(base, window=ctrl, read_timeout=10.0, retry_budget_s=15.0) as client:
                 async with through(
                     client,
                     rows,
@@ -841,7 +814,8 @@ def test_dataclass_and_slots_custom_controllers_push_signal_and_short_run_tail(c
             c_crash._ov.drain_pause_until = time.monotonic() + 30.0
             t0 = time.monotonic()
             # Trigger tick failure directly via cancelling/raising on _task
-            lim4._task.cancel()  # type: ignore[union-attr]
+            assert lim4._task is not None
+            lim4._task.cancel()
             with pytest.raises(FatalTransportError):
                 async with lim4.slot():
                     pass

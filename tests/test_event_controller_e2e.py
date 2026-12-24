@@ -184,7 +184,7 @@ def test_adaptive_client_event_auto_cancellation_and_reentry():
                 # Dirty internal state before exit to prove re-entry resets completely
                 ctrl._set_limit(19)
                 ctrl._last_reason = "cut:bp"
-                ctrl._ceiling = 20
+                ctrl._ov.ceiling = 20
 
             # Second entry must reset EventAuto cleanly!
             async with client:

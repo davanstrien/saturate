@@ -358,9 +358,7 @@ class _Slot:
         """Report the exact outcome for this slot (required for direct `EventController` embedders
         so concurrent/retrying slots never mispair outcomes) and update tick telemetry."""
         if self._l._wire_events is not None and not self._l._track_active and not self._has_direct_epoch:
-            raise RuntimeError(
-                "slot.complete() must be called exactly once while holding an acquired slot"
-            )
+            raise RuntimeError("slot.complete() must be called exactly once while holding an acquired slot")
         if attempt.outcome is not None:
             ev_out: Literal["success", "rate_limited", "server_error", "client_error"] = attempt.outcome
         elif attempt.ok:
@@ -627,11 +625,7 @@ class AdaptiveLimiter:
                 comp = attempt.tokens
             total_tok = attempt.tokens if attempt.tokens > 0 else (prompt + comp)
             self.tokens_total += total_tok
-            reported = (
-                attempt.tokens_reported
-                if attempt.tokens_reported is not None
-                else (total_tok > 0)
-            )
+            reported = attempt.tokens_reported if attempt.tokens_reported is not None else (total_tok > 0)
             if reported:
                 counts.token_successes += 1
             if comp > 0:

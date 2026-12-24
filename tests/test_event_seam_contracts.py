@@ -21,7 +21,7 @@ import dataclasses
 import json
 import random
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from des_sim import ServerSpec, TraceItem, run_trace
@@ -210,13 +210,13 @@ def test_seam_a_breaker_attempt_outcome_transition_matrix(
         spy = _SpyWireEvents()
         client = _StubHttp(Reply(status_code=status, headers=CIMultiDict(headers), body=body))
         await call_endpoint(
-            client,  # type: ignore[arg-type]
+            cast(Any, client),
             "http://sim.local",
             Request(route="/v1", json={"x": 1}),
             breaker,
             lambda _a: None,
             budget_s=0.0,  # single attempt isolates exact transition cell
-            wire_events=spy,  # type: ignore[arg-type]
+            wire_events=cast(Any, spy),
         )
         assert spy.starts == 1
         assert spy.completes == exp_complete, (spy.completes, exp_complete)
@@ -560,7 +560,7 @@ def test_quantitative_429_quota_control_and_per_tick_paused_s_bound(
         )
         for i in range(n_rows)
     ]
-    ctrl = EventAuto(min_limit=1, max_limit=64, initial=24, seed=seed)
+    ctrl = EventAuto(min_limit=1, max_limit=64, initial=16, seed=seed)
     res = run_trace(spec, trace, window=ctrl, arm="rl", read_timeout=60.0, seed=seed)
     assert res.ok == n_rows and res.failed == 0
     ctrl.check_invariants()
@@ -576,9 +576,7 @@ def test_quantitative_429_quota_control_and_per_tick_paused_s_bound(
     outage_dur=st.sampled_from([4.0, 8.0, 12.0]),
     seed=st.integers(min_value=0, max_value=50),
 )
-def test_quantitative_outage_recovery_single_note_pause_and_zero_loss(
-    outage_dur: float, seed: int
-) -> None:
+def test_quantitative_outage_recovery_single_note_pause_and_zero_loss(outage_dur: float, seed: int) -> None:
     """Quantitative Oracle 4: Mid-run outage must invoke note_pause() at most once per breaker
     opening (never spammed on every open tick), recover cleanly, and lose 0 rows."""
     rng = random.Random(seed)
@@ -603,8 +601,6 @@ def test_quantitative_outage_recovery_single_note_pause_and_zero_loss(
     res = run_trace(spec, trace, window=ctrl, arm="outage", read_timeout=60.0, seed=seed)
     assert res.ok == n_rows and res.failed == 0
     ctrl.check_invariants()
-    breaker_decs = [
-        d for tk in res.ticks for d in tk["decisions"] if d["reason"] == "hold:breaker"
-    ]
+    breaker_decs = [d for tk in res.ticks for d in tk["decisions"] if d["reason"] == "hold:breaker"]
     # Deduplicated: at most 1 hold:breaker decision per outage opening (never 1 per 2s open tick!)
     assert len(breaker_decs) <= 2, f"spammed hold:breaker decisions during single outage: {breaker_decs}"

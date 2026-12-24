@@ -29,6 +29,7 @@ import aiohttp
 import saturate.core as core_mod
 import saturate.transport as transport_mod
 from saturate.controller import Auto, Fixed
+from saturate.controller_v2 import EventController
 from saturate.core import AdaptiveClient
 from saturate.http import HttpClient, Reply, Timeouts, TransportError
 from saturate.telemetry import Tick
@@ -480,7 +481,7 @@ def _pct(vals: list[float], p: float) -> float:
 def run_trace(
     spec: ServerSpec,
     trace: list[TraceItem],
-    window: Auto | Fixed,
+    window: Auto | Fixed | EventController,
     *,
     arm: str,
     seed: int = 0,
@@ -507,7 +508,7 @@ def run_trace(
                     metrics_seen.append(str(m))
                 return orig_decide(obs, limit)
 
-            window.decide = _tapped_decide  # type: ignore[method-assign]
+            cast(Any, window).decide = _tapped_decide
 
         def _tick_cb(rec: Tick) -> None:
             if on_tick_hook is not None:
@@ -572,7 +573,7 @@ def run_trace(
                 server_timer_pending = server.timer_pending
         finally:
             if orig_decide is not None:
-                window.decide = orig_decide  # type: ignore[method-assign]
+                cast(Any, window).decide = orig_decide
 
         wall_s = max(1e-6, clock.now - t0)
         ticks = tuple(client.limiter.ticks)

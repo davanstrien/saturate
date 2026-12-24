@@ -369,6 +369,9 @@ class Breaker:
     def _bounded_delay(self, base: float, retry_after: float | None) -> float:
         if retry_after is None or not math.isfinite(retry_after) or retry_after <= 0:
             return base
+        # A single header must not schedule the first recovery opportunity at or past death.
+        if math.isfinite(self.max_open_s) and retry_after >= self.max_open_s:
+            return max(base, self.probe_interval) if self.probe_interval < self.max_open_s else base
         capped_ra = min(retry_after, MAX_RETRY_WAIT_S) if not math.isfinite(self.max_open_s) else retry_after
         return max(base, capped_ra)
 
@@ -720,7 +723,7 @@ async def call_endpoint(
             chain.append(last_trial_error)
         return None, Failure(last_kind if chain else "retry budget exhausted", _row_error(chain))
 
-    def excessive_retry_after(result: Outcome, *, is_trial: bool = False) -> str | None:
+    def excessive_retry_after(result: Outcome) -> str | None:
         ra = result.retry_after
         if ra is None:
             return None
@@ -728,8 +731,9 @@ async def call_endpoint(
             wait_str = f"{ra:g}s" if math.isfinite(ra) else str(ra)
             reason = f"Retry-After {wait_str} exceeds {MAX_RETRY_WAIT_S:g}s limit"
             return result.error.replace(" after retries:", f" ({reason}):", 1)
-        if is_trial and not math.isfinite(ra):
-            reason = f"Retry-After {ra} exceeds remaining budget"
+        if ra > MAX_RETRY_WAIT_S and ra >= remaining:
+            wait_str = f"{ra:g}s" if math.isfinite(ra) else str(ra)
+            reason = f"Retry-After {wait_str} exceeds remaining budget"
             return result.error.replace(" after retries:", f" ({reason}):", 1)
         return None
 
@@ -892,7 +896,7 @@ async def call_endpoint(
                 )
                 pressured = pressured or result.pressure
 
-                bad_ra_trial = excessive_retry_after(result, is_trial=slot.is_trial)
+                bad_ra_trial = excessive_retry_after(result)
                 rogue_ra = (
                     result.retry_after is not None
                     and (not math.isfinite(result.retry_after) or result.retry_after > MAX_RETRY_WAIT_S)
@@ -913,7 +917,7 @@ async def call_endpoint(
                         has_wire_epoch = False
                         wire_events.cancel(wire_epoch)
                         wire_events.on_breaker_open(breaker.opens)
-                    elif not stale and not failed_trial and not (bad_ra_trial is not None or rogue_ra):
+                    elif not stale and not failed_trial and not rogue_ra:
                         has_wire_epoch = False
                         wire_events.complete(
                             wire_epoch,

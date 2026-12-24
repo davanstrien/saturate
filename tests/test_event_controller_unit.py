@@ -136,6 +136,34 @@ def test_ramp_fast_double_tapered_step_and_clean_baseline_revert():
     assert c._phase.base is None and c._phase.windows_seen == 0 and c._phase.next_direction == "down"
 
 
+def test_startup_turnover_can_replace_min_window_only_during_startup():
+    c = EventAuto(initial=8)
+    epochs = [c.on_start(0.0) for _ in range(8)]
+    for epoch in epochs[:-1]:
+        assert c.on_complete(0.25, epoch, 0.25) == 8
+    assert c.on_complete(0.25, epochs[-1], 0.25) == 16
+    assert c.drain_decisions()[0]["window_busy_s"] == 0.25
+
+    c._phase = _Ramp(startup=False)
+    _run_wave(c, 0.25, lat=0.25)
+    assert c.limit == 16 and c._win.cohort_ok == 16
+    _run_wave(c, 0.5, lat=0.75)
+    assert c.limit == 32
+
+
+def test_startup_turnover_still_requires_current_cohort_and_positive_time():
+    c = EventAuto(initial=8)
+    old = [c.on_start(0.0) for _ in range(7)]
+    c.note_input_bound(0.0)
+    current = c.on_start(0.0)
+    for epoch in [*old, current]:
+        c.on_complete(0.25, epoch, 0.25)
+    assert c._win.all_ok == 8 and c._win.cohort_ok == 1 and c.limit == 8
+    c.reset()
+    _run_wave(c, 0.0, lat=0.0)
+    assert c.limit == 8 and not c.drain_decisions()
+
+
 def test_ramp_at_cap_enters_steady_immediately():
     c = EventAuto(min_limit=1, max_limit=8, initial=8, seed=0)
     _eval_at_rate(c, 0.0, tok_per_s=500.0)
@@ -360,6 +388,37 @@ def test_note_pause_semantics_and_paused_dt_splitting():
     assert math.isclose(c2._win.area, 2.0, rel_tol=1e-9)
 
 
+@pytest.mark.parametrize("outcome", ["client_error", "server_error", "success"])
+def test_partial_probe_escapes_on_noncohort_success(outcome):
+    c = EventAuto(initial=8)
+    old = [c.on_start(0.0) for _ in range(8)]
+    c._open_probe("up", 8, (10.0, "rows"), 10, 0.0)
+    fill, cohort = c.on_start(0.0), c.on_start(0.0)
+    assert fill == -1 and c._win.pending == 1
+    c.on_complete(0.2, cohort, 0.2, outcome)
+    assert c._win.pending == 0 and c._win.dispatched == 1
+    c.on_complete(0.2, fill, 0.2)
+    for second in range(1, 7):
+        assert c.phase == "probe_up" and c.on_start(float(second)) == -1
+        c.on_complete(second + 0.2, old.pop(), second + 0.2)
+    assert c.phase == "steady" and c.limit == 8 and c.last_reason == "trial:inconclusive"
+    assert c.drain_decisions()[0]["t"] == 6.2
+    c.check_invariants()
+
+
+def test_pending_probe_protects_live_cohort_until_retired():
+    c = EventAuto(initial=8)
+    old = [c.on_start(0.0) for _ in range(8)]
+    c._open_probe("up", 8, (10.0, "rows"), 10, 0.0)
+    fill, cohort = c.on_start(0.0), c.on_start(0.0)
+    c.on_cancel(0.2, fill)
+    c.on_complete(7.0, old.pop(), 7.0, "client_error")
+    assert c.phase == "probe_up" and c._win.pending == 1
+    c.on_complete(7.1, cohort, 7.1, "server_error")
+    assert c.limit == 8 and c.last_reason == "trial:inconclusive"
+    c.check_invariants()
+
+
 def test_stray_completion_overlimit_drain_starve_and_decision_telemetry():
     c = EventAuto(min_limit=1, max_limit=32, initial=4, seed=0)
     c.on_complete(1.0, 0, 0.5, "success", completion_tokens=100)
@@ -441,7 +500,7 @@ def test_cleanroom_audit_regressions():
     ep_cohort = c_up.on_start(0.5)
     assert c_up._win.dispatched == 1
     c_up.on_cancel(0.6, ep_cohort)
-    assert c_up._win.dispatched == 0
+    assert c_up._win.dispatched == c_up._win.pending == 0
 
     # 3. Over-limit breaker trial (in_flight >= limit) does NOT increment dispatched!
     c_tr = EventAuto(min_limit=1, max_limit=16, initial=4, seed=0)
@@ -551,3 +610,22 @@ def test_cleanroom_audit_regressions():
     assert c_rat._phase.base[0] >= 995.0
     t_r = _eval_at_rate(c_rat, t_r, tok_per_s=905.0)  # -9.5% from anchor 1000 (< 0.94) -> REVERTS to 12!
     assert isinstance(c_rat._phase, _Steady) and c_rat.limit == 12 and c_rat.last_reason == "revert"
+
+
+def test_startup_turnover_zero_busy_s_does_not_reset_window():
+    """Zero-elapsed startup bursts (busy_s == 0.0) must wait for positive busy time rather than
+    destructively resetting the epoch window."""
+    c = EventAuto(min_limit=1, max_limit=64, initial=4, seed=0)
+    eps = [c.on_start(1.0) for _ in range(4)]
+    epoch_before = c._win.epoch
+    for ep in eps:
+        c.on_complete(1.0, ep, 0.05, "success", completion_tokens=50)
+    assert c._win.epoch == epoch_before
+    assert c._win.cohort_ok == 4 and c._win.all_ok == 4 and c.limit == 4
+    # Once time advances positively under full occupancy, the next startup completion evaluates cleanly.
+    eps2 = [c.on_start(1.0) for _ in range(4)]
+    c.on_complete(1.05, eps2[0], 0.05, "success", completion_tokens=50)
+    assert c.limit == 8 and c.last_reason == "trial:up"
+    for ep in eps2[1:]:
+        c.on_complete(1.06, ep, 0.06, "success", completion_tokens=50)
+    c.check_invariants()

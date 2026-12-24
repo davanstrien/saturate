@@ -68,13 +68,15 @@ structure State where
   inFlight : Nat := 0
   phase : Phase
   dispatched : Nat := 0
+  pending : Nat := 0
   ov : OverloadState := {}
   -- Ghost accounting counters for attempt conservation
   starts : Nat := 0
   completes : Nat := 0
   cancels : Nat := 0
 
-/-- Window evaluation evidence supplied when cohort size and `MIN_WINDOW_S` are met. -/
+/-- Window evaluation evidence requires enough cohort successes and either `MIN_WINDOW_S`
+of busy time or a full window of successes (`all_ok ≥ limit`) during startup ramp. -/
 inductive EvalEvidence where
   | notReady
   | invalidReading
@@ -86,7 +88,7 @@ inductive Event where
   | start (now : Nat) (atFullEligible : Bool)
   | cancel (now : Nat) (isCohort : Bool)
   | complete (now : Nat) (out : Outcome) (ra : Nat) (pauseJitter : Nat)
-      (isRetry : Bool) (ev : EvalEvidence)
+      (isRetry isCohort : Bool) (ev : EvalEvidence)
   | notePause (now : Nat)
   | noteInputBound (now : Nat)
 
@@ -148,6 +150,7 @@ structure ValidState (cfg : Config) (s : State) : Prop where
   limitLo : cfg.minLimit ≤ s.limit
   limitHi : s.limit ≤ cfg.maxLimit
   conservation : s.starts = s.completes + s.cancels + s.inFlight
+  pendingBound : s.pending ≤ s.dispatched
   ceilingValid : match s.ov.ceiling with
     | none => True
     | some c => cfg.minLimit < c ∧ c ≤ cfg.maxLimit
@@ -169,7 +172,7 @@ def enterSteady (cfg : Config) (s : State) (target : Nat) (base : Option Baselin
   let lim := clampLimit cfg target
   { s with
       limit := lim
-      dispatched := 0
+      dispatched := 0, pending := 0
       phase := .steady lim base nxt ws }
 
 def applyPaceOnStart (cfg : Config) (ov : OverloadState) (now : Nat) : OverloadState :=
@@ -196,6 +199,7 @@ def onStart (cfg : Config) (s : State) (now : Nat) (atFullEligible : Bool) : Sta
   { s with
       inFlight := s.inFlight + 1
       starts := s.starts + 1
+      pending := if atFull then s.pending + 1 else s.pending
       dispatched := if atFull then s.dispatched + 1 else s.dispatched
       ov := ov1 }
 
@@ -209,16 +213,18 @@ def onCancel (s : State) (now : Nat) (isCohort : Bool) : State :=
     match s1.phase with
     | .probe dir bl b _ => if before ≥ s1.limit then .probe dir bl b now else s1.phase
     | p => p
-  let disp' := if isCohort ∧ s1.dispatched > 0 then s1.dispatched - 1 else s1.dispatched
-  { s1 with phase := phase', dispatched := disp' }
+  let retired := isCohort ∧ s1.dispatched > 0
+  { s1 with phase := phase'
+            dispatched := if retired then s1.dispatched - 1 else s1.dispatched
+            pending := if retired then s1.pending - 1 else s1.pending }
 
 def escapeStarvedProbe (cfg : Config) (s : State) (now : Nat)
-    (inFlightRef : Nat) (reqZeroDispatched : Bool) : State :=
+    (inFlightRef : Nat) (reqZeroPending : Bool) : State :=
   match s.phase with
   | .probe dir bl b openedAt =>
     if inFlightRef ≥ s.limit then
       { s with phase := .probe dir bl b now }
-    else if reqZeroDispatched ∧ s.dispatched > 0 then
+    else if reqZeroPending ∧ s.pending > 0 then
       s
     else if now ≥ openedAt + cfg.starveProbeS then
       enterSteady cfg s bl (some b) dir 0
@@ -230,12 +236,12 @@ def noteInputBound (cfg : Config) (s : State) (now : Nat) : State :=
   match s.phase with
   | .probe dir bl b openedAt =>
     if s.inFlight ≥ s.limit then
-      { s with phase := .probe dir bl b now, dispatched := 0 }
+      { s with phase := .probe dir bl b now, dispatched := 0, pending := 0 }
     else if now ≥ openedAt + cfg.starveProbeS then
       enterSteady cfg s bl (some b) dir 0
     else
-      { s with dispatched := 0 }
-  | _ => { s with dispatched := 0 }
+      { s with dispatched := 0, pending := 0 }
+  | _ => { s with dispatched := 0, pending := 0 }
 
 def notePause (cfg : Config) (s : State) (now : Nat) : State :=
   let clearCeil := s.ov.ceilingFrom5xx || decide (now < s.ov.backoffUntil)
@@ -255,7 +261,7 @@ def notePause (cfg : Config) (s : State) (now : Nat) : State :=
   | .ramp (some bl) (some b) _ =>
     let tgt := min s.limit bl
     enterSteady cfg s' tgt (if tgt = bl then some b else none) .up 0
-  | _ => { s' with dispatched := 0 }
+  | _ => { s' with dispatched := 0, pending := 0 }
 
 def applyDrainPause (cfg : Config) (ov : OverloadState) (limit now rawRa pauseJitter : Nat)
     (is429 : Bool) : OverloadState :=
@@ -289,7 +295,7 @@ def onOverload (cfg : Config) (s : State) (now rawRa pauseJitter : Nat) (is429 :
   let inBackoff := now < s.ov.backoffUntil
   let ov1 := applyDrainPause cfg s.ov s.limit now rawRa pauseJitter is429
   if inBackoff then
-    { s with ov := ov1, dispatched := 0 }
+    { s with ov := ov1, dispatched := 0, pending := 0 }
   else
     let ovExp := expireCeiling ov1 now
     let obsConc := s.inFlight + 1
@@ -324,11 +330,11 @@ destructive ceiling expiry, and adaptive `rampStep`. -/
 def evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev : EvalEvidence) : State :=
   match ev with
   | .notReady => s
-  | .invalidReading => { s with dispatched := 0 }
+  | .invalidReading => { s with dispatched := 0, pending := 0 }
   | .underused =>
     match s.phase with
     | .probe dir bl b _ => enterSteady cfg s bl (some b) dir 0
-    | _ => { s with dispatched := 0 }
+    | _ => { s with dispatched := 0, pending := 0 }
   | .ready curRate _ curMetric =>
     let cur : Baseline := (curRate, curMetric)
     let curBase := match s.phase with
@@ -343,18 +349,18 @@ def evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev : EvalEvidence) : S
         let (cap, ov') := effectiveCap cfg s.ov now
         let s' := { s with ov := ov' }
         match s'.phase with
-        | .ramp none _ _ =>
+        | .ramp none _ startup =>
           if s'.limit ≥ cap then enterSteady cfg s' s'.limit (some cur) .down 0
-          else { s' with limit := clampLimit cfg (stepUp s'.limit 2 1 cap), dispatched := 0,
-                         phase := .ramp (some s'.limit) (some cur) true }
-        | .ramp (some _) none _ =>
+          else { s' with limit := clampLimit cfg (stepUp s'.limit 2 1 cap), dispatched := 0, pending := 0,
+                         phase := .ramp (some s'.limit) (some cur) startup }
+        | .ramp (some _) none startup =>
           if s'.limit ≥ cap then enterSteady cfg s' s'.limit (some cur) .down 0
-          else { s' with limit := clampLimit cfg (stepUp s'.limit 2 1 cap), dispatched := 0,
-                         phase := .ramp (some s'.limit) (some cur) true }
+          else { s' with limit := clampLimit cfg (stepUp s'.limit 2 1 cap), dispatched := 0, pending := 0,
+                         phase := .ramp (some s'.limit) (some cur) startup }
         | .ramp (some bl) (some (br, _)) startup =>
           if 100 * curRate ≥ 108 * br then
             if s'.limit ≥ cap then enterSteady cfg s' s'.limit (some cur) .down 0
-            else { s' with limit := clampLimit cfg (rampStep s'.limit bl curRate br cap), dispatched := 0,
+            else { s' with limit := clampLimit cfg (rampStep s'.limit bl curRate br cap), dispatched := 0, pending := 0,
                            phase := .ramp (some s'.limit) (some cur) startup }
           else
             enterSteady cfg s' bl none .down 0
@@ -362,25 +368,25 @@ def evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev : EvalEvidence) : S
           let newRate := match ob with | none => curRate | some (b, _) => max 1 ((curRate + b) / 2)
           let newBase : Baseline := (newRate, curMetric)
           if ws + 1 < 2 then
-            { s' with dispatched := 0, phase := .steady bl (some newBase) nxt (ws + 1) }
+            { s' with dispatched := 0, pending := 0, phase := .steady bl (some newBase) nxt (ws + 1) }
           else
             let canUp := decide (bl < cap ∧ now ≥ ov'.backoffUntil)
             let canDn := decide (bl > cfg.minLimit)
             if nxt = .up ∧ canUp then
-              { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0,
+              { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0, pending := 0,
                         phase := .probe .up bl newBase now }
             else if canDn then
-              { s' with limit := clampLimit cfg (stepDn bl 4 5 cfg.minLimit), dispatched := 0,
+              { s' with limit := clampLimit cfg (stepDn bl 4 5 cfg.minLimit), dispatched := 0, pending := 0,
                         phase := .probe .down bl newBase now }
             else if canUp then
-              { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0,
+              { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0, pending := 0,
                         phase := .probe .up bl newBase now }
             else
-              { s' with dispatched := 0, phase := .steady bl (some newBase) nxt 0 }
+              { s' with dispatched := 0, pending := 0, phase := .steady bl (some newBase) nxt 0 }
         | .probe .up bl (br, bm') _ =>
           if 100 * curRate ≥ 108 * br then
             if 100 * curRate ≥ 116 * br ∧ s'.limit < cap ∧ ov'.ceiling.isNone then
-              { s' with limit := clampLimit cfg (rampStep s'.limit bl curRate br cap), dispatched := 0,
+              { s' with limit := clampLimit cfg (rampStep s'.limit bl curRate br cap), dispatched := 0, pending := 0,
                         phase := .ramp (some s'.limit) (some cur) false }
             else
               enterSteady cfg s' s'.limit (some cur) .up 1
@@ -390,7 +396,7 @@ def evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev : EvalEvidence) : S
           if 100 * curRate ≥ 94 * br then
             let anchor : Baseline := (max curRate br, curMetric)
             if s'.limit > cfg.minLimit then
-              { s' with limit := clampLimit cfg (stepDn s'.limit 4 5 cfg.minLimit), dispatched := 0,
+              { s' with limit := clampLimit cfg (stepDn s'.limit 4 5 cfg.minLimit), dispatched := 0, pending := 0,
                         phase := .probe .down s'.limit anchor now }
             else
               enterSteady cfg s' s'.limit (some anchor) .up 0
@@ -402,29 +408,29 @@ def evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev : EvalEvidence) : S
       match s'.phase with
       | .ramp _ _ startup =>
         if s'.limit ≥ cap then enterSteady cfg s' s'.limit (some cur) .down 0
-        else { s' with limit := clampLimit cfg (stepUp s'.limit 2 1 cap), dispatched := 0,
+        else { s' with limit := clampLimit cfg (stepUp s'.limit 2 1 cap), dispatched := 0, pending := 0,
                        phase := .ramp (some s'.limit) (some cur) startup }
       | .steady bl _ nxt ws =>
         if ws + 1 < 2 then
-          { s' with dispatched := 0, phase := .steady bl (some cur) nxt (ws + 1) }
+          { s' with dispatched := 0, pending := 0, phase := .steady bl (some cur) nxt (ws + 1) }
         else
           let canUp := decide (bl < cap ∧ now ≥ ov'.backoffUntil)
           let canDn := decide (bl > cfg.minLimit)
           if nxt = .up ∧ canUp then
-            { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0,
+            { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0, pending := 0,
                       phase := .probe .up bl cur now }
           else if canDn then
-            { s' with limit := clampLimit cfg (stepDn bl 4 5 cfg.minLimit), dispatched := 0,
+            { s' with limit := clampLimit cfg (stepDn bl 4 5 cfg.minLimit), dispatched := 0, pending := 0,
                       phase := .probe .down bl cur now }
           else if canUp then
-            { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0,
+            { s' with limit := clampLimit cfg (stepUp bl 5 4 cap), dispatched := 0, pending := 0,
                       phase := .probe .up bl cur now }
           else
-            { s' with dispatched := 0, phase := .steady bl (some cur) nxt 0 }
+            { s' with dispatched := 0, pending := 0, phase := .steady bl (some cur) nxt 0 }
       | .probe _ bl b _ => enterSteady cfg s' bl (some b) .up 0
 
 def onComplete (cfg : Config) (s : State) (now : Nat) (out : Outcome)
-    (ra pauseJitter : Nat) (isRetry : Bool) (ev : EvalEvidence) : State :=
+    (ra pauseJitter : Nat) (isRetry isCohort : Bool) (ev : EvalEvidence) : State :=
   if s.inFlight = 0 then
     s
   else
@@ -433,7 +439,9 @@ def onComplete (cfg : Config) (s : State) (now : Nat) (out : Outcome)
       match s.phase with
       | .probe dir bl b _ => if before ≥ s.limit then .probe dir bl b now else s.phase
       | p => p
-    let s0 := { s with inFlight := s.inFlight - 1, completes := s.completes + 1, phase := phaseRefreshed }
+    let s0 := { s with inFlight := s.inFlight - 1, completes := s.completes + 1,
+                       pending := if isCohort then s.pending - 1 else s.pending,
+                       phase := phaseRefreshed }
     match out with
     | .clientError => escapeStarvedProbe cfg s0 now before true
     | .rateLimited => onOverload cfg s0 now ra pauseJitter true
@@ -454,13 +462,14 @@ def onComplete (cfg : Config) (s : State) (now : Nat) (out : Outcome)
       else if before > s1.limit then
         s1
       else
-        evaluateEpoch cfg s1 now ev
+        let evaluated := evaluateEpoch cfg s1 now ev
+        if isCohort then evaluated else escapeStarvedProbe cfg evaluated now before true
 
 def step (cfg : Config) (s : State) (e : Event) : State :=
   match e with
   | .start now atFull => onStart cfg s now atFull
   | .cancel now isCohort => onCancel s now isCohort
-  | .complete now out ra jitter isRetry ev => onComplete cfg s now out ra jitter isRetry ev
+  | .complete now out ra jitter isRetry isCohort ev => onComplete cfg s now out ra jitter isRetry isCohort ev
   | .notePause now => notePause cfg s now
   | .noteInputBound now => noteInputBound cfg s now
 
@@ -495,7 +504,7 @@ theorem dn_bounds_and_progress (lim num den lo : Nat) (hle : lo ≤ lim) :
 
 theorem initial_state_valid (cfg : Config) : ValidState cfg (initialState cfg) := by
   have hb := clampLimit_bounds cfg cfg.initial
-  exact ⟨hb.1, hb.2, rfl, trivial, trivial⟩
+  exact ⟨hb.1, hb.2, rfl, Nat.le_refl 0, trivial, trivial⟩
 
 theorem dispatch_gate_respects_shrunk_limit (s : State) (now : Nat)
     (h : canAcquire s now = true) :
@@ -526,7 +535,7 @@ private theorem enterSteady_valid (cfg : Config) (s : State) (target : Nat) (bas
     ValidState cfg (enterSteady cfg s target base nxt ws) := by
   unfold enterSteady
   have hb := clampLimit_bounds cfg target
-  refine ⟨hb.1, hb.2, hCons, hCeil, ?_⟩
+  refine ⟨hb.1, hb.2, hCons, Nat.le_refl 0, hCeil, ?_⟩
   cases base with
   | none => exact hb
   | some p => exact ⟨hb.1, hb.2, hBase⟩
@@ -534,10 +543,13 @@ private theorem enterSteady_valid (cfg : Config) (s : State) (target : Nat) (bas
 theorem valid_preserved_onStart (cfg : Config) (s : State) (now : Nat) (atFull : Bool)
     (hv : ValidState cfg s) : ValidState cfg (onStart cfg s now atFull) := by
   unfold onStart
-  refine ⟨hv.limitLo, hv.limitHi, ?_, ?_, hv.phaseValid⟩
+  refine ⟨hv.limitLo, hv.limitHi, ?_, ?_, ?_, hv.phaseValid⟩
   · dsimp only
     have hc := hv.conservation
     omega
+  · dsimp only
+    have hb := hv.pendingBound
+    split <;> omega
   · dsimp only
     rw [applyPaceOnStart_ceiling]
     exact hv.ceilingValid
@@ -547,8 +559,9 @@ theorem valid_preserved_onCancel (cfg : Config) (s : State) (now : Nat) (isCohor
   unfold onCancel
   by_cases hpos : s.inFlight > 0
   · simp only [hpos, ↓reduceIte]
-    refine ⟨hv.limitLo, hv.limitHi, ?_, hv.ceilingValid, ?_⟩
+    refine ⟨hv.limitLo, hv.limitHi, ?_, ?_, hv.ceilingValid, ?_⟩
     · dsimp only; have hc := hv.conservation; omega
+    · dsimp only; have hb := hv.pendingBound; split <;> omega
     · have hpv := hv.phaseValid
       cases hp : s.phase with
       | ramp _ _ _ => simpa [hp] using hpv
@@ -557,7 +570,8 @@ theorem valid_preserved_onCancel (cfg : Config) (s : State) (now : Nat) (isCohor
         rw [hp] at hpv
         by_cases hge : s.inFlight ≥ s.limit <;> simpa [hge] using hpv
   · simp only [hpos, ↓reduceIte]
-    refine ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, ?_⟩
+    refine ⟨hv.limitLo, hv.limitHi, hv.conservation, ?_, hv.ceilingValid, ?_⟩
+    · dsimp only; have hb := hv.pendingBound; split <;> omega
     have hpv := hv.phaseValid
     cases hp : s.phase with
     | ramp _ _ _ => simpa [hp] using hpv
@@ -577,7 +591,7 @@ theorem valid_preserved_escapeStarvedProbe (cfg : Config) (s : State) (now inFli
     dsimp only
     have hpv := hv.phaseValid; rw [hp] at hpv
     split
-    · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, hpv⟩
+    · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.pendingBound, hv.ceilingValid, hpv⟩
     · split
       · exact hv
       · split
@@ -588,16 +602,16 @@ theorem valid_preserved_noteInputBound (cfg : Config) (s : State) (now : Nat)
     (hv : ValidState cfg s) : ValidState cfg (noteInputBound cfg s now) := by
   unfold noteInputBound
   cases hp : s.phase with
-  | ramp _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
-  | steady _ _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
+  | ramp _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
+  | steady _ _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
   | probe dir bl b openedAt =>
     dsimp only
     have hpv := hv.phaseValid; rw [hp] at hpv
     split
-    · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, hpv⟩
+    · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hv.ceilingValid, hpv⟩
     · split
       · exact enterSteady_valid cfg s bl (some b) dir 0 hv.conservation hv.ceilingValid hpv.2.2
-      · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
+      · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
 
 theorem valid_preserved_notePause (cfg : Config) (s : State) (now : Nat) (hv : ValidState cfg s) :
     ValidState cfg (notePause cfg s now) := by
@@ -616,18 +630,18 @@ theorem valid_preserved_notePause (cfg : Config) (s : State) (now : Nat) (hv : V
   | ramp obl ob st =>
     cases obl with
     | none =>
-      exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hceil, by simpa [hp] using hv.phaseValid⟩
+      exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hceil, by simpa [hp] using hv.phaseValid⟩
     | some bl =>
       cases ob with
       | none =>
-        exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hceil, by simpa [hp] using hv.phaseValid⟩
+        exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hceil, by simpa [hp] using hv.phaseValid⟩
       | some b =>
         dsimp only
         have hpv := hv.phaseValid; rw [hp] at hpv
         refine enterSteady_valid cfg _ (min s.limit bl) _ .up 0 hv.conservation hceil ?_
         by_cases hEq : min s.limit bl = bl <;> simp [hEq, hpv.2.2]
   | steady _ _ _ _ =>
-    exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hceil, by simpa [hp] using hv.phaseValid⟩
+    exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hceil, by simpa [hp] using hv.phaseValid⟩
 
 theorem valid_preserved_onOverload (cfg : Config) (s : State) (now rawRa jitter : Nat) (is429 : Bool)
     (hv : ValidState cfg s) : ValidState cfg (onOverload cfg s now rawRa jitter is429) := by
@@ -639,7 +653,7 @@ theorem valid_preserved_onOverload (cfg : Config) (s : State) (now rawRa jitter 
     rw [hce]; exact hv.ceilingValid
   by_cases hbo : now < s.ov.backoffUntil
   · simp only [hbo, ↓reduceIte]
-    exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hov1_ceil, hv.phaseValid⟩
+    exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hov1_ceil, hv.phaseValid⟩
   · simp only [hbo, ↓reduceIte]
     have hexp_ceil := expireCeiling_valid cfg (applyDrainPause cfg s.ov s.limit now rawRa jitter is429) now hov1_ceil
     by_cases hgt : cfg.maxLimit > cfg.minLimit
@@ -660,14 +674,14 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
   unfold evaluateEpoch
   cases ev with
   | notReady => exact hv
-  | invalidReading => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, hv.phaseValid⟩
+  | invalidReading => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hv.ceilingValid, hv.phaseValid⟩
   | underused =>
     cases hp : s.phase with
     | probe dir bl b _ =>
       have hpv := hv.phaseValid; rw [hp] at hpv
       exact enterSteady_valid cfg s bl (some b) dir 0 hv.conservation hv.ceilingValid hpv.2.2
-    | ramp _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
-    | steady _ _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
+    | ramp _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
+    | steady _ _ _ _ => exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hv.ceilingValid, by simpa [hp] using hv.phaseValid⟩
   | ready curRate hRate curMetric =>
     dsimp only
     have hce' := expireCeiling_valid cfg s.ov now hv.ceilingValid
@@ -681,7 +695,7 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
           exact enterSteady_valid cfg _ s.limit (some (curRate, curMetric)) .down 0 hv.conservation hce' hRate
         · simp only [hcap, ↓reduceIte]
           have hb := clampLimit_bounds cfg (stepUp s.limit 2 1 (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-          exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
+          exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
       | some p =>
         rcases p with ⟨br, bm⟩
         dsimp only
@@ -696,7 +710,7 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
               exact enterSteady_valid cfg _ s.limit (some (curRate, curMetric)) .down 0 hv.conservation hce' hRate
             · simp only [hcap, ↓reduceIte]
               have hb := clampLimit_bounds cfg (stepUp s.limit 2 1 (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-              exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
+              exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
           | some bl =>
             dsimp only
             split
@@ -705,7 +719,7 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
                 exact enterSteady_valid cfg _ s.limit (some (curRate, curMetric)) .down 0 hv.conservation hce' hRate
               · simp only [hcap, ↓reduceIte]
                 have hb := clampLimit_bounds cfg (rampStep s.limit bl curRate br (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-                exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
+                exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
             · exact enterSteady_valid cfg _ bl none .down 0 hv.conservation hce' trivial
     | steady bl ob nxt ws =>
       have hpv := hv.phaseValid; rw [hp] at hpv
@@ -713,17 +727,17 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
       | none =>
         dsimp only [effectiveCap]
         split
-        · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
+        · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
         · split
           · have hb := clampLimit_bounds cfg (stepUp bl 5 4 (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-            exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
+            exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
           · split
             · have hb := clampLimit_bounds cfg (stepDn bl 4 5 cfg.minLimit)
-              exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
+              exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
             · split
               · have hb := clampLimit_bounds cfg (stepUp bl 5 4 (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-                exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
-              · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
+                exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
+              · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2, hRate⟩⟩
       | some p =>
         rcases p with ⟨b, bm⟩
         dsimp only
@@ -732,17 +746,17 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
         · dsimp only [effectiveCap]
           have hnb : 1 ≤ max 1 ((curRate + b) / 2) := Nat.le_max_left 1 _
           split
-          · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
+          · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
           · split
             · have hb := clampLimit_bounds cfg (stepUp bl 5 4 (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-              exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
+              exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
             · split
               · have hb := clampLimit_bounds cfg (stepDn bl 4 5 cfg.minLimit)
-                exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
+                exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
               · split
                 · have hb := clampLimit_bounds cfg (stepUp bl 5 4 (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-                  exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
-                · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
+                  exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
+                · exact ⟨hv.limitLo, hv.limitHi, hv.conservation, Nat.le_refl 0, hce', ⟨hpv.1, hpv.2.1, hnb⟩⟩
     | probe dir bl p openedAt =>
       rcases p with ⟨br, bm⟩
       have hpv := hv.phaseValid; rw [hp] at hpv
@@ -757,7 +771,7 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
           · by_cases hre : 100 * curRate ≥ 116 * br ∧ (s.limit < match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))) ∧ (expireCeiling s.ov now).ceiling.isNone = true
             · simp only [hre]
               have hb := clampLimit_bounds cfg (rampStep s.limit bl curRate br (match (expireCeiling s.ov now).ceiling with | none => cfg.maxLimit | some c => max cfg.minLimit (min cfg.maxLimit (c - 1))))
-              exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
+              exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hv.limitLo, hv.limitHi, hRate⟩⟩
             · simp only [hre]
               exact enterSteady_valid cfg _ s.limit (some (curRate, curMetric)) .up 1 hv.conservation hce' hRate
           · exact enterSteady_valid cfg _ bl (some (br, bm)) .down 0 hv.conservation hce' hpv.2.2
@@ -767,13 +781,13 @@ theorem valid_preserved_evaluateEpoch (cfg : Config) (s : State) (now : Nat) (ev
           · have hanc : 1 ≤ max curRate br := Nat.le_trans hRate (Nat.le_max_left _ _)
             split
             · have hb := clampLimit_bounds cfg (stepDn s.limit 4 5 cfg.minLimit)
-              exact ⟨hb.1, hb.2, hv.conservation, hce', ⟨hv.limitLo, hv.limitHi, hanc⟩⟩
+              exact ⟨hb.1, hb.2, hv.conservation, Nat.le_refl 0, hce', ⟨hv.limitLo, hv.limitHi, hanc⟩⟩
             · exact enterSteady_valid cfg _ s.limit (some (max curRate br, curMetric)) .up 0 hv.conservation hce' hanc
           · exact enterSteady_valid cfg _ bl (some (br, bm)) .up 0 hv.conservation hce' hpv.2.2
 
 theorem valid_preserved_onComplete (cfg : Config) (s : State) (now : Nat) (out : Outcome)
-    (ra jitter : Nat) (isRetry : Bool) (ev : EvalEvidence) (hv : ValidState cfg s) :
-    ValidState cfg (onComplete cfg s now out ra jitter isRetry ev) := by
+    (ra jitter : Nat) (isRetry isCohort : Bool) (ev : EvalEvidence) (hv : ValidState cfg s) :
+    ValidState cfg (onComplete cfg s now out ra jitter isRetry isCohort ev) := by
   unfold onComplete
   split
   · exact hv
@@ -782,11 +796,13 @@ theorem valid_preserved_onComplete (cfg : Config) (s : State) (now : Nat) (out :
         { s with
             inFlight := s.inFlight - 1
             completes := s.completes + 1
+            pending := if isCohort then s.pending - 1 else s.pending
             phase := match s.phase with
               | .probe dir bl b _ => if s.inFlight ≥ s.limit then .probe dir bl b now else s.phase
               | p => p } := by
-      refine ⟨hv.limitLo, hv.limitHi, ?_, hv.ceilingValid, ?_⟩
+      refine ⟨hv.limitLo, hv.limitHi, ?_, ?_, hv.ceilingValid, ?_⟩
       · dsimp only; have hc := hv.conservation; omega
+      · dsimp only; have hb := hv.pendingBound; split <;> omega
       · have hpv := hv.phaseValid
         cases hp : s.phase with
         | ramp _ _ _ => simpa [hp] using hpv
@@ -801,8 +817,8 @@ theorem valid_preserved_onComplete (cfg : Config) (s : State) (now : Nat) (out :
       dsimp only
       split
       · split
-        · exact valid_preserved_onOverload cfg _ now 0 0 false ⟨hv0.limitLo, hv0.limitHi, hv0.conservation, hv0.ceilingValid, hv0.phaseValid⟩
-        · exact valid_preserved_escapeStarvedProbe cfg _ now s.inFlight true ⟨hv0.limitLo, hv0.limitHi, hv0.conservation, hv0.ceilingValid, hv0.phaseValid⟩
+        · exact valid_preserved_onOverload cfg _ now 0 0 false ⟨hv0.limitLo, hv0.limitHi, hv0.conservation, hv0.pendingBound, hv0.ceilingValid, hv0.phaseValid⟩
+        · exact valid_preserved_escapeStarvedProbe cfg _ now s.inFlight true ⟨hv0.limitLo, hv0.limitHi, hv0.conservation, hv0.pendingBound, hv0.ceilingValid, hv0.phaseValid⟩
       · exact valid_preserved_escapeStarvedProbe cfg _ now s.inFlight true hv0
     | success =>
       dsimp only
@@ -810,27 +826,31 @@ theorem valid_preserved_onComplete (cfg : Config) (s : State) (now : Nat) (out :
         { s with
             inFlight := s.inFlight - 1
             completes := s.completes + 1
+            pending := if isCohort then s.pending - 1 else s.pending
             phase := match s.phase with
               | .probe dir bl b _ => if s.inFlight ≥ s.limit then .probe dir bl b now else s.phase
               | p => p
             ov := { s.ov with consecFresh5xx := 0 } }
-      have hv1 : ValidState cfg s1 := ⟨hv0.limitLo, hv0.limitHi, hv0.conservation, hv0.ceilingValid, hv0.phaseValid⟩
+      have hv1 : ValidState cfg s1 := ⟨hv0.limitLo, hv0.limitHi, hv0.conservation, hv0.pendingBound, hv0.ceilingValid, hv0.phaseValid⟩
       split
       · exact valid_preserved_escapeStarvedProbe cfg s1 now s.inFlight true hv1
       · split
         · exact hv1
-        · exact valid_preserved_evaluateEpoch cfg s1 now ev hv1
+        · have he := valid_preserved_evaluateEpoch cfg s1 now ev hv1
+          cases isCohort
+          · exact valid_preserved_escapeStarvedProbe cfg _ now s.inFlight true he
+          · exact he
 
 /-- Combined inductive invariant: EVERY public event (`start`, `cancel`, `complete`, `notePause`,
-`noteInputBound`) preserves `ValidState` (limit bounds, exclusive ceiling, phase validity, and
+`noteInputBound`) preserves `ValidState` (limit bounds, exclusive ceiling, `pending ≤ dispatched`, phase validity, and
 attempt conservation `starts = completes + cancels + inFlight`). -/
 theorem valid_state_preserved_by_step (cfg : Config) (s : State) (e : Event)
     (hv : ValidState cfg s) : ValidState cfg (step cfg s e) := by
   cases e with
   | start now atFull => exact valid_preserved_onStart cfg s now atFull hv
   | cancel now isCohort => exact valid_preserved_onCancel cfg s now isCohort hv
-  | complete now out ra jitter isRetry ev =>
-    exact valid_preserved_onComplete cfg s now out ra jitter isRetry ev hv
+  | complete now out ra jitter isRetry isCohort ev =>
+    exact valid_preserved_onComplete cfg s now out ra jitter isRetry isCohort ev hv
   | notePause now => exact valid_preserved_notePause cfg s now hv
   | noteInputBound now => exact valid_preserved_noteInputBound cfg s now hv
 
@@ -876,8 +896,8 @@ theorem note_pause_monotone_and_clears (cfg : Config) (s : State) (now : Nat)
 
 /-- Unconditional (all phases, including probes!): retried `serverError` completions NEVER
 increment `consecFresh5xx` and NEVER set a ceiling or pause. -/
-theorem fresh_error_cut_only_unconditional (cfg : Config) (s : State) (now ra jitter : Nat) :
-    (onComplete cfg s now .serverError ra jitter true .notReady).ov = s.ov := by
+theorem fresh_error_cut_only_unconditional (cfg : Config) (s : State) (now ra jitter : Nat) (isCohort : Bool) :
+    (onComplete cfg s now .serverError ra jitter true isCohort .notReady).ov = s.ov := by
   unfold onComplete
   split
   · rfl
@@ -888,12 +908,7 @@ theorem fresh_error_cut_only_unconditional (cfg : Config) (s : State) (now ra ji
     | probe dir bl b openedAt =>
       by_cases hge : s.inFlight ≥ s.limit
       · simp [hge]
-      · simp only [hge, ↓reduceIte]
-        split
-        · rfl
-        · split
-          · simp [enterSteady]
-          · rfl
+      · cases isCohort <;> simp [hge] <;> split <;> first | rfl | split <;> rfl
 
 /-- Unconditional 429 drain-pause invariant: on BOTH the cut branch AND the coalesced early-return
 branch, `backoffUntil` ALWAYS covers `drainPauseUntil`, closing the 5xx->429 double-cut window. -/
@@ -935,13 +950,13 @@ theorem coalesced_overload_preserves_state (cfg : Config) (s : State) (now rawRa
 /-- End-to-end draining `probe_down` safety stated directly on `onComplete`: when a completion
 arrives while `s.inFlight ≥ s.limit` (including the exact boundary `s.inFlight = s.limit` that
 frees the first slot!), `onComplete` NEVER falsely aborts the active probe back to `steady`. -/
-theorem draining_probe_never_falsely_aborts_onComplete (cfg : Config) (s : State) (now : Nat)
+theorem draining_probe_never_falsely_aborts_onComplete (cfg : Config) (s : State) (now : Nat) (isCohort : Bool)
     (dir : Direction) (bl : Nat) (b : Baseline) (openedAt : Nat)
     (hPhase : s.phase = .probe dir bl b openedAt)
     (hDraining : s.inFlight ≥ s.limit)
     (hPos : s.limit ≥ 1) :
-    (onComplete cfg s now .success 0 0 false .notReady).phase = .probe dir bl b now ∧
-      (onComplete cfg s now .success 0 0 false .notReady).limit = s.limit := by
+    (onComplete cfg s now .success 0 0 false isCohort .notReady).phase = .probe dir bl b now ∧
+      (onComplete cfg s now .success 0 0 false isCohort .notReady).limit = s.limit := by
   unfold onComplete
   have hne : s.inFlight ≠ 0 := by omega
   simp only [hne, ↓reduceIte, hPhase, hDraining, escapeStarvedProbe, evaluateEpoch]
@@ -949,15 +964,15 @@ theorem draining_probe_never_falsely_aborts_onComplete (cfg : Config) (s : State
   · exact ⟨rfl, rfl⟩
   · split
     · exact ⟨rfl, rfl⟩
-    · exact ⟨rfl, rfl⟩
+    · cases isCohort <;> exact ⟨rfl, rfl⟩
 
-/-- Starved-probe escape: once strictly below limit (`inFlight < limit`) with zero cohort
+/-- Starved-probe escape: once strictly below limit (`inFlight < limit`) with zero outstanding cohort
 dispatches for `≥ starveProbeS`, `escapeStarvedProbe` exits cleanly back to `steady(baseLimit)`. -/
 theorem starved_probe_escapes_cleanly (cfg : Config) (s : State) (now : Nat)
     (dir : Direction) (bl : Nat) (b : Baseline) (openedAt : Nat)
     (hPhase : s.phase = .probe dir bl b openedAt)
     (hBelow : s.inFlight < s.limit)
-    (hZero : s.dispatched = 0)
+    (hZero : s.pending = 0)
     (hElapsed : now ≥ openedAt + cfg.starveProbeS) :
     (escapeStarvedProbe cfg s now s.inFlight true).phase =
       .steady (clampLimit cfg bl) (some b) dir 0 := by

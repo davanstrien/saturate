@@ -32,7 +32,7 @@ _VALID_METRICS = frozenset(("weighted_tokens", "rows"))
 GAIN_BAR = 1.08       # require +8% goodput to justify higher concurrency
 DROP_FLOOR = 0.94     # walk down while keeping >=94% of baseline goodput
 UTIL_MIN = 0.70       # below 70% occupancy = client/app-limited, discard window
-MIN_WINDOW_S = 1.0    # minimum active busy time per evaluation
+MIN_WINDOW_S = 1.0    # minimum busy time unless startup has turned over a full window
 MAX_SAMPLES = 16      # cap cohort samples so high limits still react in <=1 wave
 CEIL_HOLD_S = 15.0    # ceiling memory hold after 429 / capacity-5xx
 PAUSE_S = 2.0         # default drain pause on bare 429 / backoff cooldown
@@ -264,6 +264,7 @@ class _EpochWindow:
 
     epoch: int = 0
     dispatched: int = 0
+    pending: int = 0
     had_old_inflight: bool = False
     busy_s: float = 0.0
     area: float = 0.0
@@ -276,6 +277,7 @@ class _EpochWindow:
     def reset(self, *, in_flight: int) -> None:
         self.epoch += 1
         self.dispatched = 0
+        self.pending = 0
         self.had_old_inflight = in_flight > 0
         self.busy_s = 0.0
         self.area = 0.0
@@ -496,6 +498,7 @@ class EventAuto:
         assert math.isfinite(w.area) and w.area >= 0.0
         assert math.isfinite(w.work_tok) and w.work_tok >= 0.0
         assert math.isfinite(w.work_lat) and w.work_lat >= 0.0
+        assert 0 <= w.pending <= w.dispatched
         assert w.work_n <= w.cohort_ok <= w.all_ok
         ov = self._ov
         assert not math.isnan(ov.drain_pause_until) and not (
@@ -640,20 +643,23 @@ class EventAuto:
 
     # ------------------------------------------------------------------ public event interface
 
+    def _startup_ramp(self) -> bool:
+        return isinstance(self._phase, _Ramp) and self._phase.startup
+
     def on_start(self, now: float) -> int:
         """Record wire dispatch; returns cohort epoch (or -1 for post-startup fill / over-limit trial)."""
         now = self._advance(now)
         if self._in_flight == 0:
             self._win.had_old_inflight = False
-        startup_ramp = isinstance(self._phase, _Ramp) and self._phase.startup
         # Require `in_flight < limit` so an over-limit half-open breaker trial never poisons `dispatched`.
         at_full = (self._in_flight < self._limit) and (
-            startup_ramp or (not self._win.had_old_inflight) or (self._in_flight == self._limit - 1)
+            self._startup_ramp() or (not self._win.had_old_inflight) or (self._in_flight == self._limit - 1)
         )
         self._in_flight += 1
         self._ov.consume_pace_on_start(now, self._limit)
         if at_full:
             self._win.dispatched += 1
+            self._win.pending += 1
             return self._win.epoch
         return -1
 
@@ -670,12 +676,13 @@ class EventAuto:
         # was cancelled can still escape starvation cleanly.
         if epoch == self._win.epoch and self._win.dispatched > 0:
             self._win.dispatched -= 1
+            self._win.pending = max(0, self._win.pending - 1)
 
     def note_input_bound(self, now: float) -> int:
         """Invalidate client/source/sink-starved evidence; escape starved probes cleanly."""
         now = self._advance(now)
         if self._maybe_escape_starved_probe(
-            now, in_flight_ref=self._in_flight, require_zero_dispatched=False
+            now, in_flight_ref=self._in_flight, require_zero_pending=False
         ):
             return self._limit
         self._win.reset(in_flight=self._in_flight)
@@ -758,6 +765,9 @@ class EventAuto:
         if isinstance(self._phase, _Probe) and in_flight_before >= self._limit:
             self._phase.opened_at = now
 
+        is_cohort = ev.epoch == self._win.epoch
+        if is_cohort:
+            self._win.pending = max(0, self._win.pending - 1)
         if ev.outcome == "client_error":
             self._maybe_escape_starved_probe(now, in_flight_ref=in_flight_before)
             return self._limit
@@ -781,12 +791,14 @@ class EventAuto:
             return self._limit
 
         self._win.record_success(
-            is_cohort=(ev.epoch == self._win.epoch),
+            is_cohort=is_cohort,
             latency_s=ev.latency_s,
             prompt_tokens=ev.prompt_tokens,
             completion_tokens=ev.completion_tokens,
         )
         self._maybe_evaluate(now)
+        if not is_cohort:
+            self._maybe_escape_starved_probe(now, in_flight_ref=in_flight_before)
         return self._limit
 
     # ------------------------------------------------------------------ internals
@@ -853,7 +865,7 @@ class EventAuto:
         now: float,
         *,
         in_flight_ref: int,
-        require_zero_dispatched: bool = True,
+        require_zero_pending: bool = True,
     ) -> bool:
         if not isinstance(self._phase, _Probe):
             return False
@@ -862,7 +874,8 @@ class EventAuto:
         if in_flight_ref >= self._limit:
             self._phase.opened_at = now
             return False
-        if require_zero_dispatched and self._win.dispatched > 0:
+        # Completed failures and partial samples are not outstanding probe evidence.
+        if require_zero_pending and self._win.pending > 0:
             return False
         if now - self._phase.opened_at >= STARVE_PROBE_S:
             old_limit = self._limit
@@ -944,11 +957,12 @@ class EventAuto:
         return _up(self._limit, 2.0 if eff >= 0.45 else 1.35, cap)
 
     def _maybe_evaluate(self, now: float) -> None:
+        startup_turnover = self._startup_ramp() and self._win.all_ok >= self._limit
         needed = max(1, min(self._limit, max(4, self._limit // 2), MAX_SAMPLES))
         if (
             self._win.cohort_ok < needed
-            or not math.isfinite(self._win.busy_s)
-            or self._win.busy_s < MIN_WINDOW_S
+            or not (math.isfinite(self._win.busy_s) and self._win.busy_s > 0.0)
+            or (self._win.busy_s < MIN_WINDOW_S and not startup_turnover)
         ):
             return
         reading = self._win.reading()

@@ -518,6 +518,11 @@ class EventAuto:
     def _maybe_escape_starved_probe(self, now: float, *, require_zero_dispatched: bool = True) -> bool:
         if self._phase not in ("probe_up", "probe_down") or self._base is None:
             return False
+        # An over-subscribed draining probe_down (in_flight >= limit) is NOT starved: do not start
+        # the starvation clock until concurrency actually drops below limit!
+        if self._in_flight >= self._limit:
+            self._probe_opened = now
+            return False
         if require_zero_dispatched and self._epoch_dispatched > 0:
             return False
         opened = (

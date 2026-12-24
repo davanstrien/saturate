@@ -251,8 +251,8 @@ def test_telemetry_jsonl_parses_cleanly_with_pyarrow_strict_schema(tmp_path, mon
     a real multi-phase EventAuto run (ramp -> 429 cut -> pause -> recovery -> quiet ticks ->
     final partial tail tick) must serialize strict RFC-8259 JSON (no NaN/Infinity) and load
     cleanly through `pyarrow.json.read_json()` with uniform types across all rows."""
-    import pyarrow as pa
-    import pyarrow.json as paj
+    pa = pytest.importorskip("pyarrow")
+    paj = pytest.importorskip("pyarrow.json")
     from stub_server import StubServer
 
     from saturate import EventAuto, JsonlSink, pump

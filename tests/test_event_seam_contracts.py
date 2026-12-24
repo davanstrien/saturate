@@ -23,7 +23,6 @@ import random
 from pathlib import Path
 from typing import Any
 
-import pyarrow.json as paj
 import pytest
 from des_sim import ServerSpec, TraceItem, run_trace
 from hypothesis import given, settings, target
@@ -282,7 +281,8 @@ def test_seam_b_telemetry_conservation_invariants(
     assert len(all_decs) == stats.decisions_total
     # Conservation Law 5: non-null latencies even on short <1 tick runs
     assert stats.latency_p50_s is not None and stats.latency_p90_s is not None
-    # Conservation Law 6: strict PyArrow columnar JSONL parseability
+    # Conservation Law 6: strict PyArrow columnar JSONL parseability (when pyarrow installed)
+    paj = pytest.importorskip("pyarrow.json")
     tbl = paj.read_json(str(tfile))
     assert tbl.num_rows == len(ticks)
 

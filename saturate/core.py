@@ -745,10 +745,16 @@ class AdaptiveLimiter:
                     "controller loop also failed (primary exception wins)"
                 )  # never mask the body's exception
                 return
-            # On clean exit, emit one observation-only partial tick so <2s runs and final tails
-            # retain decisions, cuts, paused_s, and latencies without triggering another policy step.
-            if (not exc or exc[0] is None) and self._has_unflushed_tail():
-                await self._tick(observe_only=True)
+            # On clean exit, flush tail telemetry: for EventController emit an observation-only
+            # partial tick (retaining <2s decisions, cuts, paused_s, and latencies without another
+            # policy step); for legacy tick controllers flush tail latencies only so tick-count
+            # and per-tick reason contracts remain unchanged.
+            if not exc or exc[0] is None:
+                if self._is_event and self._has_unflushed_tail():
+                    await self._tick(observe_only=True)
+                elif self._counts.latencies:
+                    self._latencies.extend(self._counts.latencies)
+                    self._counts.latencies.clear()
             if (
                 self._is_event
                 and not self._track_active

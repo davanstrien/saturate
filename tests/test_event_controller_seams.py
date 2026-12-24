@@ -20,6 +20,8 @@ Covers every seam bug caught during adversarial review:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import logging
 import threading
 import time
 from collections import deque
@@ -33,6 +35,7 @@ from saturate import (
     AdaptiveClient,
     AdaptiveLimiter,
     Attempt,
+    AttemptEvent,
     EventAuto,
     FatalTransportError,
     Request,
@@ -158,7 +161,7 @@ def test_p0_2_breaker_open_wakes_wire_pause_waiter_immediately():
 
     class LongPauseCtrl(EventAuto):
         def force_pause(self, secs: float) -> None:
-            self._paused_until = time.monotonic() + secs
+            self._overload_pause_until = time.monotonic() + secs
 
     async def _run() -> None:
         ctrl = LongPauseCtrl(min_limit=1, max_limit=8, initial=4, seed=3)
@@ -182,6 +185,7 @@ def test_p0_2_breaker_open_wakes_wire_pause_waiter_immediately():
                             remaining=5.0,
                             breaker=client.breaker,
                             is_trial=False,
+                            slot_epoch=client.breaker.opens,
                         )
                         return "acquired"
                     except Exception as exc:
@@ -240,20 +244,9 @@ def test_p0_3_direct_limiter_slot_complete_exact_pairing_out_of_order():
             self.in_flight -= 1
             events.append(("cancel", epoch, None))
 
-        def on_complete(
-            self,
-            now: float,
-            epoch: int,
-            latency_s: float,
-            outcome: EventOutcome = "success",
-            *,
-            prompt_tokens: int | None = None,
-            completion_tokens: int | None = None,
-            retry_after_s: float | None = None,
-            is_retry: bool = False,
-        ) -> int:
+        def on_complete(self, event: AttemptEvent) -> int:
             self.in_flight -= 1
-            events.append(("complete", epoch, outcome))
+            events.append(("complete", int(event.epoch), event.outcome))  # type: ignore[arg-type]
             return self._limit
 
         def note_pause(self, now: float) -> int:
@@ -321,18 +314,7 @@ def test_p0_3_faulty_custom_controller_aborts_fatally_with_zero_leaks(fault_hook
             if fault_hook == "on_cancel":
                 raise RuntimeError("boom cancel")
 
-        def on_complete(
-            self,
-            now: float,
-            epoch: int,
-            latency_s: float,
-            outcome: EventOutcome = "success",
-            *,
-            prompt_tokens: int | None = None,
-            completion_tokens: int | None = None,
-            retry_after_s: float | None = None,
-            is_retry: bool = False,
-        ) -> Any:
+        def on_complete(self, event: AttemptEvent) -> Any:
             if fault_hook == "on_complete":
                 raise ValueError("boom complete")
             if fault_hook == "bad_limit_zero":
@@ -501,15 +483,17 @@ def test_p1_6_synchronous_breaker_note_pause_and_stale_503_retirement():
 
             def on_complete(
                 self,
-                now: float,
-                epoch: int,
-                latency_s: float,
+                now_or_event: float | AttemptEvent,
+                epoch: object = -1,
+                latency_s: float = 0.0,
                 outcome: EventOutcome = "success",
                 **kw: Any,
             ) -> int:
-                if recovered and outcome == "server_error":
-                    server_errors_after_recovery.append(epoch)
-                return super().on_complete(now, epoch, latency_s, outcome, **kw)
+                ev_out = now_or_event.outcome if isinstance(now_or_event, AttemptEvent) else outcome
+                ev_ep = now_or_event.epoch if isinstance(now_or_event, AttemptEvent) else epoch
+                if recovered and ev_out == "server_error":
+                    server_errors_after_recovery.append(int(ev_ep))  # type: ignore[arg-type]
+                return super().on_complete(now_or_event, epoch, latency_s, outcome, **kw)  # type: ignore[call-overload]
 
         ctrl = SpyEventAuto(min_limit=1, max_limit=16, initial=8, seed=4)
         stale_hold = asyncio.Event()
@@ -764,5 +748,82 @@ def test_local_http_quota_and_fault_proxy_e2e():
             assert client.limiter._wire_events._live_wire == 0
         finally:
             await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_dataclass_and_slots_custom_controllers_push_signal_and_short_run_tail(caplog):
+    """Covers converged 3-family P1s: unhashable @dataclass & __slots__ custom controllers
+    work cleanly, push_signal invokes optional on_signal(), short <2s runs flush tail telemetry,
+    and direct observe() without slot.complete() logs a clear migration warning."""
+
+    @dataclasses.dataclass
+    class DataclassCtrl:
+        limit: int = 4
+        paused_until: float = float("-inf")
+        last_reason: str = "hold"
+        signals_seen: list[dict[str, float]] = dataclasses.field(default_factory=list)
+
+        def reset(self) -> None:
+            self.limit = 4
+
+        def on_start(self, now: float) -> object:
+            return object()
+
+        def on_cancel(self, now: float, epoch: object) -> None:
+            pass
+
+        def on_complete(self, event: AttemptEvent) -> int:
+            return self.limit
+
+        def on_signal(self, now: float, signals: dict[str, float]) -> int | None:
+            self.signals_seen.append(dict(signals))
+            if signals.get("kv_cache_usage", 0.0) > 0.9:
+                self.limit = 2
+                self.last_reason = "cut:signal"
+                return 2
+            return None
+
+    class SlotsCtrl:
+        __slots__ = ("limit", "paused_until")
+
+        def __init__(self) -> None:
+            self.limit = 3
+            self.paused_until = float("-inf")
+
+        def reset(self) -> None:
+            self.limit = 3
+
+        def on_start(self, now: float) -> object:
+            return 1
+
+        def on_cancel(self, now: float, epoch: object) -> None:
+            pass
+
+        def on_complete(self, event: AttemptEvent) -> int:
+            return self.limit
+
+    async def _run() -> None:
+        dc = DataclassCtrl()
+        async with AdaptiveLimiter(window=dc) as lim:
+            assert lim.push_signal({"kv_cache_usage": 0.95}) == 2
+            assert lim.limit == 2
+            async with lim.slot() as slot:
+                slot.complete(Attempt(ok=True, latency_s=0.05, completion_tokens=10))
+        # Short <2s run MUST have flushed an observation-only tail tick!
+        assert len(lim.ticks) == 1
+        assert lim.ticks[0]["ok"] == 1
+        assert lim.ticks[0]["latency_s"] == 0.05
+        assert lim.ticks[0]["reason"] == "cut:signal"
+        assert dc.signals_seen == [{"kv_cache_usage": 0.95}]
+
+        # __slots__ without __weakref__ works cleanly AND warns if observe() used without slot.complete()
+        sc = SlotsCtrl()
+        with caplog.at_level(logging.WARNING, logger="saturate.core"):
+            async with AdaptiveLimiter(window=sc) as lim2:
+                async with lim2.slot():
+                    pass
+                lim2.observe(Attempt(ok=True, latency_s=0.02))
+        assert any("slot.complete" in r.message for r in caplog.records)
 
     asyncio.run(_run())

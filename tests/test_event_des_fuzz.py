@@ -42,7 +42,7 @@ from hypothesis.stateful import (
 
 import saturate.core as core_mod
 import saturate.transport as transport_mod
-from saturate.controller_v2 import EventAuto, EventOutcome
+from saturate.controller_v2 import AttemptEvent, EventAuto, EventOutcome
 from saturate.core import AdaptiveClient
 from saturate.http import Timeouts
 from saturate.transport import FatalTransportError, Request
@@ -86,16 +86,16 @@ class LedgerEventAuto(EventAuto):
         assert math.isfinite(self._work_lat) and self._work_lat >= 0.0
         if self._base is not None:
             assert math.isfinite(self._base[0]) and self._base[0] > 0.0
-        assert not math.isnan(self._paused_until)
-        assert not (math.isinf(self._paused_until) and self._paused_until > 0.0)
+        assert not math.isnan(self.paused_until)
+        assert not (math.isinf(self.paused_until) and self.paused_until > 0.0)
 
     def on_start(self, now: float) -> int:
         if self._check_admission and (self._breaker_ref is None or not self._breaker_ref.is_open):
             assert self.live_starts < self._limit, (
                 f"wire dispatch bypassed shrunk limit: live={self.live_starts} >= limit={self._limit}"
             )
-            assert now + 1e-6 >= self._paused_until, (
-                f"wire dispatch bypassed paused_until: now={now} < paused_until={self._paused_until}"
+            assert now + 1e-6 >= self.paused_until, (
+                f"wire dispatch bypassed paused_until: now={now} < paused_until={self.paused_until}"
             )
         ep = super().on_start(now)
         self.live_starts += 1
@@ -112,9 +112,9 @@ class LedgerEventAuto(EventAuto):
 
     def on_complete(
         self,
-        now: float,
-        epoch: int,
-        latency_s: float,
+        now_or_event: float | AttemptEvent,
+        epoch: object = -1,
+        latency_s: float = 0.0,
         outcome: EventOutcome = "success",
         *,
         prompt_tokens: int | None = None,
@@ -125,16 +125,19 @@ class LedgerEventAuto(EventAuto):
         assert self.live_starts > 0, "complete without live start"
         self.live_starts -= 1
         self.total_completes += 1
-        lim = super().on_complete(
-            now,
-            epoch,
-            latency_s,
-            outcome,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            retry_after_s=retry_after_s,
-            is_retry=is_retry,
-        )
+        if isinstance(now_or_event, AttemptEvent):
+            lim = super().on_complete(now_or_event)
+        else:
+            lim = super().on_complete(
+                now_or_event,
+                epoch,
+                latency_s,
+                outcome,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                retry_after_s=retry_after_s,
+                is_retry=is_retry,
+            )
         self._assert_invariants()
         return lim
 

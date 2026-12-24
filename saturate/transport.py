@@ -334,6 +334,7 @@ class Breaker:
         self._probe_lock = asyncio.Lock()
         self._probe_waiters = 0  # resendable tasks currently queued on _probe_lock
         self._state_ev = asyncio.Event()  # replaced & set on trip / close / die / trial release
+        self._state_listeners: list[Callable[[], None]] = []
 
     @property
     def is_open(self) -> bool:
@@ -343,6 +344,8 @@ class Breaker:
         old = self._state_ev
         self._state_ev = asyncio.Event()
         old.set()
+        for cb in self._state_listeners:
+            cb()
 
     def _die(self) -> None:
         if self.dead:
@@ -655,11 +658,12 @@ class _WireEvents(Protocol):
         remaining: float,
         breaker: Breaker,
         is_trial: bool,
-    ) -> tuple[int, float]: ...
+        slot_epoch: int,
+    ) -> tuple[object, float]: ...
 
     def complete(
         self,
-        epoch: int,
+        epoch: object,
         latency_s: float,
         outcome: Literal["success", "rate_limited", "server_error", "client_error"],
         *,
@@ -669,9 +673,9 @@ class _WireEvents(Protocol):
         is_retry: bool = False,
     ) -> None: ...
 
-    def cancel(self, epoch: int) -> None: ...
+    def cancel(self, epoch: object) -> None: ...
 
-    def on_breaker_open(self) -> None: ...
+    def on_breaker_open(self, opens_epoch: int) -> None: ...
 
 
 async def call_endpoint(
@@ -741,16 +745,23 @@ async def call_endpoint(
                 slot.trial_timeout_s()
 
             attempt_is_retry = sent_once
-            wire_epoch: int | None = None
+            wire_epoch: object = None
+            has_wire_epoch = False
             if wire_events is not None:
+                w_t0 = time.monotonic()
                 try:
                     wire_epoch, waited_s = await wire_events.acquire_wire(
                         is_retry=attempt_is_retry,
                         remaining=remaining,
                         breaker=breaker,
                         is_trial=slot.is_trial,
+                        slot_epoch=slot.epoch,
                     )
+                    has_wire_epoch = True
                 except _Reacquire:
+                    # Charge elapsed closed-circuit wait before outage interrupted acquisition.
+                    if attempt_is_retry and math.isfinite(remaining):
+                        remaining -= max(0.0, time.monotonic() - w_t0)
                     continue
                 except _BudgetExpired:
                     return fail_out()
@@ -760,12 +771,12 @@ async def call_endpoint(
                     try:
                         breaker.check_alive()
                     except BaseException:
+                        has_wire_epoch = False
                         wire_events.cancel(wire_epoch)
-                        wire_epoch = None
                         raise
                     if breaker.is_open or slot.epoch != breaker.opens:
+                        has_wire_epoch = False
                         wire_events.cancel(wire_epoch)
-                        wire_epoch = None
                         continue
 
             local_trial_cap = False
@@ -843,11 +854,10 @@ async def call_endpoint(
                         )
                     )
                     stale = (not slot.is_trial) and (slot.epoch != breaker.opens)
-                    if wire_events is not None and wire_epoch is not None and not stale:
-                        ep = wire_epoch
-                        wire_epoch = None
+                    if wire_events is not None and has_wire_epoch and not stale:
+                        has_wire_epoch = False
                         wire_events.complete(
-                            ep,
+                            wire_epoch,
                             elapsed,
                             "success",
                             prompt_tokens=prompt_tok if reported else None,
@@ -889,27 +899,26 @@ async def call_endpoint(
                 elif slot.is_trial:
                     slot.succeeded()  # non-breaker 3xx/4xx/501/505 proves server alive -> close circuit
 
-                if wire_events is not None and wire_epoch is not None:
+                if wire_events is not None and has_wire_epoch:
                     stale = (not slot.is_trial) and (slot.epoch != breaker.opens)
+                    failed_trial = slot.is_trial and result.breaker_fail
                     if breaker_tripped:
-                        ep = wire_epoch
-                        wire_epoch = None
-                        wire_events.cancel(ep)
-                        wire_events.on_breaker_open()
-                    elif not stale and not (bad_ra_trial is not None or rogue_ra):
-                        ep = wire_epoch
-                        wire_epoch = None
+                        has_wire_epoch = False
+                        wire_events.cancel(wire_epoch)
+                        wire_events.on_breaker_open(breaker.opens)
+                    elif not stale and not failed_trial and not (bad_ra_trial is not None or rogue_ra):
+                        has_wire_epoch = False
                         wire_events.complete(
-                            ep,
+                            wire_epoch,
                             elapsed,
                             fail_outcome,
                             retry_after_s=result.retry_after,
                             is_retry=attempt_is_retry,
                         )
             finally:
-                if wire_events is not None and wire_epoch is not None:
+                if wire_events is not None and has_wire_epoch:
+                    has_wire_epoch = False
                     wire_events.cancel(wire_epoch)
-                    wire_epoch = None
 
             if result.breaker_fail and slot.is_trial:
                 if not can_retry_req:

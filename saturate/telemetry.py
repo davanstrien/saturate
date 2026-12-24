@@ -24,7 +24,7 @@ class Tick(TypedDict):
     tok_s: float | None
     prompt_tok_s: float | None
     completion_tok_s: float | None
-    throughput_metric: str
+    controller_metric: str
     reason: str
     phase: str | None
     ceiling: int | None
@@ -33,6 +33,7 @@ class Tick(TypedDict):
     errors_5xx: int
     latency_s: float | None
     latency_p90_s: float | None
+    oldest_active_s: float | None
     bound_by: str | None
     source_s: float
     source_n: int
@@ -74,9 +75,10 @@ def tick_record(
     breaker_open: bool = False,
     source_n: int = 0,
     latency_p90_s: float | None = None,
+    oldest_active_s: float | None = None,
     prompt_tok_s: float | None = None,
     completion_tok_s: float | None = None,
-    throughput_metric: str = "rows",
+    controller_metric: str = "rows",
     phase: str | None = None,
     ceiling: int | None = None,
     paused_s: float = 0.0,
@@ -85,7 +87,7 @@ def tick_record(
     decisions: list[dict[str, Any]] | None = None,
 ) -> Tick:
     return {
-        "t": round(t, 1),
+        "t": round(t, 2),
         "dt_s": round(dt_s, 3),
         "limit": limit,
         "next_limit": limit if next_limit is None else next_limit,
@@ -99,7 +101,7 @@ def tick_record(
         "tok_s": None if tok_s is None else round(tok_s, 1),
         "prompt_tok_s": None if prompt_tok_s is None else round(prompt_tok_s, 1),
         "completion_tok_s": None if completion_tok_s is None else round(completion_tok_s, 1),
-        "throughput_metric": throughput_metric,
+        "controller_metric": controller_metric,
         "reason": reason,
         "phase": phase,
         "ceiling": ceiling,
@@ -108,6 +110,7 @@ def tick_record(
         "errors_5xx": errors_5xx,
         "latency_s": None if latency_s is None else round(latency_s, 3),
         "latency_p90_s": None if latency_p90_s is None else round(latency_p90_s, 3),
+        "oldest_active_s": None if oldest_active_s is None else round(oldest_active_s, 3),
         "bound_by": bound_by,
         "source_s": round(source_s, 3),
         "source_n": source_n,
@@ -121,7 +124,19 @@ def tick_record(
 
 
 def cut_reasons(telemetry: Telemetry) -> dict[str, int]:
-    """How many times the window was reduced, by the controller's stated reason (`cut:*`)."""
+    """How many times the window was reduced, by the controller's stated reason (`cut:*`).
+
+    Counts discrete `decisions` when present (so multiple cuts inside one tick or a cut
+    followed by a breaker trip in the same tick are never lost); falls back to headline
+    tick `reason` for legacy tick-driven controllers."""
+    dec_cuts = Counter(
+        str(d["reason"])
+        for t in telemetry
+        for d in (t.get("decisions") or ())
+        if str(d.get("reason", "")).startswith("cut:")
+    )
+    if dec_cuts or any(t.get("decisions") for t in telemetry):
+        return dict(dec_cuts)
     return dict(Counter(t["reason"] for t in telemetry if str(t.get("reason", "")).startswith("cut:")))
 
 

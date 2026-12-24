@@ -36,7 +36,7 @@ from saturate._protocol import (
 from saturate._protocol import RowRejected, Shard, Sink, SinkHooks, sink_hooks
 from saturate._store import read_errors, read_output
 from saturate.controller import Auto, Fixed, Obs
-from saturate.controller_v2 import EventAuto, EventController
+from saturate.controller_v2 import AttemptEvent, EventAuto, EventController
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.file_sink import FileSink
@@ -101,6 +101,7 @@ __all__ = [
     "Stats",
     "RowsLostError",
     "Fixed",
+    "AttemptEvent",
     "Auto",
     "EventAuto",
     "EventController",

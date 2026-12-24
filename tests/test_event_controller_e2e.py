@@ -52,7 +52,7 @@ CONTRACT_TICK_KEYS = {
     "tok_s",
     "prompt_tok_s",
     "completion_tok_s",
-    "throughput_metric",
+    "controller_metric",
     "reason",
     "phase",
     "ceiling",
@@ -61,6 +61,7 @@ CONTRACT_TICK_KEYS = {
     "errors_5xx",
     "latency_s",
     "latency_p90_s",
+    "oldest_active_s",
     "bound_by",
     "source_s",
     "source_n",
@@ -259,19 +260,8 @@ def test_custom_event_controller_plugs_into_pump(tmp_path: Path):
         def on_cancel(self, now: float, epoch: int) -> None:
             events.append("cancel")
 
-        def on_complete(
-            self,
-            now: float,
-            epoch: int,
-            latency_s: float,
-            outcome: str = "success",
-            *,
-            prompt_tokens: int | None = None,
-            completion_tokens: int | None = None,
-            retry_after_s: float | None = None,
-            is_retry: bool = False,
-        ) -> int:
-            events.append(f"complete:{outcome}")
+        def on_complete(self, event) -> int:
+            events.append(f"complete:{event.outcome}")
             return self.limit
 
         def note_pause(self, now: float) -> int:

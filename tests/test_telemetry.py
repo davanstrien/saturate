@@ -244,3 +244,71 @@ def test_pump_awaits_in_flight_telemetry_writer_on_error(tmp_path, monkeypatch):
     files = list(tmp_path.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))
     assert len(files) == 1
     assert len(files[0].read_text().splitlines()) == 30
+
+
+def test_telemetry_jsonl_parses_cleanly_with_pyarrow_strict_schema(tmp_path, monkeypatch):
+    """CI regression gate for DuckDB / Polars / PyArrow columnar JSONL parsing:
+    a real multi-phase EventAuto run (ramp -> 429 cut -> pause -> recovery -> quiet ticks ->
+    final partial tail tick) must serialize strict RFC-8259 JSON (no NaN/Infinity) and load
+    cleanly through `pyarrow.json.read_json()` with uniform types across all rows."""
+    import pyarrow as pa
+    import pyarrow.json as paj
+    from stub_server import StubServer
+
+    from saturate import EventAuto, JsonlSink, pump
+
+    monkeypatch.setattr("saturate.core.TICK_S", 0.06)
+    monkeypatch.setattr("saturate.controller_v2.PAUSE_S", 0.06)
+    monkeypatch.setattr("saturate.controller_v2.MIN_WINDOW_S", 0.08)
+    monkeypatch.setattr("saturate.transport.BACKOFF_BASE_S", 0.04)
+
+    calls = 0
+
+    def status_for(_body):
+        nonlocal calls
+        calls += 1
+        return 429 if calls in (16, 17) else 200
+
+    out = tmp_path / "arrow_out"
+    stub = StubServer(latency_s=0.015, status_for=status_for)
+    stub.prompt_tokens = 180
+    stub.completion_tokens = 50
+    with stub:
+        stats = pump(
+            [{"id": f"r{i}", "text": f"row {i}"} for i in range(42)],
+            lambda r: {"messages": [{"role": "user", "content": r["text"]}]},
+            lambda _r, b: {"reply": b["choices"][0]["message"]["content"]},
+            stub.endpoint,
+            JsonlSink(out),
+            window=EventAuto(min_limit=1, max_limit=32, initial=4, seed=0),
+            id_key="id",
+            retry_budget_s=15.0,
+        )
+
+    assert stats.rows_processed == 42 and stats.rows_failed == 0
+    (tfile,) = list(out.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))
+    raw_lines = [line for line in tfile.read_text().splitlines() if line.strip()]
+    assert len(raw_lines) >= 2
+    # Strict RFC-8259 check: re-dumping with allow_nan=False guarantees zero NaN/Infinity tokens.
+    for line in raw_lines:
+        obj = json.loads(line)
+        json.dumps(obj, allow_nan=False)
+
+    # PyArrow strict JSONL parser (stricter than DuckDB read_json_auto on schema conflicts!)
+    table = paj.read_json(str(tfile))
+    assert table.num_rows == len(raw_lines)
+    assert pa.types.is_floating(table.schema.field("t").type)
+    assert pa.types.is_integer(table.schema.field("limit").type)
+    assert pa.types.is_list(table.schema.field("decisions").type)
+    dec_field = table.schema.field("decisions").type.value_type
+    assert pa.types.is_struct(dec_field)
+    dec_names = {dec_field[i].name for i in range(dec_field.num_fields)}
+    assert {"old_limit", "new_limit", "from_phase", "phase", "reason", "mean_latency_s"} <= dec_names
+
+    # Stats sidecar also parses strictly with zero NaN/Infinity
+    (sfile,) = list(out.glob("__saturate/completions/stats-*.json"))
+    s_obj = json.loads(sfile.read_text())
+    json.dumps(s_obj, allow_nan=False)
+    assert s_obj["controller"] == "EventAuto(min=1,max=32,initial=4)"
+    assert s_obj["decisions_total"] >= 1
+    assert s_obj["cut_reasons"].get("cut:bp", 0) >= 1

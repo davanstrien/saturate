@@ -98,7 +98,7 @@ def test_constructor_validation_and_can_acquire():
     c3 = EventAuto(min_limit=1, max_limit=8, initial=2, seed=0)
     assert c3.can_acquire(0.0) is True
     assert c3.can_acquire(float("nan")) is False
-    c3._paused_until = 5.0
+    c3._overload_pause_until = 5.0
     assert c3.can_acquire(4.99) is False
     assert c3.can_acquire(5.0) is True
     c3.on_start(5.0)
@@ -159,7 +159,7 @@ def test_ramp_at_cap_enters_steady_immediately():
 def test_steady_probe_up_reenter_ramp_keep_and_revert():
     c = EventAuto(min_limit=1, max_limit=128, initial=16, seed=0)
     # Enter steady at limit=16 with baseline 1000 tok/s
-    c._enter_steady(16, (1000.0, "tokens"), "probe_up", steady_n=0, now=0.0)
+    c._enter_steady(16, (1000.0, "weighted_tokens"), "probe_up", steady_n=0, now=0.0)
     t = 0.0
     # Steady window 1: steady_n 0 -> 1 -> still holds
     t = _eval_at_rate(c, t, tok_per_s=1000.0)
@@ -181,7 +181,7 @@ def test_steady_probe_up_reenter_ramp_keep_and_revert():
     assert c.phase == "ramp" and c.limit > 25 and c.last_reason == "trial:up"
 
     # Case C: probe_up flat -> reverts and flips next_probe to probe_down
-    c._enter_steady(20, (1000.0, "tokens"), "probe_up", steady_n=1, now=t)
+    c._enter_steady(20, (1000.0, "weighted_tokens"), "probe_up", steady_n=1, now=t)
     t = _eval_at_rate(c, t, tok_per_s=1000.0)
     assert c.phase == "probe_up" and c.limit == 25
     t = _eval_at_rate(c, t, tok_per_s=1010.0)
@@ -191,7 +191,7 @@ def test_steady_probe_up_reenter_ramp_keep_and_revert():
 
 def test_probe_down_chains_to_min_limit_and_reverts_when_below_drop_floor():
     c = EventAuto(min_limit=4, max_limit=64, initial=10, seed=0)
-    c._enter_steady(10, (1000.0, "tokens"), "probe_down", steady_n=1, now=0.0)
+    c._enter_steady(10, (1000.0, "weighted_tokens"), "probe_down", steady_n=1, now=0.0)
     t = _eval_at_rate(c, 0.0, tok_per_s=1000.0)
     assert c.phase == "probe_down" and c.limit == 8 and c.last_reason == "trial:down"
 
@@ -205,7 +205,7 @@ def test_probe_down_chains_to_min_limit_and_reverts_when_below_drop_floor():
     assert c._next_probe == "probe_up"
 
     # Walking down onto min_limit emits hold:kept
-    c._enter_steady(5, (1000.0, "tokens"), "probe_down", steady_n=1, now=t)
+    c._enter_steady(5, (1000.0, "weighted_tokens"), "probe_down", steady_n=1, now=t)
     t = _eval_at_rate(c, t, tok_per_s=1000.0)
     assert c.phase == "probe_down" and c.limit == 4
     t = _eval_at_rate(c, t, tok_per_s=970.0)
@@ -222,13 +222,13 @@ def test_steady_boundary_fallthrough_min_eq_max_and_at_min_limit():
 
     # At min_limit with next_probe="probe_down" -> falls through to probe_up!
     c2 = EventAuto(min_limit=4, max_limit=32, initial=4, seed=0)
-    c2._enter_steady(4, (500.0, "tokens"), "probe_down", steady_n=1, now=0.0)
+    c2._enter_steady(4, (500.0, "weighted_tokens"), "probe_down", steady_n=1, now=0.0)
     _eval_at_rate(c2, 0.0, tok_per_s=500.0)
     assert c2.phase == "probe_up" and c2.limit > 4
 
     # At max_limit with next_probe="probe_up" -> falls through to probe_down!
     c3 = EventAuto(min_limit=4, max_limit=8, initial=8, seed=0)
-    c3._enter_steady(8, (500.0, "tokens"), "probe_up", steady_n=1, now=0.0)
+    c3._enter_steady(8, (500.0, "weighted_tokens"), "probe_up", steady_n=1, now=0.0)
     _eval_at_rate(c3, 0.0, tok_per_s=500.0)
     assert c3.phase == "probe_down" and c3.limit < 8
 
@@ -238,7 +238,7 @@ def test_steady_boundary_fallthrough_min_eq_max_and_at_min_limit():
 
 def test_underuse_discard_and_probe_inconclusive():
     c = EventAuto(min_limit=1, max_limit=64, initial=10, seed=0)
-    c._enter_steady(10, (1000.0, "tokens"), "probe_up", steady_n=0, now=0.0)
+    c._enter_steady(10, (1000.0, "weighted_tokens"), "probe_up", steady_n=0, now=0.0)
     # Run at n=4 out of limit=10 (40% < UTIL_MIN=70%)
     t = 0.0
     for _ in range(5):
@@ -249,7 +249,7 @@ def test_underuse_discard_and_probe_inconclusive():
     # Same underuse during probe_up -> reverts as trial:inconclusive
     c._phase = "probe_up"
     c._base_limit = 8
-    c._base = (1000.0, "tokens")
+    c._base = (1000.0, "weighted_tokens")
     c._set_limit(10, t)
     for _ in range(5):
         t = _run_wave(c, t, n=4, lat=0.35, pt=0, ct=100)
@@ -258,13 +258,13 @@ def test_underuse_discard_and_probe_inconclusive():
 
 def test_token_work_weights_prompt_and_metric_switch_resets_baseline():
     c = EventAuto(min_limit=1, max_limit=32, initial=4, seed=0)
-    # Prompt-only embeddings: completion=0, prompt=1000 -> work = 100.0 -> "tokens" metric!
+    # Prompt-only embeddings: completion=0, prompt=1000 -> work = 100.0 -> "weighted_tokens" metric!
     t = 0.0
     for _ in range(4):
         t = _run_wave(c, t, n=4, lat=0.3, pt=1000, ct=0)
     assert c._base is not None
     rate, metric = c._base
-    assert metric == "tokens"
+    assert metric == "weighted_tokens"
     expected = 4 * (PROMPT_WEIGHT * 1000) / 0.3
     assert math.isclose(rate, expected, rel_tol=1e-6)
 
@@ -388,13 +388,13 @@ def test_note_pause_semantics_and_paused_dt_splitting():
     assert c.ceiling == 16  # real 429 ceiling preserved!
 
     # 2. note_pause reverts probe_up down to base_limit, and holds probe_down without raising!
-    c._enter_steady(8, (500.0, "tokens"), "probe_up", now=10.0)
+    c._enter_steady(8, (500.0, "weighted_tokens"), "probe_up", now=10.0)
     c._phase = "probe_up"
     c._set_limit(10, 10.0)
     assert c.note_pause(11.0) == 8
-    assert c._base == (500.0, "tokens")
+    assert c._base == (500.0, "weighted_tokens")
 
-    c._enter_steady(8, (500.0, "tokens"), "probe_down", now=12.0)
+    c._enter_steady(8, (500.0, "weighted_tokens"), "probe_down", now=12.0)
     c._phase = "probe_down"
     c._set_limit(6, 12.0)
     assert c.note_pause(13.0) == 6  # NEVER raises limit during outage!
@@ -403,7 +403,7 @@ def test_note_pause_semantics_and_paused_dt_splitting():
     # 3. _advance splits interval crossing paused_until so paused time is excluded from _busy_s!
     c2 = EventAuto(min_limit=1, max_limit=32, initial=4, seed=0)
     c2.on_start(0.0)
-    c2._paused_until = 5.0
+    c2._overload_pause_until = 5.0
     c2._advance(7.0)  # [0..5] paused, [5..7] active -> busy_s must be 2.0, NOT 7.0!
     assert math.isclose(c2._busy_s, 2.0, rel_tol=1e-9)
     assert math.isclose(c2._area, 2.0, rel_tol=1e-9)
@@ -425,7 +425,7 @@ def test_stray_completion_and_overlimit_drain_and_starve_boundary():
     c2 = EventAuto(min_limit=1, max_limit=32, initial=8, seed=0)
     c2._phase = "probe_up"
     c2._base_limit = 8
-    c2._base = (500.0, "tokens")
+    c2._base = (500.0, "weighted_tokens")
     c2._limit = 10
     c2._epoch_opened = 10.0
     c2._epoch_dispatched = 0
@@ -449,7 +449,7 @@ def test_ramp_429_reverts_to_base_limit_and_reading_guards():
     c2 = EventAuto(min_limit=1, max_limit=32, initial=8, seed=0)
     c2._phase = "probe_up"
     c2._base_limit = 8
-    c2._base = (500.0, "tokens")
+    c2._base = (500.0, "weighted_tokens")
     c2._limit = 10
     c2._epoch_opened = 10.0
     c2._last_t = 10.0
@@ -496,7 +496,7 @@ def test_event_auto_decision_trace_and_paused_s_telemetry():
     assert len(decs) == 1
     d0 = decs[0]
     assert d0["old_limit"] == 4 and d0["new_limit"] == 8 and d0["reason"] == "trial:up"
-    assert d0["phase"] == "ramp" and d0["metric"] == "tokens"
+    assert d0["phase"] == "ramp" and d0["metric"] == "weighted_tokens"
     assert d0["rate"] is not None and d0["rate"] > 0 and d0["cohort_completions"] > 0
     # Second drain is empty
     assert c.drain_decisions() == []
@@ -516,3 +516,34 @@ def test_event_auto_decision_trace_and_paused_s_telemetry():
     c._advance(c.paused_until + 0.5)
     assert math.isclose(c.drain_paused_s(), pause_len, rel_tol=1e-6)
     assert c.drain_paused_s() == 0.0
+
+
+def test_fast_429_during_pacing_still_pauses_and_sustained_input_bound_escapes_probe():
+    """Covers Astra & DeepSeek P1s:
+    1. A fresh 429 arriving while `_pace_until > now` still applies its overload drain pause.
+    2. Repeated 2s `note_input_bound` calls do NOT reset `_probe_opened`, escaping in STARVE_PROBE_S.
+    3. `drain_paused_s(now)` advances time to tick boundaries so paused_s never spikes > dt_s.
+    """
+    c = EventAuto(min_limit=1, max_limit=32, initial=8, seed=0)
+    ep0 = c.on_start(0.0)
+    c.on_complete(0.1, ep0, 0.1, "rate_limited", retry_after_s=1.0)
+    # Advance through pause in two 0.5s ticks -> each drain_paused_s(now) is strictly <= 0.5s!
+    p1 = c.drain_paused_s(0.6)
+    p2 = c.drain_paused_s(1.1)
+    assert 0.49 <= p1 <= 0.51 and 0.49 <= p2 <= 0.51
+    # Wake after backoff expires; on_start arms `_pace_until = t_wake + 1/limit`
+    t_wake = c._backoff_until + 0.5
+    ep1 = c.on_start(t_wake)
+    assert c._pace_until > t_wake
+    # Fast 429 arrives 0.01s later WHILE `_pace_until > now` -> MUST still apply overload pause!
+    c.on_complete(t_wake + 0.01, ep1, 0.01, "rate_limited", retry_after_s=3.0)
+    assert c._overload_pause_until >= t_wake + 3.01
+
+    # Sustained 2s input_bound ticks must NOT reset `_probe_opened`!
+    c2 = EventAuto(min_limit=1, max_limit=32, initial=8, seed=0)
+    c2._enter_steady(8, (500.0, "weighted_tokens"), "probe_up", now=0.0)
+    c2._open_probe("probe_up", 10, "trial:up", 0.0)
+    assert c2.note_input_bound(2.0) == 10 and c2.phase == "probe_up"
+    assert c2.note_input_bound(4.0) == 10 and c2.phase == "probe_up"
+    assert c2.note_input_bound(6.0) == 8 and c2.phase == "steady"
+    assert c2.last_reason == "trial:inconclusive"

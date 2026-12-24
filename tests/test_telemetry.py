@@ -6,10 +6,10 @@ import contextlib
 import json
 
 import pytest
-from stub_server import StubLimiter
+from stub_server import StubLimiter, StubServer
 
 import saturate
-from saturate import ParquetSink
+from saturate import EventAuto, JsonlSink, LeanTick, ParquetSink, Tick, lean_tick, pump
 
 
 async def no_rows():
@@ -116,6 +116,7 @@ def test_pump_writes_telemetry_periodically_and_at_exit(tmp_path, monkeypatch):
             False,
             None,
             None,
+            telemetry="full",
         )
     )
     assert captured["on_tick"] is not None
@@ -171,6 +172,7 @@ def test_pump_periodic_telemetry_failure_is_not_fatal(tmp_path, monkeypatch, cap
             False,
             None,
             None,
+            telemetry="full",
         )
     )
     assert stats.rows_processed == 0 and (tmp_path / "__saturate" / "completions" / "shard-0.done").exists()
@@ -235,6 +237,7 @@ def test_pump_awaits_in_flight_telemetry_writer_on_error(tmp_path, monkeypatch):
                 False,
                 None,
                 None,
+                telemetry="full",
             )
         # checked inside the event loop, before asyncio.run() shuts down its executor
         assert write_started.is_set()
@@ -253,9 +256,6 @@ def test_telemetry_jsonl_parses_cleanly_with_pyarrow_strict_schema(tmp_path, mon
     cleanly through `pyarrow.json.read_json()` with uniform types across all rows."""
     pa = pytest.importorskip("pyarrow")
     paj = pytest.importorskip("pyarrow.json")
-    from stub_server import StubServer
-
-    from saturate import EventAuto, JsonlSink, pump
 
     monkeypatch.setattr("saturate.core.TICK_S", 0.06)
     monkeypatch.setattr("saturate.controller_v2.PAUSE_S", 0.06)
@@ -283,6 +283,7 @@ def test_telemetry_jsonl_parses_cleanly_with_pyarrow_strict_schema(tmp_path, mon
             window=EventAuto(min_limit=1, max_limit=32, initial=4, seed=0),
             id_key="id",
             retry_budget_s=15.0,
+            telemetry="full",
         )
 
     assert stats.rows_processed == 42 and stats.rows_failed == 0
@@ -322,3 +323,128 @@ def test_telemetry_jsonl_parses_cleanly_with_pyarrow_strict_schema(tmp_path, mon
     assert s_obj["errors_429"] >= 2
     assert s_obj["limit_mean"] is not None and s_obj["limit_mean"] >= 1.0
     assert s_obj["latency_p50_s"] <= s_obj["latency_p90_s"] <= s_obj["latency_p99_s"]
+
+
+@pytest.mark.parametrize("mode", [None, "off", "lean", "full"])
+def test_pump_observers_and_stats_are_independent_of_telemetry(tmp_path, monkeypatch, mode):
+    monkeypatch.delenv("SATURATE_TELEMETRY", raising=False)
+    monkeypatch.setattr("saturate.core.TICK_S", 0.01)
+    monkeypatch.setattr(JsonlSink, "telemetry_every_ticks", 1)  # exercise periodic and final writes
+    ticks, attempts = [], []
+    with StubServer(latency_s=0.05, status_for=lambda request: request["status"]) as stub:
+        stats = pump(
+            [{"status": 200}, {"status": 429}],
+            lambda row: row,
+            lambda body: {"ok": True},
+            stub.endpoint,
+            JsonlSink(tmp_path),
+            window=EventAuto(initial=2),
+            retry_budget_s=0,
+            telemetry=mode,
+            on_tick=ticks.append,
+            on_attempt=attempts.append,
+        )
+    assert len(attempts) == 2 and sum(attempt.ok for attempt in attempts) == 1
+    assert ticks and all(set(tick) == set(Tick.__annotations__) for tick in ticks)
+    assert stats.bound_by and stats.limit_mean is not None and stats.inflight_mean is not None
+    assert stats.errors_429 == stats.rows_failed == 1
+    assert stats.cut_reasons == {"cut:bp": 1}
+    assert stats.decisions_total == sum(len(tick["decisions"]) for tick in ticks)
+    assert any(hint.startswith("RETRY-ERRORS:") for hint in stats.hints)
+    assert len(dict(saturate.read_errors(tmp_path))) == 1
+    summary = tmp_path / "__saturate/completions/stats-0.json"
+    assert json.loads(summary.read_text()) == {**json.loads(stats.to_json()), "rank": 0, "world": 1}
+
+    files = list(tmp_path.rglob("telemetry-*.jsonl"))
+    if mode in (None, "off"):
+        assert not files
+        return
+    (trajectory,) = files
+    assert trajectory.read_bytes().endswith(b"\n")
+    records = [json.loads(line) for line in trajectory.read_text().splitlines()]
+    if mode == "full":
+        assert records == ticks
+        return
+    keys = set(
+        """run_id elapsed_s interval_s concurrency_limit in_flight requests_succeeded
+        rows_failed tokens_per_sec latency_p50_s latency_p90_s retries errors_429 errors_5xx
+        errors_4xx errors_timeout paused_s controller_phase bottleneck decisions""".split()
+    )
+    assert keys == set(LeanTick.__annotations__)
+    assert all(set(record) == keys for record in records)
+    assert records == [lean_tick(tick) for tick in ticks]
+    assert records[-1]["concurrency_limit"] == stats.final_limit
+    assert sum(record["requests_succeeded"] for record in records) == 1
+    assert pytest.importorskip("pyarrow.json").read_json(str(trajectory)).num_rows == len(ticks)
+
+
+@pytest.mark.parametrize(
+    "value, expected", [("", "off"), ("off", "off"), (" LeAn ", "lean"), ("full", "full")]
+)
+def test_telemetry_environment_and_override(monkeypatch, value, expected):
+    monkeypatch.setenv("SATURATE_TELEMETRY", value)
+    assert saturate._resolve_telemetry_mode(None) == expected
+    assert saturate._resolve_telemetry_mode("off") == "off"
+
+
+@pytest.mark.parametrize("mode", [None, "", "FULL", "unknown"])
+def test_pump_rejects_unknown_telemetry_before_starting(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("SATURATE_TELEMETRY", "unknown")
+    with pytest.raises(ValueError, match="telemetry.*off.*lean.*full"):
+        pump([], dict, dict, "http://unused", JsonlSink(tmp_path), telemetry=mode)
+    assert not (tmp_path / "__saturate").exists()
+
+
+@pytest.mark.parametrize("mode", ["lean", "full"])
+def test_invalid_decisions_are_dropped_before_stats_and_observers(tmp_path, caplog, mode):
+    class InvalidDecisions(EventAuto):
+        def drain_decisions(self):
+            return [{"reason": "hold", "rate": float("nan")}]
+
+    ticks = []
+
+    def observe_tick(tick):
+        ticks.append(tick)
+        raise RuntimeError("tick exporter unavailable")
+
+    def observe_attempt(attempt):
+        raise RuntimeError("attempt exporter unavailable")
+
+    with StubServer() as stub:
+        stats = pump(
+            [{}],
+            dict,
+            lambda body: {},
+            stub.endpoint,
+            JsonlSink(tmp_path),
+            window=InvalidDecisions(),
+            telemetry=mode,
+            on_tick=observe_tick,
+            on_attempt=observe_attempt,
+        )
+    assert stats.rows_processed == 1 and stats.decisions_total == 0
+    assert ticks and all(tick["decisions"] == [] for tick in ticks)
+    (trajectory,) = tmp_path.rglob("telemetry-*.jsonl")
+    assert all(json.loads(line)["decisions"] == [] for line in trajectory.read_text().splitlines())
+    assert "tick exporter unavailable" in caplog.text and "attempt exporter unavailable" in caplog.text
+
+
+def test_stats_and_telemetry_publish_complete_lines_atomically(tmp_path, monkeypatch):
+    sink = JsonlSink(tmp_path)
+    sink.write_stats((0, 1), '{"rows_processed": 1}')
+    sink.write_telemetry((0, 1), ['{"elapsed_s": 2.0}'])
+    summary = tmp_path / "__saturate/completions/stats-0.json"
+    (trajectory,) = tmp_path.rglob("telemetry-*.jsonl")
+    before = summary.read_bytes(), trajectory.read_bytes()
+    assert all(payload.endswith(b"\n") for payload in before)
+
+    def fail_replace(source, destination):
+        raise OSError("publication interrupted")
+
+    monkeypatch.setattr("os.replace", fail_replace)
+    with pytest.raises(OSError, match="publication interrupted"):
+        sink.write_stats((0, 1), "{}")
+    with pytest.raises(OSError, match="publication interrupted"):
+        sink.write_telemetry((0, 1), ["{}"])
+    assert (summary.read_bytes(), trajectory.read_bytes()) == before
+    assert not list(tmp_path.rglob("*.tmp"))

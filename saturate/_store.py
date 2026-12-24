@@ -747,8 +747,8 @@ class _PartStore:
         payload = json.loads(stats_json)
         payload["rank"], payload["world"] = shard[0], shard[1]
         self.fs.makedirs(f"{self.root}/{COMPLETIONS_DIR}", exist_ok=True)
-        with self.fs.open(f"{self.root}/{COMPLETIONS_DIR}/stats-{shard[0]}.json", "wb") as f:
-            f.write(json.dumps(payload).encode())
+        path = f"{self.root}/{COMPLETIONS_DIR}/stats-{shard[0]}.json"
+        self.write(path, json.dumps(payload).encode() + b"\n", attempts=1)
 
     def write_telemetry(self, shard: Shard, lines: list[str]) -> None:
         """One telemetry file per run and shard; whole-file rewrite on every call."""
@@ -757,8 +757,8 @@ class _PartStore:
             name = f"telemetry-shard{shard[0]}-{int(time.time())}-{uuid.uuid4().hex[:6]}.jsonl"
             self._telemetry_names[shard[0]] = name
             self.fs.makedirs(f"{self.root}/{TELEMETRY_DIR}", exist_ok=True)
-        with self.fs.open(f"{self.root}/{TELEMETRY_DIR}/{name}", "wb") as f:
-            f.write("\n".join(lines).encode())
+        path = f"{self.root}/{TELEMETRY_DIR}/{name}"
+        self.write(path, "\n".join(lines).encode() + b"\n", attempts=1)
 
 
 def _scan_part_ids(

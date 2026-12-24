@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import functools
 import importlib.metadata
 import inspect
@@ -22,7 +23,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Itera
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
 
@@ -56,7 +57,7 @@ from saturate.source import (
 )
 from saturate.sources import Rows, bucket_rows, dataset_rows, parquet_rows
 from saturate.stats import Stats
-from saturate.telemetry import Tick, advise_input, bound_by_counts, cut_reasons
+from saturate.telemetry import LeanTick, Tick, advise_input, bound_by_counts, cut_reasons, lean_tick
 from saturate.transport import (
     Attempt,
     Failure,
@@ -99,6 +100,9 @@ _logs.install()  # [pump] lines on stderr until the caller configures logging
 __all__ = [
     "pump",
     "Stats",
+    "Tick",
+    "LeanTick",
+    "lean_tick",
     "RowsLostError",
     "Fixed",
     "AttemptEvent",
@@ -339,6 +343,17 @@ def _apply_order(
         )
 
 
+_TelemetryMode = Literal["off", "lean", "full"]
+
+
+def _resolve_telemetry_mode(telemetry: str | None) -> _TelemetryMode:
+    if telemetry is None:
+        telemetry = os.environ.get("SATURATE_TELEMETRY", "").strip().lower() or "off"
+    if telemetry not in ("off", "lean", "full"):
+        raise ValueError(f"telemetry (SATURATE_TELEMETRY) must be 'off', 'lean' or 'full', got {telemetry!r}")
+    return cast(_TelemetryMode, telemetry)
+
+
 def pump(
     rows: Iterable[Mapping[str, Any] | tuple[object, Mapping[str, Any]]],
     to_request: Callable[[dict[str, Any]], Request | Mapping[str, Any]],
@@ -362,6 +377,9 @@ def pump(
     proxy: str | bool | None = None,
     order: Callable[[Iterator[tuple[str, dict[str, Any]]]], Iterable[tuple[str, dict[str, Any]]]]
     | None = None,
+    telemetry: _TelemetryMode | None = None,
+    on_tick: Callable[[Tick], None] | None = None,
+    on_attempt: Callable[[Attempt], None] | None = None,
 ) -> Stats:
     """Run rows through the endpoint, write the results and return Stats for this run.
 
@@ -441,6 +459,12 @@ def pump(
         None (default) scales with the window + 2048. Lowering it bounds memory for large
         row payloads (e.g. images, audio, PDFs) and also scales down the reader's read-ahead.
 
+    telemetry: write no trajectory ("off"), compact LeanTick JSONL ("lean"), or full Tick JSONL
+        ("full"). None reads SATURATE_TELEMETRY, defaulting to "off". Stats are always collected.
+    on_tick: synchronous observer of every full Tick, independent of telemetry persistence.
+    on_attempt: synchronous observer of each Attempt, including retry starts. Keep both observers
+        fast: they run on the event loop. Exceptions are logged and do not stop the run.
+
     A setting outside its range (read_timeout=-1, prepare_workers=2.5, ...) raises ValueError
     before the run starts, naming the setting and the range it needs.
 
@@ -489,13 +513,16 @@ def pump(
             proxy,
             select_shard,
             order=order,
+            telemetry=telemetry,
+            on_tick=on_tick,
+            on_attempt=on_attempt,
         )
     )
 
 
 @contextlib.asynccontextmanager
 async def _periodic_telemetry(
-    hooks: SinkHooks, shard: Shard
+    hooks: SinkHooks, shard: Shard, mode: _TelemetryMode, on_tick: Callable[[Tick], None] | None
 ) -> AsyncGenerator[tuple[Callable[[Tick], None], Callable[[], Coroutine[Any, Any, None]]], None]:
     """Collect ticks and rewrite the telemetry file periodically off the event loop;
     on exit (normal or error), await any in-flight periodic write so no writer outlives the run."""
@@ -503,7 +530,7 @@ async def _periodic_telemetry(
     every = hooks.telemetry_every_ticks
     next_at = every
     writer: asyncio.Task | None = None
-    write_lines = hooks.write_telemetry
+    write_lines = hooks.write_telemetry if mode != "off" else None
 
     async def write_telemetry(write: Callable[[Shard, list[str]], None], snapshot: list[str]) -> None:
         try:  # a remote rewrite is a commit (seconds): never on the loop, never overlapping
@@ -511,28 +538,35 @@ async def _periodic_telemetry(
         except Exception as e:
             log.warning(f"telemetry write failed (non-fatal): {e}")
 
-    def on_tick(rec: Tick) -> None:  # periodically the trajectory so far lands on storage, so a
-        nonlocal writer, next_at  # reader sees a partial run, not only a finished one (CONTRACT §6)
-        try:
-            line = json.dumps(rec, allow_nan=False)
-        except (TypeError, ValueError) as exc:
-            log.warning(f"telemetry serialization dropped invalid custom payload (non-fatal): {exc}")
-            safe = dict(rec)
-            safe["decisions"] = []
-            line = json.dumps(safe, allow_nan=False)
-        lines.append(line)
-        if len(lines) >= next_at and write_lines is not None and (writer is None or writer.done()):
-            writer = asyncio.get_running_loop().create_task(write_telemetry(write_lines, lines[:]))
-            # every rewrite re-sends the whole trajectory: stretch the cadence with the run
-            # (a quarter of its length so far) so total bytes stay under ~5x the final file
-            next_at = len(lines) + max(every, len(lines) // 4)
+    def record_tick(tick: Tick) -> None:
+        nonlocal writer, next_at
+        if write_lines is not None:
+            record = lean_tick(tick) if mode == "lean" else tick
+            try:
+                line = json.dumps(record, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                log.warning(f"telemetry serialization dropped invalid custom payload (non-fatal): {exc}")
+                # Both schemas share the decision list with the tick used for Stats.
+                tick["decisions"].clear()
+                line = json.dumps(record, allow_nan=False)
+            lines.append(line)
+            if len(lines) >= next_at and (writer is None or writer.done()):
+                writer = asyncio.get_running_loop().create_task(write_telemetry(write_lines, lines[:]))
+                # Each rewrite sends the whole trajectory: stretch the cadence with the run
+                # to keep total bytes under ~5x the final file.
+                next_at = len(lines) + max(every, len(lines) // 4)
+        if on_tick is not None:
+            try:
+                on_tick(copy.deepcopy(tick))  # observers cannot change the run's Stats
+            except Exception as exc:
+                log.warning(f"on_tick observer failed (non-fatal): {exc}")
 
     async def flush() -> None:
         if lines and write_lines is not None:
             await write_telemetry(write_lines, lines)  # final: the complete trajectory
 
     try:
-        yield on_tick, flush
+        yield record_tick, flush
     finally:
         if writer is not None:
             with anyio.CancelScope(shield=True):
@@ -619,7 +653,14 @@ async def _pump(
     select_shard: bool = False,
     order: Callable[[Iterator[tuple[str, dict[str, Any]]]], Iterable[tuple[str, dict[str, Any]]]]
     | None = None,
+    telemetry: _TelemetryMode | None = None,
+    on_tick: Callable[[Tick], None] | None = None,
+    on_attempt: Callable[[Attempt], None] | None = None,
 ) -> Stats:
+    mode = _resolve_telemetry_mode(telemetry)
+    for name, observer in (("on_tick", on_tick), ("on_attempt", on_attempt)):
+        if observer is not None and not callable(observer):
+            raise ValueError(f"pump() requires {name} to be callable or None, got {observer!r}")
     stats = Stats()
     agent = agent_mode()
     hdrs = {"User-Agent": USER_AGENT + (" (agent)" if agent else ""), **(extra_headers or {})}
@@ -666,13 +707,14 @@ async def _pump(
         pending = _apply_order(pending, order)
 
     async with (
-        _periodic_telemetry(hooks, shard) as (on_tick, flush_telemetry),
+        _periodic_telemetry(hooks, shard, mode, on_tick) as (record_tick, flush_telemetry),
         AdaptiveClient(
             endpoint,
             window=window,
             headers=hdrs,
             read_timeout=read_timeout,
-            on_tick=on_tick,
+            on_tick=record_tick,
+            on_attempt=on_attempt,
             retry_budget_s=retry_budget_s,
             timeouts=timeouts,
             proxy=proxy,
@@ -722,11 +764,11 @@ async def _pump(
     ticks = limiter.ticks
     stats.limit_mean = _weighted_tick_mean(ticks, "limit")
     stats.inflight_mean = _weighted_tick_mean(ticks, "inflight")
-    stats.paused_s = round(sum(float(t.get("paused_s", 0.0)) for t in ticks), 3)
-    stats.errors_429 = sum(int(t.get("errors_429", 0)) for t in ticks)
-    stats.errors_5xx = sum(int(t.get("errors_5xx", 0)) for t in ticks)
-    stats.errors_4xx = sum(int(t.get("errors_4xx", 0)) for t in ticks)
-    stats.errors_timeout = sum(int(t.get("errors_timeout", 0)) for t in ticks)
+    stats.paused_s = round(sum((float(tick.get("paused_s", 0.0)) for tick in ticks), 0.0), 3)
+    stats.errors_429 = getattr(limiter, "errors_429_total", 0)
+    stats.errors_5xx = getattr(limiter, "errors_5xx_total", 0)
+    stats.errors_4xx = getattr(limiter, "errors_4xx_total", 0)
+    stats.errors_timeout = getattr(limiter, "errors_timeout_total", 0)
     stats.decisions_total = sum(len(t.get("decisions", ())) for t in ticks)
     stats.retries = getattr(limiter, "retries_total", 0)  # an embedder's own limiter may count none
     stats.bound_by = bound_by_counts(ticks)

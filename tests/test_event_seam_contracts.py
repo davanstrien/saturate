@@ -4,7 +4,7 @@ Three independent seam suites + two quantitative whole-system oracles designed t
 integration drift and performance regressions *before* touching a GPU:
 - Seam A: Exhaustive `(Breaker state x Attempt type x Outcome)` transition table verifying
   exact controller dispatch (`on_complete` vs `on_cancel` vs `note_pause`, exact counts).
-- Seam B: Telemetry conservation invariants (`0 <= paused_s <= dt_s`, `sum(ok) == rows_processed`,
+- Seam B: Telemetry conservation (`0 <= paused_s <= dt_s`, `sum(ok)` counts decoded HTTP 2xx responses,
   `decision.t <= tick.t`, `sum(len(decisions)) == decisions_total`, PyArrow strict JSONL).
 - Seam C: Shared `EventController` Protocol conformance harness across `EventAuto`, minimal
   `@dataclass` (unhashable), and `__slots__`-only controllers.
@@ -260,6 +260,7 @@ def test_seam_b_telemetry_conservation_invariants(
             JsonlSink(out),
             window=EventAuto(min_limit=1, max_limit=32, initial=4, seed=0),
             id_key="id",
+            telemetry="full",
             retry_budget_s=10.0,
         )
 
@@ -268,7 +269,7 @@ def test_seam_b_telemetry_conservation_invariants(
     ticks = [json.loads(line) for line in tfile.read_text().splitlines() if line.strip()]
     assert len(ticks) >= 1
 
-    # Conservation Law 1: sum(tick.ok) == stats.rows_processed, sum(tick.failed) == stats.rows_failed
+    # All decoded HTTP 2xx responses in this case also pass parsing and sink validation.
     assert sum(t["ok"] for t in ticks) == stats.rows_processed
     assert sum(t["failed"] for t in ticks) == stats.rows_failed
     # Conservation Law 2: bounded paused_s, monotonic wall ts, and matching run_id on EVERY tick
@@ -353,6 +354,7 @@ def test_seam_b_failed_and_error_class_conservation(tmp_path: Path, monkeypatch)
             window=EventAuto(min_limit=1, max_limit=8, initial=4, seed=0),
             id_key="id",
             retry_budget_s=0.05,
+            telemetry="full",
         )
 
     assert stats.rows_processed == 4

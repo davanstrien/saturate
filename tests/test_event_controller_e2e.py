@@ -114,6 +114,7 @@ def test_pump_real_http_stub_server_e2e_and_contract_telemetry(tmp_path: Path, m
             JsonlSink(out),
             window=ctrl,
             id_key="id",
+            telemetry="full",
         )
 
     assert stats.rows_processed == 60
@@ -224,6 +225,7 @@ def test_pump_event_auto_429_and_cut_bp_telemetry(tmp_path: Path, monkeypatch):
             JsonlSink(out),
             window=ctrl,
             id_key="id",
+            telemetry="full",
             retry_budget_s=15.0,
         )
 

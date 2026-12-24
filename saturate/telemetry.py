@@ -8,7 +8,7 @@ from typing import Any, TypedDict
 
 
 class Tick(TypedDict):
-    """One controller tick as it is recorded: the keys of a telemetry line (CONTRACT §6)."""
+    """One controller tick, also the full telemetry schema (CONTRACT §6)."""
 
     run_id: str  # unique per-run identifier shared with Stats
     ts: float  # wall-clock Unix epoch seconds when the tick closed
@@ -49,6 +49,55 @@ class Tick(TypedDict):
     prep_workers: int
     loop_lag_s: float
     decisions: list[dict[str, Any]]
+
+
+class LeanTick(TypedDict):
+    """Compact telemetry line for pump(telemetry="lean") (CONTRACT §6)."""
+
+    run_id: str
+    elapsed_s: float
+    interval_s: float
+    concurrency_limit: int
+    in_flight: int
+    requests_succeeded: int
+    rows_failed: int
+    tokens_per_sec: float | None
+    latency_p50_s: float | None
+    latency_p90_s: float | None
+    retries: int
+    errors_429: int
+    errors_5xx: int
+    errors_4xx: int
+    errors_timeout: int
+    paused_s: float
+    controller_phase: str | None
+    bottleneck: str | None
+    decisions: list[dict[str, Any]]
+
+
+def lean_tick(tick: Tick) -> LeanTick:
+    """Project a full tick onto the lean schema, using the post-decision concurrency limit."""
+    return {
+        "run_id": tick["run_id"],
+        "elapsed_s": tick["t"],
+        "interval_s": tick["dt_s"],
+        "concurrency_limit": tick["next_limit"],
+        "in_flight": tick["inflight"],
+        "requests_succeeded": tick["ok"],
+        "rows_failed": tick["failed"],
+        "tokens_per_sec": tick["tok_s"],
+        "latency_p50_s": tick["latency_s"],
+        "latency_p90_s": tick["latency_p90_s"],
+        "retries": tick["retries"],
+        "errors_429": tick["errors_429"],
+        "errors_5xx": tick["errors_5xx"],
+        "errors_4xx": tick["errors_4xx"],
+        "errors_timeout": tick["errors_timeout"],
+        "paused_s": tick["paused_s"],
+        "controller_phase": tick["phase"],
+        "bottleneck": tick["bound_by"],
+        "decisions": tick["decisions"],
+    }
 
 
 # Tick records as the advisor functions take them: a run's own (list[Tick]), or partial records

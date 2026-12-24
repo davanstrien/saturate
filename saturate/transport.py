@@ -875,6 +875,7 @@ async def call_endpoint(
                 # probe must NOT blame the server (or push back next_probe_at): fail the row cleanly
                 # and release the probe lock so a fresh row can test recovery immediately.
                 if local_timeout:
+                    observe(Attempt(pressure=False, outcome="server_error", error_kind=result.kind))
                     errors.append(result.error)
                     last_trial_error = None
                     last_kind = result.kind

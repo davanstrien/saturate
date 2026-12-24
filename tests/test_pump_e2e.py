@@ -187,6 +187,7 @@ def test_pump_happy_path(stub, tmp_path):
         endpoint=stub.endpoint,
         output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Auto(initial=4, max_limit=32),
+        telemetry="full",
     )
 
     assert (stats.rows_total, stats.rows_done_prior) == (200, 0)
@@ -1000,6 +1001,7 @@ def test_prepare_stage_offloads_to_request_and_the_verdict_names_it(stub, tmp_pa
             output=ParquetSink(out, PARSE_SCHEMA),
             window=Fixed(14),
             prepare_workers=workers,
+            telemetry="full",
         )
         peak_calls[workers], call_threads[workers] = prepare.peak, prepare.threads
         assert (stats.rows_processed, stats.rows_failed) == (60, 0)
@@ -1361,6 +1363,7 @@ def test_auto_widens_on_requests_slower_than_max_samples_ticks(stub, tmp_path, m
         endpoint=stub.endpoint,
         output=ParquetSink(tmp_path, PARSE_SCHEMA),
         window=Auto(initial=6, max_limit=16, seed=0),
+        telemetry="full",
     )
     assert (stats.rows_processed, stats.rows_failed) == (24, 0)
     ticks = read_ticks(tmp_path)

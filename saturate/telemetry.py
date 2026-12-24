@@ -24,13 +24,13 @@ class Tick(TypedDict):
     tok_s: float | None
     prompt_tok_s: float | None
     completion_tok_s: float | None
-    tok_metric: str
+    throughput_metric: str
     reason: str
     phase: str | None
     ceiling: int | None
     paused_s: float
-    err_429: int
-    err_5xx: int
+    errors_429: int
+    errors_5xx: int
     latency_s: float | None
     latency_p90_s: float | None
     bound_by: str | None
@@ -76,12 +76,12 @@ def tick_record(
     latency_p90_s: float | None = None,
     prompt_tok_s: float | None = None,
     completion_tok_s: float | None = None,
-    tok_metric: str = "rows",
+    throughput_metric: str = "rows",
     phase: str | None = None,
     ceiling: int | None = None,
     paused_s: float = 0.0,
-    err_429: int = 0,
-    err_5xx: int = 0,
+    errors_429: int = 0,
+    errors_5xx: int = 0,
     decisions: list[dict[str, Any]] | None = None,
 ) -> Tick:
     return {
@@ -99,13 +99,13 @@ def tick_record(
         "tok_s": None if tok_s is None else round(tok_s, 1),
         "prompt_tok_s": None if prompt_tok_s is None else round(prompt_tok_s, 1),
         "completion_tok_s": None if completion_tok_s is None else round(completion_tok_s, 1),
-        "tok_metric": tok_metric,
+        "throughput_metric": throughput_metric,
         "reason": reason,
         "phase": phase,
         "ceiling": ceiling,
         "paused_s": round(paused_s, 3),
-        "err_429": err_429,
-        "err_5xx": err_5xx,
+        "errors_429": errors_429,
+        "errors_5xx": errors_5xx,
         "latency_s": None if latency_s is None else round(latency_s, 3),
         "latency_p90_s": None if latency_p90_s is None else round(latency_p90_s, 3),
         "bound_by": bound_by,

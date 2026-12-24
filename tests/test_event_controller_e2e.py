@@ -52,13 +52,13 @@ CONTRACT_TICK_KEYS = {
     "tok_s",
     "prompt_tok_s",
     "completion_tok_s",
-    "tok_metric",
+    "throughput_metric",
     "reason",
     "phase",
     "ceiling",
     "paused_s",
-    "err_429",
-    "err_5xx",
+    "errors_429",
+    "errors_5xx",
     "latency_s",
     "latency_p90_s",
     "bound_by",
@@ -227,7 +227,7 @@ def test_pump_event_auto_429_and_cut_bp_telemetry(tmp_path: Path, monkeypatch):
     assert stats.cut_reasons.get("cut:bp", 0) >= 1
     tfiles = list((out / "__saturate" / "telemetry").glob("telemetry-*.jsonl"))
     ticks = [json.loads(line) for line in tfiles[0].read_text().splitlines() if line.strip()]
-    assert sum(t["err_429"] for t in ticks) >= 1
+    assert sum(t["errors_429"] for t in ticks) >= 1
     decs = [d for t in ticks for d in t["decisions"]]
     assert any(d["reason"] == "cut:bp" for d in decs)
     assert stats.decisions_total == len(decs)

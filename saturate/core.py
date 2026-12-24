@@ -891,12 +891,12 @@ class AdaptiveLimiter:
             latency_p90_s=latency_p90_s,
             prompt_tok_s=prompt_tok_s,
             completion_tok_s=comp_tok_s,
-            tok_metric=tick_tok_metric,
+            throughput_metric=tick_tok_metric,
             phase=tick_phase,
             ceiling=tick_ceiling,
             paused_s=tick_paused_s,
-            err_429=counts.err_429,
-            err_5xx=counts.err_5xx,
+            errors_429=counts.err_429,
+            errors_5xx=counts.err_5xx,
             decisions=tick_decisions,
         )
         self.ticks.append(rec)

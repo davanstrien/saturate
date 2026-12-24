@@ -181,24 +181,26 @@ class EventAuto:
         self._decisions.append(
             {
                 "t": round(now, 3) if math.isfinite(now) else 0.0,
-                "old": old_limit,
-                "new": self._limit,
+                "old_limit": old_limit,
+                "new_limit": self._limit,
                 "reason": self._last_reason,
                 "phase": self._phase,
                 "rate": None if (rate is None or not math.isfinite(rate)) else round(rate, 2),
-                "base": None if (base_rate is None or not math.isfinite(base_rate)) else round(base_rate, 2),
+                "base_rate": (
+                    None if (base_rate is None or not math.isfinite(base_rate)) else round(base_rate, 2)
+                ),
                 "ratio": None if (ratio is None or not math.isfinite(ratio)) else round(ratio, 3),
                 "metric": metric,
-                "avg_c": None if (avg_c is None or not math.isfinite(avg_c)) else round(avg_c, 2),
-                "cohort_ok": cohort_ok,
-                "busy_s": round(busy_s, 3) if math.isfinite(busy_s) else 0.0,
-                "ceil": self._ceiling,
-                "pause_s": (
+                "avg_inflight": None if (avg_c is None or not math.isfinite(avg_c)) else round(avg_c, 2),
+                "cohort_completions": cohort_ok,
+                "window_busy_s": round(busy_s, 3) if math.isfinite(busy_s) else 0.0,
+                "ceiling": self._ceiling,
+                "pause_remaining_s": (
                     round(max(0.0, self._paused_until - now), 3)
                     if math.isfinite(now) and math.isfinite(self._paused_until)
                     else 0.0
                 ),
-                "ra_s": (
+                "retry_after_s": (
                     None
                     if (retry_after_s is None or not math.isfinite(retry_after_s))
                     else round(retry_after_s, 3)

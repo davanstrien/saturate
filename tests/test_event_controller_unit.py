@@ -495,9 +495,9 @@ def test_event_auto_decision_trace_and_paused_s_telemetry():
     decs = c.drain_decisions()
     assert len(decs) == 1
     d0 = decs[0]
-    assert d0["old"] == 4 and d0["new"] == 8 and d0["reason"] == "trial:up"
+    assert d0["old_limit"] == 4 and d0["new_limit"] == 8 and d0["reason"] == "trial:up"
     assert d0["phase"] == "ramp" and d0["metric"] == "tokens"
-    assert d0["rate"] is not None and d0["rate"] > 0 and d0["cohort_ok"] > 0
+    assert d0["rate"] is not None and d0["rate"] > 0 and d0["cohort_completions"] > 0
     # Second drain is empty
     assert c.drain_decisions() == []
 
@@ -507,9 +507,9 @@ def test_event_auto_decision_trace_and_paused_s_telemetry():
     cut_decs = c.drain_decisions()
     assert len(cut_decs) == 1
     assert cut_decs[0]["reason"] == "cut:bp"
-    assert cut_decs[0]["ra_s"] == 1.0
-    assert cut_decs[0]["pause_s"] >= 1.0
-    assert cut_decs[0]["ceil"] == 8
+    assert cut_decs[0]["retry_after_s"] == 1.0
+    assert cut_decs[0]["pause_remaining_s"] >= 1.0
+    assert cut_decs[0]["ceiling"] == 8
 
     # Advance past paused_until and verify drained paused_s matches exact paused interval!
     pause_len = c.paused_until - (t + 0.1)

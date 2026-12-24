@@ -230,24 +230,34 @@ controller tick (~2 s), rewritten periodically and once more on normal exit.
 
 | key | meaning |
 |---|---|
+| `run_id` | unique per-run identifier shared with `Stats` (joins telemetry across shards/resumes without filename parsing) |
+| `ts` | wall-clock Unix epoch seconds when the tick closed (aligns multi-client / noisy-neighbor traces) |
 | `t` | seconds since run start |
 | `dt_s` | actual elapsed seconds since the previous tick |
 | `limit` / `next_limit` | window limit before / after this tick's controller decision |
 | `inflight` / `active` | admitted rows in flight / on-wire POSTs (`null` when untracked) |
 | `breaker_open` | `true` while the circuit breaker paused controller updates this tick |
 | `bp` | backpressure events this tick (saturation-shaped 429 without `Retry-After`, 408, timeout, 5xx) |
-| `ok` | requests that succeeded this tick (saturation failures surface in `bp`; poison 3xx/4xx and paced `Retry-After` 429s appear in `error_counts` / `read_errors()`) |
+| `ok` | HTTP requests that succeeded this tick |
+| `failed` | rows permanently failed during this tick (transport exhaustion, `to_request()`, `parse()`, or sink `RowRejected`; sums to `stats.rows_failed`) |
 | `retries` | retry attempts started this tick (`bp` counts each row once; this counts every resend) |
 | `input_bound` | `true` when `bound_by` is `source`, `prep`, or `sink` with `inflight < 0.5 * limit` |
 | `tok_s` | delivered tokens/sec this tick (`null` when responses report no token usage) |
+| `prompt_tok_s` / `completion_tok_s` | delivered prompt / completion tokens/sec this tick (`null` when responses report no token usage) |
+| `controller_metric` | active controller throughput unit (`weighted_tokens` = `completion + 0.1 * prompt` for `EventAuto`, `completion`/`prompt` for `Auto`, or `rows`) |
 | `reason` | controller decision (`hold`, `trial:up`, `trial:down`, `trial:inconclusive`, `revert`, `cut:*`, `hold:*`; unknown values are not errors — treat as hold) |
-| `latency_s` | p50 duration of recent successful attempts alone (`null` before first success) |
+| `phase` / `ceiling` | controller phase (`ramp`, `steady`, `probe_up`, `probe_down`, `trial`, `settling`, or `null`) / exclusive concurrency ceiling cap (`limit < ceiling`, or `null` when uncapped) |
+| `paused_s` | seconds spent in overload drain pause inside this tick (`0.0` when unpaused; excludes post-429 dispatch pacing) |
+| `errors_429` / `errors_5xx` / `errors_4xx` / `errors_timeout` | HTTP 429 / non-timeout 5xx & transport / non-429 & non-408 client-error / timeout & HTTP 408 attempt counts observed this tick |
+| `latency_s` / `latency_p90_s` / `latency_p99_s` | p50 / p90 / p99 duration of recent successful attempts alone (rolling 128-success window; `null` before first success) |
+| `oldest_active_s` | age in seconds of the oldest currently active on-wire request (`null` when none active or untracked) |
 | `bound_by` | bottleneck verdict (`engine`, `source`, `prep`, `sink`, `loop`, or `null`) |
 | `source_s` / `prep_s` | seconds in source iterator / `to_request` (`prep_s` summed across prepare workers) |
 | `source_n` | rows read from the source iterator this tick |
 | `sink_s` | seconds new rows waited for backlog room because the writer was behind |
 | `prep_n` / `prep_workers` | `to_request` calls measured this tick / worker threads (`0` = event loop) |
 | `loop_lag_s` | seconds the event loop was blocked this tick (tick-period overrun or on-loop `parse`) |
+| `decisions` | list of discrete controller decisions (`t`, `old_limit`, `new_limit`, `reason`, `from_phase`, `phase`, `rate`, `base_rate`, `ratio`, `metric`, `avg_inflight`, `cohort_completions`, `window_busy_s`, `mean_latency_s`, `mean_work_tokens`, `ceiling`, `pause_remaining_s`, `retry_after_s`) recorded during this tick (`[]` on quiet ticks) |
 
 ## 7. Agent stdout / stderr
 
@@ -257,9 +267,15 @@ stripping (values `"0"`, `"false"`, `"no"`, `"off"`, case-insensitive, count as 
 exactly one line**: the run's `Stats` JSON (unless the caller attaches a logging handler to
 stdout). Human logs and hints go to stderr via the `saturate` logger.
 
-`Stats` keys: `rows_total`, `rows_done_prior`, `rows_errored_prior`, `rows_processed`,
-`rows_failed`, `rows_deduped`, `prompt_tokens`, `completion_tokens`, `elapsed_s`, `final_limit`,
-`input_bound` (`true` if any tick was `input_bound`), `breaker_opens`, `retries`, `hints`,
+`Stats` keys: `run_id` (shared with telemetry ticks), `saturate_version`, `rows_total`,
+`rows_done_prior`, `rows_errored_prior`, `rows_processed`, `rows_failed`, `rows_deduped`,
+`prompt_tokens`, `completion_tokens`, `elapsed_s`, `final_limit`, `limit_mean` (time-weighted mean
+concurrency limit across ticks), `inflight_mean` (time-weighted mean in-flight count across ticks),
+`paused_s` (total overload-drain pause seconds across ticks), `controller` (compact controller
+fingerprint), `latency_p50_s` (run-wide p50 latency over bounded 4,096-success reservoir),
+`latency_p90_s` (run-wide p90 latency), `latency_p99_s` (run-wide p99 latency), `decisions_total`
+(discrete controller decisions recorded), `input_bound` (`true` if any tick was `input_bound`),
+`breaker_opens`, `retries`, `errors_429`, `errors_5xx`, `errors_4xx`, `errors_timeout`, `hints`,
 `tokens_per_sec`, `rows_per_sec` (successful rows per elapsed second), `cut_reasons` (counts by
 telemetry `cut:*` reason), `bound_by` (counts by verdict, excluding `null`), `finish_reasons`
 (counts of reported finish reasons), `error_counts` (structured failure classes summing to

@@ -29,6 +29,7 @@ import aiohttp
 import saturate.core as core_mod
 import saturate.transport as transport_mod
 from saturate.controller import Auto, Fixed
+from saturate.controller_v2 import EventController
 from saturate.core import AdaptiveClient
 from saturate.http import HttpClient, Reply, Timeouts, TransportError
 from saturate.telemetry import Tick
@@ -100,8 +101,14 @@ def run_virtual(coro_fn: Callable[[VirtualClock], Coroutine[Any, Any, _T]], *, s
     rng = random.Random(seed)
     fake_time = types.SimpleNamespace(monotonic=clock.monotonic, time=clock.time)
     orig_core_time = core_mod.time
+    orig_core_run_id = core_mod._new_run_id
     orig_transport_time = transport_mod.time
     orig_next_wait = transport_mod.next_wait
+    run_seq = [0]
+
+    def _seeded_run_id() -> str:
+        run_seq[0] += 1
+        return f"des-{seed}-{run_seq[0]}"
 
     def _seeded_next_wait(
         delay: float,
@@ -111,6 +118,7 @@ def run_virtual(coro_fn: Callable[[VirtualClock], Coroutine[Any, Any, _T]], *, s
         return orig_next_wait(delay, retry_after, uniform=rng.uniform if uniform is None else uniform)
 
     cast(Any, core_mod).time = fake_time
+    cast(Any, core_mod)._new_run_id = _seeded_run_id
     cast(Any, transport_mod).time = fake_time
     cast(Any, transport_mod).next_wait = _seeded_next_wait
     try:
@@ -118,6 +126,7 @@ def run_virtual(coro_fn: Callable[[VirtualClock], Coroutine[Any, Any, _T]], *, s
             return runner.run(coro_fn(clock))
     finally:
         cast(Any, core_mod).time = orig_core_time
+        cast(Any, core_mod)._new_run_id = orig_core_run_id
         cast(Any, transport_mod).time = orig_transport_time
         cast(Any, transport_mod).next_wait = orig_next_wait
 
@@ -472,7 +481,7 @@ def _pct(vals: list[float], p: float) -> float:
 def run_trace(
     spec: ServerSpec,
     trace: list[TraceItem],
-    window: Auto | Fixed,
+    window: Auto | Fixed | EventController,
     *,
     arm: str,
     seed: int = 0,
@@ -499,7 +508,7 @@ def run_trace(
                     metrics_seen.append(str(m))
                 return orig_decide(obs, limit)
 
-            window.decide = _tapped_decide  # type: ignore[method-assign]
+            cast(Any, window).decide = _tapped_decide
 
         def _tick_cb(rec: Tick) -> None:
             if on_tick_hook is not None:
@@ -564,7 +573,7 @@ def run_trace(
                 server_timer_pending = server.timer_pending
         finally:
             if orig_decide is not None:
-                window.decide = orig_decide  # type: ignore[method-assign]
+                cast(Any, window).decide = orig_decide
 
         wall_s = max(1e-6, clock.now - t0)
         ticks = tuple(client.limiter.ticks)

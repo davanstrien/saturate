@@ -18,7 +18,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -36,6 +36,7 @@ from saturate._protocol import (
 from saturate._protocol import RowRejected, Shard, Sink, SinkHooks, sink_hooks
 from saturate._store import read_errors, read_output
 from saturate.controller import Auto, Fixed, Obs
+from saturate.controller_v2 import AttemptEvent, Decision, EventAuto, EventController
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.file_sink import FileSink
@@ -100,7 +101,11 @@ __all__ = [
     "Stats",
     "RowsLostError",
     "Fixed",
+    "AttemptEvent",
     "Auto",
+    "Decision",
+    "EventAuto",
+    "EventController",
     "Obs",
     "Attempt",
     "Engine",
@@ -340,7 +345,7 @@ def pump(
     parse: ParseFn,
     endpoint: str,
     output: Sink,
-    window: Fixed | Auto | None = None,
+    window: Fixed | Auto | EventController | None = None,
     shard: tuple[int, int] = (0, 1),
     *,
     read_timeout: float | None = 1800.0,
@@ -508,7 +513,14 @@ async def _periodic_telemetry(
 
     def on_tick(rec: Tick) -> None:  # periodically the trajectory so far lands on storage, so a
         nonlocal writer, next_at  # reader sees a partial run, not only a finished one (CONTRACT §6)
-        lines.append(json.dumps(rec))
+        try:
+            line = json.dumps(rec, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            log.warning(f"telemetry serialization dropped invalid custom payload (non-fatal): {exc}")
+            safe = dict(rec)
+            safe["decisions"] = []
+            line = json.dumps(safe, allow_nan=False)
+        lines.append(line)
         if len(lines) >= next_at and write_lines is not None and (writer is None or writer.done()):
             writer = asyncio.get_running_loop().create_task(write_telemetry(write_lines, lines[:]))
             # every rewrite re-sends the whole trajectory: stretch the cadence with the run
@@ -525,6 +537,29 @@ async def _periodic_telemetry(
         if writer is not None:
             with anyio.CancelScope(shield=True):
                 await writer  # never two writers on one file, even when exiting on error
+
+
+def _describe_controller(ctrl: object) -> str:
+    """Compact controller fingerprint for Stats/stats.json."""
+    cls = type(ctrl).__name__
+    if isinstance(ctrl, Fixed):
+        return f"Fixed({ctrl.n})"
+    if isinstance(ctrl, Auto):
+        return f"Auto(min={ctrl.min},max={ctrl.max},initial={ctrl.initial})"
+    if hasattr(ctrl, "min_limit") and hasattr(ctrl, "max_limit") and hasattr(ctrl, "initial"):
+        return f"{cls}(min={ctrl.min_limit},max={ctrl.max_limit},initial={ctrl.initial})"
+    return cls
+
+
+def _weighted_tick_mean(ticks: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    present = [t for t in ticks if key in t]
+    if not present:
+        return None
+    weighted = [(float(t[key]), float(t.get("dt_s", 0.0))) for t in present]
+    pos = [(v, dt) for v, dt in weighted if dt > 0.0]
+    if pos:
+        return round(sum((v * dt for v, dt in pos), 0.0) / sum((dt for _, dt in pos), 0.0), 2)
+    return round(sum((v for v, _ in weighted), 0.0) / len(weighted), 2)
 
 
 def _done_line(stats: Stats) -> str:
@@ -567,7 +602,7 @@ async def _pump(
     parse: ParseFn,
     endpoint: str,
     sink: Sink,
-    window: Fixed | Auto | None,
+    window: Fixed | Auto | EventController | None,
     shard: tuple[int, int],
     read_timeout: float | None,
     route: str,
@@ -669,11 +704,34 @@ async def _pump(
             "written, and a re-run resumes them"
         )
     stats.elapsed_s = round(time.monotonic() - t0, 2)
+    stats.run_id = str(getattr(limiter, "run_id", "") or "")
+    stats.saturate_version = __version__
     stats.final_limit = limiter.limit
+    ctrl_obj = getattr(limiter, "controller", None)
+    stats.controller = _describe_controller(ctrl_obj) if ctrl_obj is not None else ""
+    run_pct = getattr(limiter, "run_latency_percentiles", None)
+    if callable(run_pct):
+        lat50, lat90, lat99 = run_pct()
+    else:
+        lat50 = getattr(limiter, "latency_s", None)
+        lat90 = getattr(limiter, "latency_p90_s", None)
+        lat99 = getattr(limiter, "latency_p99_s", None)
+    stats.latency_p50_s = None if lat50 is None else round(float(lat50), 3)
+    stats.latency_p90_s = None if lat90 is None else round(float(lat90), 3)
+    stats.latency_p99_s = None if lat99 is None else round(float(lat99), 3)
+    ticks = limiter.ticks
+    stats.limit_mean = _weighted_tick_mean(ticks, "limit")
+    stats.inflight_mean = _weighted_tick_mean(ticks, "inflight")
+    stats.paused_s = round(sum(float(t.get("paused_s", 0.0)) for t in ticks), 3)
+    stats.errors_429 = sum(int(t.get("errors_429", 0)) for t in ticks)
+    stats.errors_5xx = sum(int(t.get("errors_5xx", 0)) for t in ticks)
+    stats.errors_4xx = sum(int(t.get("errors_4xx", 0)) for t in ticks)
+    stats.errors_timeout = sum(int(t.get("errors_timeout", 0)) for t in ticks)
+    stats.decisions_total = sum(len(t.get("decisions", ())) for t in ticks)
     stats.retries = getattr(limiter, "retries_total", 0)  # an embedder's own limiter may count none
-    stats.bound_by = bound_by_counts(limiter.ticks)
-    stats.input_bound = any(t.get("input_bound") for t in limiter.ticks)  # CONTRACT §7: from the ticks
-    stats.cut_reasons = cut_reasons(limiter.ticks)
+    stats.bound_by = bound_by_counts(ticks)
+    stats.input_bound = any(t.get("input_bound") for t in ticks)  # CONTRACT §7: from the ticks
+    stats.cut_reasons = cut_reasons(ticks)
     await flush_telemetry()
     stats.hints = advise_input(limiter.ticks, prepare_workers)
     truncated = stats.finish_reasons.get("length", 0)

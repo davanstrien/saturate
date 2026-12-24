@@ -128,3 +128,14 @@ def test_contract_telemetry_and_stats_keys_match_code():
             outside_parens.append(ch)
     stats_keys = set(re.findall(r"`([a-z0-9_]+)`", "".join(outside_parens)))
     assert stats_keys == set(json.loads(Stats().to_json()))
+
+    # §6 Decision keys documented in the `decisions` row match `Decision.__annotations__`.
+    from saturate import Decision
+
+    dec_line = next(
+        (ln for ln in s6_match.group(1).splitlines() if ln.strip().startswith("| `decisions`")),
+        None,
+    )
+    assert dec_line is not None
+    dec_keys = set(re.findall(r"`([a-z0-9_]+)`", dec_line.split("|", 2)[2]))
+    assert dec_keys == set(Decision.__annotations__)

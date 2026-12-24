@@ -1016,6 +1016,46 @@ def test_seam_4_seven_failed_trials_telemetry_retry_after_and_zero_budget(monkey
     assert r_z is None and f_z is not None and zero_posts == 1
 
 
+@pytest.mark.internals
+@pytest.mark.parametrize("trial", [False, True])
+@pytest.mark.parametrize("status, header", [(503, "600"), (503, "3600"), (408, "86401"), (503, "86401")])
+def test_rogue_retry_after_allows_next_row_to_probe(monkeypatch, trial, status, header):
+    now = 0.0
+
+    async def wait(ev, seconds):
+        nonlocal now
+        now += seconds
+        return False
+
+    monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
+    monkeypatch.setattr(transport, "_wait_event", wait)
+    breaker = Breaker(threshold=1, probe_interval=1.0, max_open_s=600.0)
+    if trial:
+        breaker.fail()
+    replies = [Reply(status, {"retry-after": header}, b"busy"), Reply(200, {}, b"{}")]
+
+    class Client:
+        timeouts = Timeouts()
+
+        async def post(self, *args, **kwargs):
+            return replies.pop(0)
+
+    async def run():
+        args = (cast(HttpClient, Client()), "http://x", make_json_request("/r", {}), breaker, lambda _: None)
+        _, failure = await call_endpoint(*args, budget_s=0)
+        assert failure is not None and breaker.is_open and not breaker._probe_lock.locked()
+        # Over-day delays impossible for this row are rejected before slot.failed.
+        if header == "86401":
+            assert "exceeds remaining budget" in failure.message
+        expected = 0.0 if header == "86401" and not trial else 1.0
+        assert breaker._next_probe_at == expected and breaker._deadline == 600.0
+        response, failure = await call_endpoint(*args, budget_s=0)
+        assert response is not None and failure is None and now == expected
+        assert not breaker.is_open and not breaker.dead and not replies
+
+    asyncio.run(run())
+
+
 # --- Seam 5: Interruptible backoff across closed -> open -> die & close -> reopen (kills M03) -
 
 
@@ -2170,3 +2210,14 @@ def test_breaker_attempt_is_single_use_and_inert_after_settle(monkeypatch):
         assert sum(a.retry for a in attempts) == 0  # budget exhausted by first-attempt prep -> no retry!
 
     asyncio.run(go())
+
+
+@pytest.mark.internals
+def test_trip_rogue_ra_when_probe_interval_exceeds_max_open(monkeypatch):
+    """When probe_interval >= max_open_s, a rogue Retry-After >= max_open_s on trip falls back
+    to base (0.0), matching retry_after=None rather than scheduling past _deadline."""
+    now = 0.0
+    monkeypatch.setattr(transport, "time", types.SimpleNamespace(monotonic=lambda: now, time=time.time))
+    b = Breaker(threshold=1, probe_interval=1.0, max_open_s=0.5)
+    b.fail(retry_after=10.0)
+    assert b.is_open and b._next_probe_at == 0.0

@@ -28,7 +28,7 @@ from typing import Any, Literal
 import anyio
 from multidict import CIMultiDict, CIMultiDictProxy
 
-from saturate.http import HttpClient, Reply, TransportError, open_multipart, resendable
+from saturate.http import HttpClient, Reply, TimedOut, TransportError, open_multipart, resendable
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +64,10 @@ class _Reacquire(Exception):
 
 class _BudgetExpired(Exception):
     """Internal control signal: finite active row budget elapsed before a resend dispatched."""
+
+
+class _LocalCapExpired(TimeoutError):
+    """Internal TimeoutError raised specifically when `_send()`'s outer `eff_cap` expired."""
 
 
 @dataclasses.dataclass(init=False)
@@ -632,7 +636,7 @@ def response_mode_mismatch(status: int, content_type: str, expected: ResponseMod
 
 def transport_failure(exc: BaseException) -> Outcome:
     """A timeout, reset or refused connection: pressure, and evidence the server may be down."""
-    name = type(exc).__name__
+    name = "TimeoutError" if isinstance(exc, _LocalCapExpired) else type(exc).__name__
     return Outcome(True, True, True, f"transport: {name}: {exc}", kind=f"transport: {name}")
 
 
@@ -714,10 +718,12 @@ async def call_endpoint(
 
             a0 = time.monotonic()
             local_trial_cap = False
+            local_closed_cap_s: float | None = None
+            local_trial_cap_s: float | None = None
             attempt_is_retry = sent_once
 
             def _before_post() -> float | None:
-                nonlocal sent_once, a0, local_trial_cap, remaining
+                nonlocal sent_once, a0, local_trial_cap, local_closed_cap_s, local_trial_cap_s, remaining
                 prep_elapsed = time.monotonic() - a0
                 trial_left: float | None = None
                 if slot.is_trial:
@@ -737,9 +743,15 @@ async def call_endpoint(
                     if trial_left is not None:
                         if not math.isinf(remaining) and remaining < trial_left:
                             local_trial_cap = True
+                            local_trial_cap_s = remaining
                             return remaining
                         return trial_left
-                    return remaining if not math.isinf(remaining) else None
+                    if not math.isinf(remaining):
+                        read_lim = client.timeouts.read
+                        if read_lim is None or read_lim <= 0 or remaining < read_lim:
+                            local_closed_cap_s = remaining
+                        return remaining
+                    return None
                 sent_once = True
                 a0 = time.monotonic()
                 return trial_left
@@ -748,6 +760,19 @@ async def call_endpoint(
                 (lambda _r=attempt_is_retry, _fn=on_attempt: _fn(_r)) if on_attempt is not None else None
             )
             local_timeout = False
+            min_phase = min(
+                (
+                    p
+                    for p in (
+                        client.timeouts.read,
+                        client.timeouts.connect,
+                        client.timeouts.pool,
+                        client.timeouts.write,
+                    )
+                    if p is not None and p > 0
+                ),
+                default=math.inf,
+            )
             try:
                 reply = await _send(client, url, req, before_send=_before_post, on_attempt=attempt_cm)
                 result = _read(reply, req.response)
@@ -755,9 +780,16 @@ async def call_endpoint(
                 continue
             except _BudgetExpired:
                 return fail_out()
-            except TimeoutError as e:
+            except (TimeoutError, TimedOut) as e:
                 result = transport_failure(e)
-                local_timeout = local_trial_cap
+                if local_trial_cap:
+                    local_timeout = isinstance(e, TimeoutError) or (
+                        local_trial_cap_s is not None and local_trial_cap_s < min_phase
+                    )
+                elif local_closed_cap_s is not None:
+                    local_timeout = isinstance(e, _LocalCapExpired) or (
+                        isinstance(e, TimedOut) and local_closed_cap_s < min_phase
+                    )
             except TransportError as e:
                 result = transport_failure(e)
             elapsed = time.monotonic() - a0
@@ -935,7 +967,7 @@ async def _send(
                     if isinstance(exc, (FatalTransportError, _BudgetExpired, _Reacquire)):
                         raise exc from None
                 assert eff_cap is not None
-                raise TimeoutError(f"attempt timed out after {eff_cap:g}s") from None
+                raise _LocalCapExpired(f"attempt timed out after {eff_cap:g}s") from None
         finally:
             caller_cancel = await _drain() if task is not None and not task.done() else None
             if task is not None and task.done() and not task.cancelled():

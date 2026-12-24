@@ -20,7 +20,7 @@ import math
 import random
 import re
 import time
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC
 from email.message import Message
 from typing import Any, Literal, Protocol
@@ -539,6 +539,8 @@ class Attempt:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     retried: bool = False  # True when this completion followed at least one retry/probe attempt
+    outcome: Literal["success", "rate_limited", "server_error", "client_error"] | None = None
+    retry_after_s: float | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -646,9 +648,14 @@ def next_wait(delay: float, retry_after: float | None = None, uniform=random.uni
 class _WireEvents(Protocol):
     """Internal per-wire-attempt bridge between `call_endpoint()` and an `EventController`."""
 
-    async def wait_paused(self) -> None: ...
-
-    def start(self) -> int: ...
+    async def acquire_wire(
+        self,
+        *,
+        is_retry: bool,
+        remaining: float,
+        breaker: Breaker,
+        is_trial: bool,
+    ) -> tuple[int, float]: ...
 
     def complete(
         self,
@@ -663,6 +670,8 @@ class _WireEvents(Protocol):
     ) -> None: ...
 
     def cancel(self, epoch: int) -> None: ...
+
+    def on_breaker_open(self) -> None: ...
 
 
 async def call_endpoint(
@@ -723,8 +732,6 @@ async def call_endpoint(
     while attempt < 5:
         if sent_once and (not RETRY_ACTIVE or remaining <= 0):
             return fail_out()
-        if wire_events is not None and not breaker.is_open:
-            await wire_events.wait_paused()
         async with breaker.attempt(can_probe=can_retry_req) as slot:
             if not slot.is_trial:
                 breaker.check_alive()
@@ -733,53 +740,74 @@ async def call_endpoint(
             else:
                 slot.trial_timeout_s()
 
-            if not sent_once and on_admit is not None:
-                on_admit()  # caller errors propagate directly outside transport try/except
-                on_admit = None
-
-            a0 = time.monotonic()
-            local_trial_cap = False
             attempt_is_retry = sent_once
             wire_epoch: int | None = None
-
-            def _before_post() -> float | None:
-                nonlocal sent_once, a0, local_trial_cap, remaining, wire_epoch
-                prep_elapsed = time.monotonic() - a0
-                trial_left: float | None = None
-                if slot.is_trial:
-                    trial_left = slot.trial_timeout_s()
-                    assert trial_left is not None
-                else:
-                    breaker.check_alive()
+            if wire_events is not None:
+                try:
+                    wire_epoch, waited_s = await wire_events.acquire_wire(
+                        is_retry=attempt_is_retry,
+                        remaining=remaining,
+                        breaker=breaker,
+                        is_trial=slot.is_trial,
+                    )
+                except _Reacquire:
+                    continue
+                except _BudgetExpired:
+                    return fail_out()
+                if attempt_is_retry and math.isfinite(remaining) and waited_s > 0.0:
+                    remaining -= waited_s
+                if not slot.is_trial:
+                    try:
+                        breaker.check_alive()
+                    except BaseException:
+                        wire_events.cancel(wire_epoch)
+                        wire_epoch = None
+                        raise
                     if breaker.is_open or slot.epoch != breaker.opens:
-                        raise _Reacquire
-                if (sent_once or not slot.is_trial) and math.isfinite(remaining) and prep_elapsed > 0:
-                    remaining -= prep_elapsed  # account for multipart prep / scheduling gap
-                if sent_once:
-                    if not RETRY_ACTIVE or remaining <= 0:
-                        raise _BudgetExpired
-                    observe(Attempt(retry=True))  # CONTRACT §6: emitted only once dispatch starts
-                    a0 = time.monotonic()
-                    if wire_events is not None:
-                        wire_epoch = wire_events.start()
-                    if trial_left is not None:
-                        if not math.isinf(remaining) and remaining < trial_left:
-                            local_trial_cap = True
-                            return remaining
-                        return trial_left
-                    return remaining if not math.isinf(remaining) else None
-                sent_once = True
-                a0 = time.monotonic()
-                if wire_events is not None:
-                    wire_epoch = wire_events.start()
-                return trial_left
+                        wire_events.cancel(wire_epoch)
+                        wire_epoch = None
+                        continue
 
-            attempt_cm = (
-                (lambda _r=attempt_is_retry, _fn=on_attempt: _fn(_r)) if on_attempt is not None else None
-            )
-            pause_gate = wire_events.wait_paused if (wire_events is not None and not slot.is_trial) else None
+            local_trial_cap = False
             local_timeout = False
             try:
+                if not sent_once and on_admit is not None:
+                    on_admit()  # caller errors propagate directly outside transport try/except
+                    on_admit = None
+
+                a0 = time.monotonic()
+
+                def _before_post() -> float | None:
+                    nonlocal sent_once, a0, local_trial_cap, remaining
+                    prep_elapsed = time.monotonic() - a0
+                    trial_left: float | None = None
+                    if slot.is_trial:
+                        trial_left = slot.trial_timeout_s()
+                        assert trial_left is not None
+                    else:
+                        breaker.check_alive()
+                        if breaker.is_open or slot.epoch != breaker.opens:
+                            raise _Reacquire
+                    if (sent_once or not slot.is_trial) and math.isfinite(remaining) and prep_elapsed > 0:
+                        remaining -= prep_elapsed  # account for multipart prep / scheduling gap
+                    if sent_once:
+                        if not RETRY_ACTIVE or remaining <= 0:
+                            raise _BudgetExpired
+                        observe(Attempt(retry=True))  # CONTRACT §6: emitted only once dispatch starts
+                        a0 = time.monotonic()
+                        if trial_left is not None:
+                            if not math.isinf(remaining) and remaining < trial_left:
+                                local_trial_cap = True
+                                return remaining
+                            return trial_left
+                        return remaining if not math.isinf(remaining) else None
+                    sent_once = True
+                    a0 = time.monotonic()
+                    return trial_left
+
+                attempt_cm = (
+                    (lambda _r=attempt_is_retry, _fn=on_attempt: _fn(_r)) if on_attempt is not None else None
+                )
                 try:
                     reply = await _send(
                         client,
@@ -787,7 +815,6 @@ async def call_endpoint(
                         req,
                         before_send=_before_post,
                         on_attempt=attempt_cm,
-                        before_wait=pause_gate,
                     )
                     result = _read(reply, req.response)
                 except _Reacquire:
@@ -815,7 +842,8 @@ async def call_endpoint(
                             retried=attempt_is_retry,
                         )
                     )
-                    if wire_events is not None and wire_epoch is not None:
+                    stale = (not slot.is_trial) and (slot.epoch != breaker.opens)
+                    if wire_events is not None and wire_epoch is not None and not stale:
                         ep = wire_epoch
                         wire_epoch = None
                         wire_events.complete(
@@ -839,56 +867,72 @@ async def call_endpoint(
 
                 observe(Attempt(pressure=result.pressure and not pressured))
                 pressured = pressured or result.pressure
+
+                bad_ra_trial = excessive_retry_after(result, is_trial=slot.is_trial)
+                rogue_ra = (
+                    result.retry_after is not None
+                    and (not math.isfinite(result.retry_after) or result.retry_after > MAX_RETRY_WAIT_S)
+                )
+                breaker_tripped = False
+                if result.breaker_fail:
+                    opens_before = breaker.opens
+                    trial_ra = None if bad_ra_trial is not None else result.retry_after
+                    slot.failed(retry_after=trial_ra)
+                    breaker_tripped = breaker.opens > opens_before
+                elif slot.is_trial:
+                    slot.succeeded()  # non-breaker 3xx/4xx/501/505 proves server alive -> close circuit
+
                 if wire_events is not None and wire_epoch is not None:
-                    ep = wire_epoch
-                    wire_epoch = None
-                    if result.kind == "http 429":
-                        ev_out: Literal["rate_limited", "server_error", "client_error"] = "rate_limited"
-                    elif result.breaker_fail:
-                        ev_out = "server_error"
-                    else:
-                        ev_out = "client_error"
-                    wire_events.complete(
-                        ep,
-                        elapsed,
-                        ev_out,
-                        retry_after_s=result.retry_after,
-                        is_retry=attempt_is_retry,
-                    )
+                    stale = (not slot.is_trial) and (slot.epoch != breaker.opens)
+                    if breaker_tripped:
+                        ep = wire_epoch
+                        wire_epoch = None
+                        wire_events.cancel(ep)
+                        wire_events.on_breaker_open()
+                    elif not stale and not (bad_ra_trial is not None or rogue_ra):
+                        ep = wire_epoch
+                        wire_epoch = None
+                        if result.kind == "http 429":
+                            ev_out: Literal["rate_limited", "server_error", "client_error"] = "rate_limited"
+                        elif result.breaker_fail and result.pressure:
+                            ev_out = "server_error"
+                        else:
+                            ev_out = "client_error"
+                        wire_events.complete(
+                            ep,
+                            elapsed,
+                            ev_out,
+                            retry_after_s=result.retry_after,
+                            is_retry=attempt_is_retry,
+                        )
             finally:
                 if wire_events is not None and wire_epoch is not None:
                     wire_events.cancel(wire_epoch)
                     wire_epoch = None
 
-            if result.breaker_fail:
-                bad_ra = excessive_retry_after(result, is_trial=slot.is_trial)
-                trial_ra = None if bad_ra is not None else result.retry_after
-                slot.failed(retry_after=trial_ra)
-                if slot.is_trial:
-                    if not can_retry_req:
-                        raise FatalTransportError(
-                            "circuit breaker is open and one-shot multipart request cannot be retried "
-                            "— pass bytes for retryable uploads"
-                        )
-                    if bad_ra is not None:
-                        errors.append(bad_ra)
-                        last_trial_error = None
-                        last_kind = result.kind
-                        return fail_out()
-                    if not RETRY_ACTIVE or budget <= 0:
-                        errors.append(result.error)
-                        last_trial_error = None
-                        last_kind = result.kind
-                        return fail_out()
-                    if first_error is None and not errors:
-                        first_error = result.error
-                    last_trial_error = result.error
+            if result.breaker_fail and slot.is_trial:
+                if not can_retry_req:
+                    raise FatalTransportError(
+                        "circuit breaker is open and one-shot multipart request cannot be retried "
+                        "— pass bytes for retryable uploads"
+                    )
+                if bad_ra_trial is not None:
+                    errors.append(bad_ra_trial)
+                    last_trial_error = None
                     last_kind = result.kind
-                    if breaker.probe_interval == 0:
-                        await asyncio.sleep(0)
-                    continue
-            elif slot.is_trial:
-                slot.succeeded()  # non-breaker 3xx/4xx/501/505 proves server alive -> close circuit
+                    return fail_out()
+                if not RETRY_ACTIVE or budget <= 0:
+                    errors.append(result.error)
+                    last_trial_error = None
+                    last_kind = result.kind
+                    return fail_out()
+                if first_error is None and not errors:
+                    first_error = result.error
+                last_trial_error = result.error
+                last_kind = result.kind
+                if breaker.probe_interval == 0:
+                    await asyncio.sleep(0)
+                continue
 
             # Normal (non-failed-trial) attempt consumes the row's active budget.
             if math.isfinite(remaining):
@@ -931,7 +975,6 @@ async def _send(
     cap_s: float | None = None,
     before_send: Callable[[], float | None] | None = None,
     on_attempt: Callable[[], contextlib.AbstractContextManager[None]] | None = None,
-    before_wait: Callable[[], Coroutine[Any, Any, None]] | None = None,
 ) -> Reply:
     """One attempt on the wire. Reconstructs multipart bodies (opening any local `Path` files
     fresh for this attempt and closing them on exit), then inside an isolated child task
@@ -954,8 +997,6 @@ async def _send(
 
         async def _run_post() -> Reply:
             nonlocal eff_cap
-            if before_wait is not None:
-                await before_wait()
             if before_send is not None:
                 live_cap = before_send()
                 if live_cap is not None and math.isfinite(live_cap):

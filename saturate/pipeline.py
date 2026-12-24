@@ -266,7 +266,12 @@ def raise_first_failure(caller_error: BaseException | None, run_failure: BaseExc
 
 def _default_backlog(limiter: AdaptiveLimiter) -> int:
     window = getattr(limiter, "controller", None)
-    most = getattr(window, "max", None) or getattr(window, "n", None) or 512  # Auto.max, Fixed.n
+    most = (
+        getattr(window, "max", None)
+        or getattr(window, "max_limit", None)
+        or getattr(window, "n", None)
+        or 512
+    )  # Auto.max, EventAuto.max_limit, Fixed.n
     return int(most) + 2048
 
 

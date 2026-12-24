@@ -22,8 +22,17 @@ class Tick(TypedDict):
     retries: int
     input_bound: bool
     tok_s: float | None
+    prompt_tok_s: float | None
+    completion_tok_s: float | None
+    tok_metric: str
     reason: str
+    phase: str | None
+    ceiling: int | None
+    paused_s: float
+    err_429: int
+    err_5xx: int
     latency_s: float | None
+    latency_p90_s: float | None
     bound_by: str | None
     source_s: float
     source_n: int
@@ -32,6 +41,7 @@ class Tick(TypedDict):
     prep_n: int
     prep_workers: int
     loop_lag_s: float
+    decisions: list[dict[str, Any]]
 
 
 # Tick records as the advisor functions take them: a run's own (list[Tick]), or partial records
@@ -63,6 +73,16 @@ def tick_record(
     active: int | None = None,
     breaker_open: bool = False,
     source_n: int = 0,
+    latency_p90_s: float | None = None,
+    prompt_tok_s: float | None = None,
+    completion_tok_s: float | None = None,
+    tok_metric: str = "rows",
+    phase: str | None = None,
+    ceiling: int | None = None,
+    paused_s: float = 0.0,
+    err_429: int = 0,
+    err_5xx: int = 0,
+    decisions: list[dict[str, Any]] | None = None,
 ) -> Tick:
     return {
         "t": round(t, 1),
@@ -77,8 +97,17 @@ def tick_record(
         "retries": retries,
         "input_bound": input_bound,
         "tok_s": None if tok_s is None else round(tok_s, 1),
+        "prompt_tok_s": None if prompt_tok_s is None else round(prompt_tok_s, 1),
+        "completion_tok_s": None if completion_tok_s is None else round(completion_tok_s, 1),
+        "tok_metric": tok_metric,
         "reason": reason,
+        "phase": phase,
+        "ceiling": ceiling,
+        "paused_s": round(paused_s, 3),
+        "err_429": err_429,
+        "err_5xx": err_5xx,
         "latency_s": None if latency_s is None else round(latency_s, 3),
+        "latency_p90_s": None if latency_p90_s is None else round(latency_p90_s, 3),
         "bound_by": bound_by,
         "source_s": round(source_s, 3),
         "source_n": source_n,
@@ -87,6 +116,7 @@ def tick_record(
         "prep_n": prep_n,
         "prep_workers": prep_workers,
         "loop_lag_s": round(loop_lag_s, 3),
+        "decisions": [] if decisions is None else decisions,
     }
 
 

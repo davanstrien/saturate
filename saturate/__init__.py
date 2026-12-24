@@ -530,6 +530,18 @@ async def _periodic_telemetry(
                 await writer  # never two writers on one file, even when exiting on error
 
 
+def _describe_controller(ctrl: object) -> str:
+    """Compact controller fingerprint for Stats/stats.json."""
+    cls = type(ctrl).__name__
+    if isinstance(ctrl, Fixed):
+        return f"Fixed({ctrl.n})"
+    if isinstance(ctrl, Auto):
+        return f"Auto(min={ctrl.min},max={ctrl.max},initial={ctrl.initial})"
+    if hasattr(ctrl, "min_limit") and hasattr(ctrl, "max_limit") and hasattr(ctrl, "initial"):
+        return f"{cls}(min={ctrl.min_limit},max={ctrl.max_limit},initial={ctrl.initial})"
+    return cls
+
+
 def _done_line(stats: Stats) -> str:
     """Human-facing one-line summary logged at the end of pump()."""
     parts = [
@@ -673,6 +685,13 @@ async def _pump(
         )
     stats.elapsed_s = round(time.monotonic() - t0, 2)
     stats.final_limit = limiter.limit
+    ctrl_obj = getattr(limiter, "controller", None)
+    stats.controller = _describe_controller(ctrl_obj) if ctrl_obj is not None else ""
+    lat50 = getattr(limiter, "latency_s", None)
+    lat90 = getattr(limiter, "latency_p90_s", None)
+    stats.latency_p50_s = None if lat50 is None else round(float(lat50), 3)
+    stats.latency_p90_s = None if lat90 is None else round(float(lat90), 3)
+    stats.decisions_total = sum(len(t.get("decisions", ())) for t in limiter.ticks)
     stats.retries = getattr(limiter, "retries_total", 0)  # an embedder's own limiter may count none
     stats.bound_by = bound_by_counts(limiter.ticks)
     stats.input_bound = any(t.get("input_bound") for t in limiter.ticks)  # CONTRACT §7: from the ticks

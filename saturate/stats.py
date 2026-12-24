@@ -31,6 +31,10 @@ class Stats:
     completion_tokens: int = 0
     elapsed_s: float = 0.0
     final_limit: int = 0  # the window at the end (maybe mid-trial); Auto(initial=final_limit) starts near it
+    controller: str = ""  # compact controller fingerprint (e.g. "EventAuto(min=1,max=512,initial=16)")
+    latency_p50_s: float | None = None  # end-of-run p50 request latency in seconds
+    latency_p90_s: float | None = None  # end-of-run p90 request latency in seconds
+    decisions_total: int = 0  # discrete controller evaluation/cut/pause decisions recorded across the run
     input_bound: bool = False
     breaker_opens: int = 0
     retries: int = 0  # retry attempts over the run (a row that failed three times and then succeeded: 3)

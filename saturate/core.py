@@ -62,6 +62,8 @@ class _TickCounts:
     token_successes: int = 0  # successes that reported any token count (even 0)
     backpressure: int = 0  # rows, not attempts: each row reports its pressure once
     retries: int = 0
+    err_429: int = 0
+    err_5xx: int = 0
     latencies: list[float] = dataclasses.field(default_factory=list)
 
 
@@ -249,6 +251,9 @@ class _LimiterWireEvents:
         if self._live_wire > 0:
             self._live_wire -= 1
         try:
+            prev_limit = self._limiter.limit
+            dec_buf = getattr(self._ctrl, "_decisions", None)
+            prev_decs = len(dec_buf) if isinstance(dec_buf, list) else None
             new_limit = self._validate_limit(
                 self._call_ctrl(
                     "on_complete",
@@ -265,8 +270,14 @@ class _LimiterWireEvents:
                 "on_complete",
             )
             self._limiter._capacity.total_tokens = new_limit
-            reason = str(self._call_ctrl("last_reason", lambda: self._ctrl.last_reason))
-            self._record_reason(reason)
+            decided = (
+                (len(dec_buf) > prev_decs)
+                if (isinstance(dec_buf, list) and prev_decs is not None)
+                else (new_limit != prev_limit or outcome in ("rate_limited", "server_error"))
+            )
+            if decided:
+                reason = str(self._call_ctrl("last_reason", lambda: self._ctrl.last_reason))
+                self._record_reason(reason)
         finally:
             self._pulse()
 
@@ -552,6 +563,10 @@ class AdaptiveLimiter:
         if attempt.retry:
             counts.retries += 1
             self.retries_total += 1
+        if attempt.outcome == "rate_limited":
+            counts.err_429 += 1
+        elif attempt.outcome == "server_error":
+            counts.err_5xx += 1
 
     def note_source_wait(self, seconds: float) -> None:
         """Time the source iterator took to yield a row."""
@@ -816,6 +831,40 @@ class AdaptiveLimiter:
         tick_tok_s: float | None = (
             total_tok_s if (counts.token_successes > 0 or self._token_metric != "rows") else None
         )
+        has_tok = counts.token_successes > 0 or self._token_metric != "rows"
+        prompt_tok_s: float | None = (counts.prompt_tokens / dt if dt > 0 else 0.0) if has_tok else None
+        comp_tok_s: float | None = (counts.completion_tokens / dt if dt > 0 else 0.0) if has_tok else None
+        tick_decisions: list[dict[str, Any]] = []
+        tick_paused_s = 0.0
+        tick_phase: str | None = None
+        tick_ceiling: int | None = None
+        if self._is_event:
+            raw_phase = getattr(self.controller, "phase", None)
+            tick_phase = str(raw_phase) if raw_phase is not None else None
+            raw_ceil = getattr(self.controller, "ceiling", None)
+            tick_ceiling = int(raw_ceil) if isinstance(raw_ceil, int) else None
+            drain_p = getattr(self.controller, "drain_paused_s", None)
+            if callable(drain_p):
+                tick_paused_s = float(drain_p())
+            drain_d = getattr(self.controller, "drain_decisions", None)
+            if callable(drain_d):
+                raw_decs = drain_d()
+                for d in raw_decs:
+                    d_copy = dict(d)
+                    if "t" in d_copy and isinstance(d_copy["t"], (int, float)):
+                        d_copy["t"] = round(max(0.0, float(d_copy["t"]) - self._t0), 2)
+                    tick_decisions.append(d_copy)
+            tick_tok_metric = (
+                "tokens"
+                if (counts.comp_token_successes > 0 or counts.prompt_token_successes > 0)
+                else ("rows" if counts.successes > 0 else self._token_metric)
+            )
+        else:
+            if isinstance(self.controller, Auto):
+                tick_phase = type(self.controller.state.phase).__name__.lower()
+                c_obj = self.controller.state.ceiling
+                tick_ceiling = c_obj.limit if c_obj is not None else None
+            tick_tok_metric = self._token_metric if obs_tok_s is not None else "rows"
         rec = tick_record(
             now - self._t0,
             tick_limit,
@@ -839,6 +888,16 @@ class AdaptiveLimiter:
             active=self.active if self._track_active else None,
             breaker_open=breaker_paused,
             source_n=self._source_n,
+            latency_p90_s=latency_p90_s,
+            prompt_tok_s=prompt_tok_s,
+            completion_tok_s=comp_tok_s,
+            tok_metric=tick_tok_metric,
+            phase=tick_phase,
+            ceiling=tick_ceiling,
+            paused_s=tick_paused_s,
+            err_429=counts.err_429,
+            err_5xx=counts.err_5xx,
+            decisions=tick_decisions,
         )
         self.ticks.append(rec)
         if self.on_tick:

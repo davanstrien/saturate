@@ -50,8 +50,17 @@ CONTRACT_TICK_KEYS = {
     "retries",
     "input_bound",
     "tok_s",
+    "prompt_tok_s",
+    "completion_tok_s",
+    "tok_metric",
     "reason",
+    "phase",
+    "ceiling",
+    "paused_s",
+    "err_429",
+    "err_5xx",
     "latency_s",
+    "latency_p90_s",
     "bound_by",
     "source_s",
     "source_n",
@@ -60,6 +69,7 @@ CONTRACT_TICK_KEYS = {
     "prep_n",
     "prep_workers",
     "loop_lag_s",
+    "decisions",
 }
 
 
@@ -117,8 +127,15 @@ def test_pump_real_http_stub_server_e2e_and_contract_telemetry(tmp_path: Path, m
         assert set(rec.keys()) == CONTRACT_TICK_KEYS
         assert isinstance(rec["limit"], int) and rec["limit"] >= 1
         assert isinstance(rec["next_limit"], int) and rec["next_limit"] >= 1
+        assert rec["phase"] in ("ramp", "steady", "probe_up", "probe_down")
+        assert isinstance(rec["decisions"], list)
         assert isinstance(rec["reason"], str) and rec["reason"]
         assert isinstance(rec["breaker_open"], bool)
+    assert any(rec["prompt_tok_s"] is not None and rec["prompt_tok_s"] > 0 for rec in lines)
+    assert any(rec["completion_tok_s"] is not None and rec["completion_tok_s"] > 0 for rec in lines)
+    assert any(rec["latency_p90_s"] is not None for rec in lines)
+    assert stats.controller == "EventAuto(min=1,max=64,initial=4)"
+    assert stats.latency_p50_s is not None and stats.latency_p90_s is not None
 
 
 def test_pump_event_auto_fail_fast_writes_zero_errors_and_no_leak(tmp_path: Path):
@@ -208,6 +225,12 @@ def test_pump_event_auto_429_and_cut_bp_telemetry(tmp_path: Path, monkeypatch):
     assert stats.rows_failed == 0
     assert ctrl.in_flight == 0
     assert stats.cut_reasons.get("cut:bp", 0) >= 1
+    tfiles = list((out / "__saturate" / "telemetry").glob("telemetry-*.jsonl"))
+    ticks = [json.loads(line) for line in tfiles[0].read_text().splitlines() if line.strip()]
+    assert sum(t["err_429"] for t in ticks) >= 1
+    decs = [d for t in ticks for d in t["decisions"]]
+    assert any(d["reason"] == "cut:bp" for d in decs)
+    assert stats.decisions_total == len(decs)
 
 
 def test_custom_event_controller_plugs_into_pump(tmp_path: Path):

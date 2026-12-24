@@ -240,14 +240,20 @@ controller tick (~2 s), rewritten periodically and once more on normal exit.
 | `retries` | retry attempts started this tick (`bp` counts each row once; this counts every resend) |
 | `input_bound` | `true` when `bound_by` is `source`, `prep`, or `sink` with `inflight < 0.5 * limit` |
 | `tok_s` | delivered tokens/sec this tick (`null` when responses report no token usage) |
+| `prompt_tok_s` / `completion_tok_s` | delivered prompt / completion tokens/sec this tick (`null` when responses report no token usage) |
+| `tok_metric` | active throughput unit for this tick (`completion`, `prompt`, `tokens`, or `rows`) |
 | `reason` | controller decision (`hold`, `trial:up`, `trial:down`, `trial:inconclusive`, `revert`, `cut:*`, `hold:*`; unknown values are not errors — treat as hold) |
-| `latency_s` | p50 duration of recent successful attempts alone (`null` before first success) |
+| `phase` / `ceiling` | controller phase (`ramp`, `steady`, `probe_up`, `probe_down`, `trial`, `settling`, or `null`) / active concurrency ceiling (`null` when uncapped) |
+| `paused_s` | seconds spent paused by controller backpressure inside this tick (`0.0` when unpaused) |
+| `err_429` / `err_5xx` | HTTP 429 / saturation 5xx & transport-error attempt counts observed this tick |
+| `latency_s` / `latency_p90_s` | p50 / p90 duration of recent successful attempts alone (`null` before first success) |
 | `bound_by` | bottleneck verdict (`engine`, `source`, `prep`, `sink`, `loop`, or `null`) |
 | `source_s` / `prep_s` | seconds in source iterator / `to_request` (`prep_s` summed across prepare workers) |
 | `source_n` | rows read from the source iterator this tick |
 | `sink_s` | seconds new rows waited for backlog room because the writer was behind |
 | `prep_n` / `prep_workers` | `to_request` calls measured this tick / worker threads (`0` = event loop) |
 | `loop_lag_s` | seconds the event loop was blocked this tick (tick-period overrun or on-loop `parse`) |
+| `decisions` | list of discrete controller decisions (`old`, `new`, `reason`, `phase`, `rate`, `base`, `ratio`, `metric`, `avg_c`, `cohort_ok`, `busy_s`, `ceil`, `pause_s`, `ra_s`) recorded during this tick (`[]` on quiet ticks) |
 
 ## 7. Agent stdout / stderr
 
@@ -259,6 +265,8 @@ stdout). Human logs and hints go to stderr via the `saturate` logger.
 
 `Stats` keys: `rows_total`, `rows_done_prior`, `rows_errored_prior`, `rows_processed`,
 `rows_failed`, `rows_deduped`, `prompt_tokens`, `completion_tokens`, `elapsed_s`, `final_limit`,
+`controller` (compact controller fingerprint), `latency_p50_s` (end-of-run p50 latency),
+`latency_p90_s` (end-of-run p90 latency), `decisions_total` (discrete controller decisions recorded),
 `input_bound` (`true` if any tick was `input_bound`), `breaker_opens`, `retries`, `hints`,
 `tokens_per_sec`, `rows_per_sec` (successful rows per elapsed second), `cut_reasons` (counts by
 telemetry `cut:*` reason), `bound_by` (counts by verdict, excluding `null`), `finish_reasons`

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import random
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 EventOutcome = Literal["success", "rate_limited", "server_error", "client_error"]
 
@@ -146,6 +146,66 @@ class EventAuto:
         self._consec_err = 0
         self._pace_left = 0
 
+        # Compact per-decision telemetry buffer (drained per tick by AdaptiveLimiter)
+        self._decisions: list[dict[str, Any]] = []
+        self._paused_acc_s = 0.0
+
+    def drain_decisions(self) -> list[dict[str, Any]]:
+        """Return and clear discrete controller decisions recorded since the last drain."""
+        out = self._decisions
+        self._decisions = []
+        return out
+
+    def drain_paused_s(self) -> float:
+        """Return and clear accumulated controller-paused seconds since the last drain."""
+        val = self._paused_acc_s
+        self._paused_acc_s = 0.0
+        return val
+
+    def _record_decision(
+        self,
+        now: float,
+        old_limit: int,
+        *,
+        rate: float | None = None,
+        base_rate: float | None = None,
+        ratio: float | None = None,
+        metric: str | None = None,
+        avg_c: float | None = None,
+        cohort_ok: int = 0,
+        busy_s: float = 0.0,
+        retry_after_s: float | None = None,
+    ) -> None:
+        if len(self._decisions) >= 256:
+            return
+        self._decisions.append(
+            {
+                "t": round(now, 3) if math.isfinite(now) else 0.0,
+                "old": old_limit,
+                "new": self._limit,
+                "reason": self._last_reason,
+                "phase": self._phase,
+                "rate": None if (rate is None or not math.isfinite(rate)) else round(rate, 2),
+                "base": None if (base_rate is None or not math.isfinite(base_rate)) else round(base_rate, 2),
+                "ratio": None if (ratio is None or not math.isfinite(ratio)) else round(ratio, 3),
+                "metric": metric,
+                "avg_c": None if (avg_c is None or not math.isfinite(avg_c)) else round(avg_c, 2),
+                "cohort_ok": cohort_ok,
+                "busy_s": round(busy_s, 3) if math.isfinite(busy_s) else 0.0,
+                "ceil": self._ceiling,
+                "pause_s": (
+                    round(max(0.0, self._paused_until - now), 3)
+                    if math.isfinite(now) and math.isfinite(self._paused_until)
+                    else 0.0
+                ),
+                "ra_s": (
+                    None
+                    if (retry_after_s is None or not math.isfinite(retry_after_s))
+                    else round(retry_after_s, 3)
+                ),
+            }
+        )
+
     def _reset_acc(self) -> None:
         self._busy_s = 0.0
         self._area = 0.0
@@ -224,8 +284,10 @@ class EventAuto:
         if self._phase in ("probe_up", "probe_down") and self._base is not None:
             opened = self._epoch_opened if self._epoch_opened is not None else now
             if now - opened >= STARVE_PROBE_S:
+                old_limit = self._limit
                 self._last_reason = "trial:inconclusive"
                 self._enter_steady(self._base_limit, self._base, self._phase, now=now)
+                self._record_decision(now, old_limit)
                 return self._limit
         self._reset_epoch(now)
         return self._limit
@@ -233,6 +295,7 @@ class EventAuto:
     def note_pause(self, now: float) -> int:
         """Record circuit-breaker outage pause; clear 5xx outage ceiling and revert active probes."""
         now = self._advance(now)
+        old_limit = self._limit
         if self._ceiling_from_5xx or now < self._backoff_until:
             self._ceiling = None
             self._ceiling_from_5xx = False
@@ -246,6 +309,7 @@ class EventAuto:
         else:
             self._reset_epoch(now)
         self._last_reason = "hold:breaker"
+        self._record_decision(now, old_limit)
         return self._limit
 
     def on_complete(
@@ -316,6 +380,12 @@ class EventAuto:
             return self._last_t
         prev_t = self._last_t
         self._last_t = now
+        if self._paused_until > prev_t:
+            p_dt = min(now, self._paused_until) - prev_t
+            if p_dt > 0.0 and math.isfinite(p_dt):
+                new_p = self._paused_acc_s + p_dt
+                if math.isfinite(new_p):
+                    self._paused_acc_s = new_p
         # Split intervals spanning `paused_until` so paused time never inflates `_busy_s`/`_area`.
         if 0 < self._in_flight <= self._limit and self._epoch_dispatched > 0 and now > self._paused_until:
             eff_start = prev_t if self._paused_until <= prev_t else self._paused_until
@@ -377,8 +447,10 @@ class EventAuto:
             return False
         opened = self._epoch_opened if self._epoch_opened is not None else now
         if now - opened >= STARVE_PROBE_S:
+            old_limit = self._limit
             self._last_reason = "trial:inconclusive"
             self._enter_steady(self._base_limit, self._base, self._phase, now=now)
+            self._record_decision(now, old_limit)
             return True
         return False
 
@@ -421,9 +493,11 @@ class EventAuto:
         bo_dl = _safe_deadline(now, max(PAUSE_S, ra))
         if bo_dl is not None:
             self._backoff_until = bo_dl
+        old_limit = self._limit
         self._consec_err = 0
         self._last_reason = "cut:bp" if is_429 else "cut:5xx"
         self._enter_steady(new_limit, base=None, next_probe="probe_up", now=now)
+        self._record_decision(now, old_limit, retry_after_s=ra if ra > 0.0 else None)
 
     def _reading(self) -> tuple[float, str] | None:
         if not math.isfinite(self._busy_s) or self._busy_s <= 0.0 or self._cohort_ok <= 0:
@@ -457,10 +531,15 @@ class EventAuto:
             or self._busy_s < MIN_WINDOW_S
         ):
             return
-        if (self._area / self._busy_s) / self._limit < UTIL_MIN:
+        avg_c = self._area / self._busy_s
+        cohort_ok = self._cohort_ok
+        busy_s = self._busy_s
+        old_limit = self._limit
+        if avg_c / self._limit < UTIL_MIN:
             if self._phase in ("probe_up", "probe_down"):
                 self._last_reason = "trial:inconclusive"
                 self._enter_steady(self._base_limit, self._base, self._phase, now=now)
+                self._record_decision(now, old_limit, avg_c=avg_c, cohort_ok=cohort_ok, busy_s=busy_s)
             else:
                 self._last_reason = "hold:underused"
                 self._reset_epoch(now)
@@ -473,8 +552,13 @@ class EventAuto:
         if self._base is not None and self._base[1] != cur[1]:
             self._last_reason = "hold"
             self._enter_steady(self._limit, cur, "probe_up", now=now)
+            self._record_decision(
+                now, old_limit, rate=cur[0], metric=cur[1], avg_c=avg_c, cohort_ok=cohort_ok, busy_s=busy_s
+            )
             return
 
+        base_before = None if self._base is None else self._base[0]
+        ratio_log: float | None = None
         cap = self._cap(now)
         if self._phase == "ramp":
             if self._base is None:
@@ -485,8 +569,18 @@ class EventAuto:
                 else:
                     self._last_reason = "trial:up"
                     self._set_limit(_up(self._limit, 2.0, cap), now)
+                self._record_decision(
+                    now,
+                    old_limit,
+                    rate=cur[0],
+                    metric=cur[1],
+                    avg_c=avg_c,
+                    cohort_ok=cohort_ok,
+                    busy_s=busy_s,
+                )
                 return
             ratio = cur[0] / self._base[0]
+            ratio_log = ratio
             if ratio >= GAIN_BAR:
                 prev = self._base_limit
                 self._base_limit, self._base = self._limit, cur
@@ -499,6 +593,17 @@ class EventAuto:
             else:
                 self._last_reason = "revert"
                 self._enter_steady(self._base_limit, self._base, "probe_down", steady_n=1, now=now)
+            self._record_decision(
+                now,
+                old_limit,
+                rate=cur[0],
+                base_rate=base_before,
+                ratio=ratio_log,
+                metric=cur[1],
+                avg_c=avg_c,
+                cohort_ok=cohort_ok,
+                busy_s=busy_s,
+            )
         elif self._phase == "steady":
             self._base = cur if self._base is None else (0.5 * cur[0] + 0.5 * self._base[0], cur[1])
             self._steady_n += 1
@@ -523,12 +628,24 @@ class EventAuto:
             else:
                 self._steady_n = 0
                 self._last_reason = "hold"
+                return
+            self._record_decision(
+                now,
+                old_limit,
+                rate=cur[0],
+                base_rate=self._base[0],
+                metric=cur[1],
+                avg_c=avg_c,
+                cohort_ok=cohort_ok,
+                busy_s=busy_s,
+            )
         elif self._phase == "probe_up":
             if self._base is None:
                 self._last_reason = "hold"
                 self._enter_steady(self._limit, cur, "probe_down", now=now)
                 return
             ratio = cur[0] / self._base[0]
+            ratio_log = ratio
             if ratio >= GAIN_BAR:
                 prev = self._base_limit
                 self._base_limit, self._base = self._limit, cur
@@ -542,12 +659,24 @@ class EventAuto:
             else:
                 self._last_reason = "revert"
                 self._enter_steady(self._base_limit, self._base, "probe_down", now=now)
+            self._record_decision(
+                now,
+                old_limit,
+                rate=cur[0],
+                base_rate=base_before,
+                ratio=ratio_log,
+                metric=cur[1],
+                avg_c=avg_c,
+                cohort_ok=cohort_ok,
+                busy_s=busy_s,
+            )
         else:  # probe_down
             if self._base is None:
                 self._last_reason = "hold"
                 self._enter_steady(self._limit, cur, "probe_up", now=now)
                 return
-            if cur[0] / self._base[0] >= DROP_FLOOR:
+            ratio_log = cur[0] / self._base[0]
+            if ratio_log >= DROP_FLOOR:
                 self._base_limit, self._base = self._limit, cur
                 if self._base_limit > self.min_limit:
                     self._last_reason = "trial:down"
@@ -558,3 +687,14 @@ class EventAuto:
             else:
                 self._last_reason = "revert"
                 self._enter_steady(self._base_limit, self._base, "probe_up", now=now)
+            self._record_decision(
+                now,
+                old_limit,
+                rate=cur[0],
+                base_rate=base_before,
+                ratio=ratio_log,
+                metric=cur[1],
+                avg_c=avg_c,
+                cohort_ok=cohort_ok,
+                busy_s=busy_s,
+            )

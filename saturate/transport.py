@@ -865,7 +865,14 @@ async def call_endpoint(
                     last_kind = result.kind
                     return fail_out()
 
-                observe(Attempt(pressure=result.pressure and not pressured))
+                if result.kind == "http 429":
+                    fail_outcome: Literal["rate_limited", "server_error", "client_error"] = "rate_limited"
+                elif result.breaker_fail and result.pressure:
+                    fail_outcome = "server_error"
+                else:
+                    fail_outcome = "client_error"
+
+                observe(Attempt(pressure=result.pressure and not pressured, outcome=fail_outcome))
                 pressured = pressured or result.pressure
 
                 bad_ra_trial = excessive_retry_after(result, is_trial=slot.is_trial)
@@ -892,16 +899,10 @@ async def call_endpoint(
                     elif not stale and not (bad_ra_trial is not None or rogue_ra):
                         ep = wire_epoch
                         wire_epoch = None
-                        if result.kind == "http 429":
-                            ev_out: Literal["rate_limited", "server_error", "client_error"] = "rate_limited"
-                        elif result.breaker_fail and result.pressure:
-                            ev_out = "server_error"
-                        else:
-                            ev_out = "client_error"
                         wire_events.complete(
                             ep,
                             elapsed,
-                            ev_out,
+                            fail_outcome,
                             retry_after_s=result.retry_after,
                             is_retry=attempt_is_retry,
                         )

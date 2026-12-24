@@ -486,3 +486,33 @@ def test_ramp_429_reverts_to_base_limit_and_reading_guards():
     c4._epoch_dispatched = 0
     c4._advance(8.0)
     assert c4._busy_s == 0.0 and c4._area == 0.0
+
+
+def test_event_auto_decision_trace_and_paused_s_telemetry():
+    """Verify EventAuto records compact structured decisions and exact paused seconds."""
+    c = EventAuto(min_limit=1, max_limit=64, initial=4, seed=0)
+    t = _eval_at_rate(c, 0.0, tok_per_s=400.0)
+    decs = c.drain_decisions()
+    assert len(decs) == 1
+    d0 = decs[0]
+    assert d0["old"] == 4 and d0["new"] == 8 and d0["reason"] == "trial:up"
+    assert d0["phase"] == "ramp" and d0["metric"] == "tokens"
+    assert d0["rate"] is not None and d0["rate"] > 0 and d0["cohort_ok"] > 0
+    # Second drain is empty
+    assert c.drain_decisions() == []
+
+    # Trigger 429 with explicit Retry-After and advance through pause -> paused_s matches!
+    ep = c.on_start(t)
+    c.on_complete(t + 0.1, ep, 0.1, "rate_limited", retry_after_s=1.0)
+    cut_decs = c.drain_decisions()
+    assert len(cut_decs) == 1
+    assert cut_decs[0]["reason"] == "cut:bp"
+    assert cut_decs[0]["ra_s"] == 1.0
+    assert cut_decs[0]["pause_s"] >= 1.0
+    assert cut_decs[0]["ceil"] == 8
+
+    # Advance past paused_until and verify drained paused_s matches exact paused interval!
+    pause_len = c.paused_until - (t + 0.1)
+    c._advance(c.paused_until + 0.5)
+    assert math.isclose(c.drain_paused_s(), pause_len, rel_tol=1e-6)
+    assert c.drain_paused_s() == 0.0

@@ -377,8 +377,8 @@ def test_quantitative_hardcap_walkdown_prevents_l6_overshoot(
     """On ANY flat hard-capped server (like vLLM `--max-num-seqs 32`), EventAuto must walk down
     near the true cap (`final_limit <= 2.2 * max_seqs`) instead of getting stuck at 4x overshoot."""
     rng = random.Random(seed)
-    # Give >=45 full server batches and >=55s virtual time so walk-down has room to converge
-    n_rows = max(45 * max_seqs, min(2200, int(55.0 * max_seqs / base_lat)))
+    # Give >=90 full batches (~90s virtual time) so 4x overshoot can walk down even past a noisy probe
+    n_rows = max(90 * max_seqs, min(2500, int(90.0 * max_seqs / base_lat)))
     spec = ServerSpec(
         name=f"hardcap_{max_seqs}",
         max_seqs=max_seqs,
@@ -407,7 +407,7 @@ def test_quantitative_hardcap_walkdown_prevents_l6_overshoot(
     settled = ctrl._phase.base_limit if isinstance(ctrl._phase, _Probe) else ctrl.limit
     overshoot = settled / max_seqs
     target(overshoot, label="hardcap_settled_overshoot_ratio")
-    assert overshoot <= 2.5, (
+    assert overshoot <= 2.0, (
         f"EventAuto stuck above hard cap: settled={settled}, final={ctrl.limit}, max_seqs={max_seqs} "
         f"(overshoot={overshoot:.2f}x, base_lat={base_lat}s)"
     )

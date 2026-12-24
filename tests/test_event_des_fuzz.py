@@ -42,7 +42,14 @@ from hypothesis.stateful import (
 
 import saturate.core as core_mod
 import saturate.transport as transport_mod
-from saturate.controller_v2 import AttemptEvent, EventAuto, EventOutcome
+from saturate.controller_v2 import (
+    AttemptEvent,
+    EventAuto,
+    EventOutcome,
+    _EpochWindow,
+    _OverloadState,
+    _safe_deadline,
+)
 from saturate.core import AdaptiveClient
 from saturate.http import Timeouts
 from saturate.transport import FatalTransportError, Request
@@ -618,3 +625,168 @@ def test_metamorphic_fault_monotonicity(wave_idx: int, seed: int) -> None:
     clean = _drive_waves(inject_429_at=None, seed=seed)
     faulted = _drive_waves(inject_429_at=wave_idx, seed=seed)
     assert faulted[wave_idx][0] <= clean[wave_idx][0]
+
+
+# --- Layer E: Encapsulated Component State Machines (_EpochWindow & _OverloadState)
+
+
+class EpochWindowMachine(RuleBasedStateMachine):
+    """Fuzzes `_EpochWindow` directly under extreme floats, NaN/inf, overflow, and mixed tokens."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.win = _EpochWindow()
+
+    @rule(
+        dt=st.sampled_from([0.0, 1e-9, 0.25, 2.0, 1e308, -1.0, float("nan"), float("inf")]),
+        in_flight=st.integers(min_value=0, max_value=512),
+    )
+    def accumulate(self, dt: float, in_flight: int) -> None:
+        self.win.accumulate_time(dt, in_flight)
+
+    @rule(
+        is_cohort=st.booleans(),
+        lat=st.sampled_from([0.0, 1e-6, 0.2, 5.0, 1e308, -1.0, float("nan"), float("inf")]),
+        pt=st.sampled_from([None, 0, -5, 100, 10**9]),
+        ct=st.sampled_from([None, 0, -5, 200, 10**9]),
+    )
+    def record(self, is_cohort: bool, lat: float, pt: int | None, ct: int | None) -> None:
+        self.win.record_success(
+            is_cohort=is_cohort,
+            latency_s=lat,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+        )
+
+    @rule(in_flight=st.integers(min_value=0, max_value=64))
+    def reset_win(self, in_flight: int) -> None:
+        prev_ep = self.win.epoch
+        self.win.reset(in_flight=in_flight)
+        assert self.win.epoch == prev_ep + 1
+        assert self.win.had_old_inflight is (in_flight > 0)
+
+    @invariant()
+    def window_invariants(self) -> None:
+        w = self.win
+        assert 0 <= w.work_n <= w.cohort_ok <= w.all_ok
+        assert math.isfinite(w.busy_s) and w.busy_s >= 0.0
+        assert math.isfinite(w.area) and w.area >= 0.0
+        assert math.isfinite(w.work_tok) and w.work_tok >= 0.0
+        assert math.isfinite(w.work_lat) and w.work_lat >= 0.0
+        r = w.reading()
+        if r is not None:
+            assert math.isfinite(r.rate) and r.rate > 0.0
+            assert r.metric in ("weighted_tokens", "rows")
+            assert math.isfinite(r.avg_inflight) and r.avg_inflight >= 0.0
+            assert r.cohort_completions == w.cohort_ok > 0
+            assert r.window_busy_s == w.busy_s > 0.0
+            if r.metric == "weighted_tokens":
+                assert r.mean_latency_s is not None and r.mean_latency_s > 0.0
+                assert r.mean_work_tokens is not None and r.mean_work_tokens > 0.0
+                expected = r.avg_inflight * r.mean_work_tokens / r.mean_latency_s
+                if math.isfinite(expected):
+                    assert math.isclose(r.rate, expected, rel_tol=1e-9)
+
+
+TestEpochWindow = EpochWindowMachine.TestCase
+TestEpochWindow.settings = settings(
+    max_examples=100 if _DEEP else 35,
+    stateful_step_count=50 if _DEEP else 25,
+    deadline=None,
+)
+
+
+class OverloadStateMachine(RuleBasedStateMachine):
+    """Fuzzes `_OverloadState` directly: pacing isolation, drain-pause accumulation bounds,
+    ceiling expiry, and breaker-pause clearing."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ov = _OverloadState()
+        self.lo = 1
+        self.hi = 64
+        self.t = 0.0
+        self.t0 = 0.0
+
+    @initialize(
+        lo=st.integers(min_value=1, max_value=8),
+        span=st.integers(min_value=0, max_value=128),
+        t0=st.floats(min_value=0.0, max_value=1e6, allow_nan=False, allow_infinity=False),
+    )
+    def init_ov(self, lo: int, span: int, t0: float) -> None:
+        self.ov = _OverloadState()
+        self.lo = lo
+        self.hi = lo + span
+        self.t = t0
+        self.t0 = t0
+
+    @rule(
+        dt=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+        limit=st.integers(min_value=1, max_value=128),
+    )
+    def advance_and_pace(self, dt: float, limit: int) -> None:
+        prev = self.t
+        self.t += dt
+        self.ov.record_drain_pause_dt(prev, self.t)
+        acc_before = self.ov.paused_acc_s
+        self.ov.consume_pace_on_start(self.t, limit)
+        # Pacing NEVER adds to drain-pause accumulator!
+        assert self.ov.paused_acc_s == acc_before
+
+    @rule(
+        pause_dur=st.floats(min_value=0.0, max_value=60.0, allow_nan=False, allow_infinity=False),
+        pace_n=st.integers(min_value=0, max_value=32),
+        ceil_val=st.integers(min_value=1, max_value=200),
+        ceil_dur=st.floats(min_value=0.0, max_value=30.0, allow_nan=False, allow_infinity=False),
+        from_5xx=st.booleans(),
+    )
+    def inject_overload(
+        self, pause_dur: float, pace_n: int, ceil_val: int, ceil_dur: float, from_5xx: bool
+    ) -> None:
+        dl = _safe_deadline(self.t, pause_dur)
+        if dl is not None:
+            self.ov.drain_pause_until = max(self.ov.drain_pause_until, dl)
+        self.ov.pace_tokens = pace_n
+        self.ov.ceiling = ceil_val
+        cdl = _safe_deadline(self.t, ceil_dur)
+        if cdl is not None:
+            self.ov.ceiling_until = cdl
+        self.ov.ceiling_from_5xx = from_5xx
+        bdl = _safe_deadline(self.t, max(2.0, pause_dur))
+        if bdl is not None:
+            self.ov.backoff_until = bdl
+
+    @rule(dt=st.floats(min_value=0.0, max_value=20.0, allow_nan=False, allow_infinity=False))
+    def breaker_pause(self, dt: float) -> None:
+        prev = self.t
+        self.t += dt
+        self.ov.record_drain_pause_dt(prev, self.t)
+        was_5xx = self.ov.ceiling_from_5xx
+        in_bo = self.t < self.ov.backoff_until
+        self.ov.clear_on_breaker_pause(self.t)
+        assert self.ov.drain_pause_until == float("-inf")
+        assert self.ov.pace_until == float("-inf")
+        assert self.ov.pace_tokens == 0
+        assert self.ov.consec_fresh_5xx == 0
+        if was_5xx or in_bo:
+            assert self.ov.ceiling is None
+
+    @invariant()
+    def overload_invariants(self) -> None:
+        ov = self.ov
+        assert ov.pace_tokens >= 0
+        assert ov.consec_fresh_5xx >= 0
+        assert not math.isnan(ov.paused_until)
+        assert not (math.isinf(ov.paused_until) and ov.paused_until > 0.0)
+        assert ov.paused_until == max(ov.drain_pause_until, ov.pace_until)
+        assert 0.0 <= ov.paused_acc_s <= (self.t - self.t0) + 1e-6
+        cap = ov.cap(self.t, self.lo, self.hi)
+        assert self.lo <= cap <= self.hi
+
+
+TestOverloadState = OverloadStateMachine.TestCase
+TestOverloadState.settings = settings(
+    max_examples=100 if _DEEP else 35,
+    stateful_step_count=50 if _DEEP else 25,
+    deadline=None,
+)

@@ -817,4 +817,34 @@ def test_dataclass_and_slots_custom_controllers_push_signal_and_short_run_tail(c
                 lim2.observe(Attempt(ok=True, latency_s=0.02))
         assert any("slot.complete" in r.message for r in caplog.records)
 
+        # Double slot.complete() raises RuntimeError without double-counting telemetry,
+        # and split-token Attempt(ok=True, completion_tokens=20) propagates tokens_total cleanly!
+        c_tok = EventAuto(min_limit=1, max_limit=8, initial=4, seed=0)
+        async with AdaptiveLimiter(window=c_tok) as lim3:
+            async with lim3.slot() as s:
+                s.complete(Attempt(ok=True, latency_s=0.05, completion_tokens=20))
+                with pytest.raises(RuntimeError, match="exactly once"):
+                    s.complete(Attempt(ok=True, latency_s=0.05, completion_tokens=20))
+            assert lim3.tokens_total == 20
+            assert c_tok._win.work_tok == 20.0
+
+        # Dead tick loop during long pause wakes wire waiters promptly!
+        class CrashTickCtrl(EventAuto):
+            pass
+
+        c_crash = CrashTickCtrl(min_limit=1, max_limit=8, initial=4, seed=0)
+
+        def _boom_tick(_tk: Any) -> None:
+            raise RuntimeError("tick crashed")
+
+        async with AdaptiveLimiter(window=c_crash, on_tick=_boom_tick) as lim4:
+            c_crash._ov.drain_pause_until = time.monotonic() + 30.0
+            t0 = time.monotonic()
+            # Trigger tick failure directly via cancelling/raising on _task
+            lim4._task.cancel()  # type: ignore[union-attr]
+            with pytest.raises(FatalTransportError):
+                async with lim4.slot():
+                    pass
+            assert time.monotonic() - t0 < 1.0
+
     asyncio.run(_run())

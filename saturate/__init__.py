@@ -36,7 +36,7 @@ from saturate._protocol import (
 from saturate._protocol import RowRejected, Shard, Sink, SinkHooks, sink_hooks
 from saturate._store import read_errors, read_output
 from saturate.controller import Auto, Fixed, Obs
-from saturate.controller_v2 import AttemptEvent, EventAuto, EventController
+from saturate.controller_v2 import AttemptEvent, Decision, EventAuto, EventController
 from saturate.core import AdaptiveClient, AdaptiveLimiter, Done, _check_window
 from saturate.engine import Engine, wait_for_health
 from saturate.file_sink import FileSink
@@ -103,6 +103,7 @@ __all__ = [
     "Fixed",
     "AttemptEvent",
     "Auto",
+    "Decision",
     "EventAuto",
     "EventController",
     "Obs",
@@ -512,7 +513,14 @@ async def _periodic_telemetry(
 
     def on_tick(rec: Tick) -> None:  # periodically the trajectory so far lands on storage, so a
         nonlocal writer, next_at  # reader sees a partial run, not only a finished one (CONTRACT §6)
-        lines.append(json.dumps(rec))
+        try:
+            line = json.dumps(rec, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            log.warning(f"telemetry serialization dropped invalid custom payload (non-fatal): {exc}")
+            safe = dict(rec)
+            safe["decisions"] = []
+            line = json.dumps(safe, allow_nan=False)
+        lines.append(line)
         if len(lines) >= next_at and write_lines is not None and (writer is None or writer.done()):
             writer = asyncio.get_running_loop().create_task(write_telemetry(write_lines, lines[:]))
             # every rewrite re-sends the whole trajectory: stretch the cadence with the run

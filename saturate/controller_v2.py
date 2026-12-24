@@ -3,17 +3,18 @@
 Pure sans-IO (Python stdlib only): no HTTP, no async primitives, no Prometheus scraping.
 Plugs directly into `window=` on `pump()`, `AdaptiveClient()`, and `AdaptiveLimiter()`.
 
-State is partitioned into three explicit, typed sub-structures so illegal combinations are
-unrepresentable by construction:
+State is partitioned into three explicit, typed sub-structures with `__post_init__` boundary
+checks so illegal combinations are unrepresentable by construction:
 1. `_Phase = _Ramp | _Steady | _Probe`: phase-local fields live only on the phase that owns
-   them (`_Probe.base` is non-optional; `_Probe.opened_at` cannot be overwritten by epoch resets;
-   `_Ramp.startup` cannot leak into `_Steady` or `_Probe`).
+   them (`_Probe.base` is non-optional and strictly positive; `_Probe.opened_at` cannot be
+   overwritten by epoch resets; `_Ramp.startup` cannot leak into `_Steady` or `_Probe`).
 2. `_EpochWindow` + `_WindowReading`: cohort measurement & Little's Law tokenized goodput
    (`completion + 0.1 * prompt`, metric `"weighted_tokens"`, automatic `"rows"` fallback),
-   feeding policy evaluation and decision telemetry from one single reading.
+   feeding policy evaluation and `Decision` telemetry from one single reading.
 3. `_OverloadState`: separates genuine overload drain pauses (`drain_pause_until`, attributed
-   to `paused_s`) from post-429 dispatch pacing (`pace_until`), cut-coalescing (`backoff_until`),
-   and ceiling memory (`ceiling`, `ceiling_until`, `ceiling_from_5xx`).
+   to `paused_s`) from post-429 dispatch pacing (`pace_until`), cut-coalescing (`backoff_until`
+   always `>= drain_pause_until`), and ceiling memory (`ceiling`, `ceiling_until`,
+   `ceiling_from_5xx`).
 """
 
 from __future__ import annotations
@@ -24,6 +25,9 @@ import random
 from typing import Any, Literal, Protocol, overload, runtime_checkable
 
 EventOutcome = Literal["success", "rate_limited", "server_error", "client_error"]
+_VALID_OUTCOMES = frozenset(("success", "rate_limited", "server_error", "client_error"))
+_VALID_PHASES = frozenset(("ramp", "steady", "probe_up", "probe_down"))
+_VALID_METRICS = frozenset(("weighted_tokens", "rows"))
 
 GAIN_BAR = 1.08       # require +8% goodput to justify higher concurrency
 DROP_FLOOR = 0.94     # walk down while keeping >=94% of baseline goodput
@@ -36,11 +40,12 @@ ERR_BURST = 3         # consecutive fresh 5xx/transport errors required to cut
 PROMPT_WEIGHT = 0.1   # prefill-to-decode token work ratio (~10x faster prefill than decode)
 STARVE_PROBE_S = 6.0  # revert an open probe if starved of cohort starts for this long
 MAX_DECISIONS_BUF = 256
+MAX_TOKENS_PER_REQ = 10**12  # finite guard against unbounded int->float overflow
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class AttemptEvent:
-    """Immutable per-attempt completion payload passed to `EventController.on_complete()`.
+    """Immutable, boundary-checked per-attempt completion payload for `EventController.on_complete()`.
 
     Adding future optional fields with defaults (e.g. `ttft_s`, `cached_tokens`, `status_code`)
     stays backwards-compatible with custom `EventController` implementations."""
@@ -54,13 +59,95 @@ class AttemptEvent:
     retry_after_s: float | None = None
     is_retry: bool = False
 
+    def __post_init__(self) -> None:
+        if isinstance(self.now, bool) or not isinstance(self.now, (int, float)):
+            raise TypeError(f"AttemptEvent.now must be numeric, got {self.now!r}")
+        if isinstance(self.latency_s, bool) or not isinstance(self.latency_s, (int, float)):
+            raise TypeError(f"AttemptEvent.latency_s must be numeric, got {self.latency_s!r}")
+        if self.outcome not in _VALID_OUTCOMES:
+            raise ValueError(
+                f"AttemptEvent.outcome must be one of {sorted(_VALID_OUTCOMES)}, got {self.outcome!r}"
+            )
+        if not isinstance(self.is_retry, bool):
+            raise TypeError(f"AttemptEvent.is_retry must be bool, got {self.is_retry!r}")
+        for fname in ("prompt_tokens", "completion_tokens"):
+            val = getattr(self, fname)
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise TypeError(f"AttemptEvent.{fname} must be int or None, got {val!r}")
+                if val > MAX_TOKENS_PER_REQ:
+                    object.__setattr__(self, fname, MAX_TOKENS_PER_REQ)
+                elif val < 0:
+                    object.__setattr__(self, fname, 0)
+        if self.retry_after_s is not None and (
+            isinstance(self.retry_after_s, bool) or not isinstance(self.retry_after_s, (int, float))
+        ):
+            raise TypeError(
+                f"AttemptEvent.retry_after_s must be numeric or None, got {self.retry_after_s!r}"
+            )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Decision:
+    """Typed, boundary-checked discrete controller decision record serialized into `Tick.decisions`."""
+
+    t: float
+    old_limit: int
+    new_limit: int
+    reason: str
+    from_phase: str
+    phase: str
+    rate: float | None
+    base_rate: float | None
+    ratio: float | None
+    metric: str | None
+    avg_inflight: float | None
+    cohort_completions: int
+    window_busy_s: float
+    mean_latency_s: float | None
+    mean_work_tokens: float | None
+    ceiling: int | None
+    pause_remaining_s: float
+    retry_after_s: float | None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.t):
+            raise ValueError(f"Decision.t must be finite, got {self.t!r}")
+        if self.old_limit < 1 or self.new_limit < 1:
+            raise ValueError(f"Decision limits must be >= 1, got {self.old_limit} -> {self.new_limit}")
+        if self.from_phase not in _VALID_PHASES or self.phase not in _VALID_PHASES:
+            raise ValueError(f"Invalid Decision phase transition: {self.from_phase!r} -> {self.phase!r}")
+        if self.metric is not None and self.metric not in _VALID_METRICS:
+            raise ValueError(f"Invalid Decision.metric: {self.metric!r}")
+        if self.cohort_completions < 0:
+            raise ValueError(f"Decision.cohort_completions must be >= 0, got {self.cohort_completions}")
+        for fname in ("window_busy_s", "pause_remaining_s"):
+            v = getattr(self, fname)
+            if not math.isfinite(v) or v < 0.0:
+                raise ValueError(f"Decision.{fname} must be finite >= 0, got {v!r}")
+        for fname in (
+            "rate",
+            "base_rate",
+            "ratio",
+            "avg_inflight",
+            "mean_latency_s",
+            "mean_work_tokens",
+            "retry_after_s",
+        ):
+            v = getattr(self, fname)
+            if v is not None and (not math.isfinite(v) or v < 0.0):
+                raise ValueError(f"Decision.{fname} must be finite >= 0 or None, got {v!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
 
 @runtime_checkable
 class EventController(Protocol):
     """Provisional pluggable event-driven concurrency controller interface for `window=`.
 
     Optional capabilities discovered via `getattr`:
-    - `last_reason: str`, `phase: str | None`, `ceiling: int | None`
+    - `last_reason: str`, `phase: str | None`, `ceiling: int | None`, `active_metric: str`
     - `note_pause(now: float) -> int`, `note_input_bound(now: float) -> int`
     - `on_signal(now: float, signals: Mapping[str, float]) -> int | None`
     - `drain_decisions() -> list[dict[str, Any]]`, `drain_paused_s(now: float | None = None) -> float`
@@ -78,7 +165,7 @@ class EventController(Protocol):
 
     def on_cancel(self, now: float, epoch: object) -> None: ...
 
-    def on_complete(self, event: AttemptEvent) -> int: ...
+    def on_complete(self, event: AttemptEvent, /) -> int: ...
 
 
 # ------------------------------------------------------------------ typed internal state
@@ -90,7 +177,13 @@ class _Ramp:
 
     base_limit: int | None = None
     base: tuple[float, str] | None = None
-    startup: bool = True  # True ONLY on cold-start ramp; False when re-entering ramp from _Probe("up")
+    startup: bool = True
+
+    def __post_init__(self) -> None:
+        if self.base_limit is not None and self.base_limit < 1:
+            raise ValueError(f"_Ramp.base_limit must be >= 1, got {self.base_limit!r}")
+        if self.base is not None and (not math.isfinite(self.base[0]) or self.base[0] <= 0.0):
+            raise ValueError(f"_Ramp.base rate must be finite > 0, got {self.base!r}")
 
     @property
     def name(self) -> str:
@@ -106,6 +199,14 @@ class _Steady:
     next_direction: Literal["up", "down"]
     windows_seen: int = 0
 
+    def __post_init__(self) -> None:
+        if self.base_limit < 1:
+            raise ValueError(f"_Steady.base_limit must be >= 1, got {self.base_limit!r}")
+        if self.base is not None and (not math.isfinite(self.base[0]) or self.base[0] <= 0.0):
+            raise ValueError(f"_Steady.base rate must be finite > 0, got {self.base!r}")
+        if self.windows_seen < 0:
+            raise ValueError(f"_Steady.windows_seen must be >= 0, got {self.windows_seen!r}")
+
     @property
     def name(self) -> str:
         return "steady"
@@ -120,6 +221,14 @@ class _Probe:
     base: tuple[float, str]
     opened_at: float
 
+    def __post_init__(self) -> None:
+        if self.base_limit < 1:
+            raise ValueError(f"_Probe.base_limit must be >= 1, got {self.base_limit!r}")
+        if not math.isfinite(self.base[0]) or self.base[0] <= 0.0:
+            raise ValueError(f"_Probe.base rate must be finite > 0, got {self.base!r}")
+        if not math.isfinite(self.opened_at):
+            raise ValueError(f"_Probe.opened_at must be finite, got {self.opened_at!r}")
+
     @property
     def name(self) -> str:
         return "probe_up" if self.direction == "up" else "probe_down"
@@ -130,7 +239,7 @@ _Phase = _Ramp | _Steady | _Probe
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _WindowReading:
-    """Single snapshot of a completed measurement epoch used by both policy and telemetry."""
+    """Single validated snapshot of a completed measurement epoch used by policy and telemetry."""
 
     rate: float
     metric: Literal["weighted_tokens", "rows"]
@@ -139,6 +248,14 @@ class _WindowReading:
     window_busy_s: float
     mean_latency_s: float | None
     mean_work_tokens: float | None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.rate) or self.rate <= 0.0:
+            raise ValueError(f"_WindowReading.rate must be finite > 0, got {self.rate!r}")
+        if not math.isfinite(self.avg_inflight) or self.avg_inflight < 0.0:
+            raise ValueError(f"_WindowReading.avg_inflight must be finite >= 0, got {self.avg_inflight!r}")
+        if self.cohort_completions < 1 or not math.isfinite(self.window_busy_s) or self.window_busy_s <= 0.0:
+            raise ValueError("invalid _WindowReading cohort/busy_s")
 
 
 @dataclasses.dataclass(slots=True)
@@ -189,11 +306,16 @@ class _EpochWindow:
         if not is_cohort:
             return
         self.cohort_ok += 1
-        lat = latency_s if math.isfinite(latency_s) and latency_s >= 0.0 else 0.0
-        work = max(0, completion_tokens or 0) + PROMPT_WEIGHT * max(0, prompt_tokens or 0)
+        # Require strictly positive finite latency for weighted-token goodput (a zero/missing
+        # latency sample would shrink work_lat without shrinking work_tok, inflating rate!).
+        if not (math.isfinite(latency_s) and latency_s > 0.0):
+            return
+        pt = min(MAX_TOKENS_PER_REQ, max(0, prompt_tokens or 0))
+        ct = min(MAX_TOKENS_PER_REQ, max(0, completion_tokens or 0))
+        work = ct + PROMPT_WEIGHT * pt
         if work > 0.0 and math.isfinite(work):
             new_tok = self.work_tok + work
-            new_lat = self.work_lat + lat
+            new_lat = self.work_lat + latency_s
             if math.isfinite(new_tok) and math.isfinite(new_lat):
                 self.work_tok = new_tok
                 self.work_lat = new_lat
@@ -343,6 +465,7 @@ class EventAuto:
         self._limit = self._initial
         self._rng = random.Random(self._seed)
         self._last_reason = "hold"
+        self._active_metric = "rows"
         self._in_flight = 0
         self._last_t: float | None = None
 
@@ -350,7 +473,7 @@ class EventAuto:
         self._win = _EpochWindow()
         self._ov = _OverloadState()
 
-        self._decisions: list[dict[str, Any]] = []
+        self._decisions: list[Decision] = []
         self._decisions_dropped = 0
 
     def check_invariants(self) -> None:
@@ -374,6 +497,8 @@ class EventAuto:
         assert not math.isnan(ov.pace_until) and not (math.isinf(ov.pace_until) and ov.pace_until > 0.0)
         assert math.isfinite(ov.paused_acc_s) and ov.paused_acc_s >= 0.0
         assert ov.pace_tokens >= 0 and ov.consec_fresh_5xx >= 0
+        if ov.ceiling is not None:
+            assert self.min_limit < ov.ceiling <= self.max_limit
         if isinstance(self._phase, _Probe):
             assert math.isfinite(self._phase.base[0]) and self._phase.base[0] > 0.0
             assert self.min_limit <= self._phase.base_limit <= self.max_limit
@@ -382,8 +507,11 @@ class EventAuto:
             assert self.min_limit <= self._phase.base_limit <= self.max_limit
             if self._phase.base is not None:
                 assert math.isfinite(self._phase.base[0]) and self._phase.base[0] > 0.0
-        elif self._phase.base is not None:
-            assert math.isfinite(self._phase.base[0]) and self._phase.base[0] > 0.0
+        else:
+            if self._phase.base_limit is not None:
+                assert self.min_limit <= self._phase.base_limit <= self.max_limit
+            if self._phase.base is not None:
+                assert math.isfinite(self._phase.base[0]) and self._phase.base[0] > 0.0
 
     # ------------------------------------------------------------------ properties & telemetry
 
@@ -416,6 +544,10 @@ class EventAuto:
         return self._last_reason
 
     @property
+    def active_metric(self) -> str:
+        return self._active_metric
+
+    @property
     def decisions_dropped(self) -> int:
         return self._decisions_dropped
 
@@ -424,7 +556,7 @@ class EventAuto:
 
     def drain_decisions(self) -> list[dict[str, Any]]:
         """Return and clear discrete controller decisions recorded since the last drain."""
-        out = self._decisions
+        out = [d.to_dict() for d in self._decisions]
         self._decisions = []
         return out
 
@@ -457,51 +589,60 @@ class EventAuto:
             else 0.0
         )
         self._decisions.append(
-            {
-                "t": round(now, 3) if math.isfinite(now) else 0.0,
-                "old_limit": old_limit,
-                "new_limit": self._limit,
-                "reason": self._last_reason,
-                "from_phase": from_phase,
-                "phase": self._phase.name,
-                "rate": None if reading is None else round(reading.rate, 2),
-                "base_rate": (
-                    None if (base_rate is None or not math.isfinite(base_rate)) else round(base_rate, 2)
+            Decision(
+                t=round(now, 3) if math.isfinite(now) else 0.0,
+                old_limit=old_limit,
+                new_limit=self._limit,
+                reason=self._last_reason,
+                from_phase=from_phase,
+                phase=self._phase.name,
+                rate=None if reading is None else round(reading.rate, 2),
+                base_rate=(
+                    None
+                    if (base_rate is None or not math.isfinite(base_rate) or base_rate < 0.0)
+                    else round(base_rate, 2)
                 ),
-                "ratio": None if (ratio is None or not math.isfinite(ratio)) else round(ratio, 3),
-                "metric": None if reading is None else reading.metric,
-                "avg_inflight": None if reading is None else round(reading.avg_inflight, 2),
-                "cohort_completions": 0 if reading is None else reading.cohort_completions,
-                "window_busy_s": 0.0 if reading is None else round(reading.window_busy_s, 3),
-                "mean_latency_s": (
+                ratio=(
+                    None
+                    if (ratio is None or not math.isfinite(ratio) or ratio < 0.0)
+                    else round(ratio, 3)
+                ),
+                metric=None if reading is None else reading.metric,
+                avg_inflight=None if reading is None else round(reading.avg_inflight, 2),
+                cohort_completions=0 if reading is None else reading.cohort_completions,
+                window_busy_s=0.0 if reading is None else round(reading.window_busy_s, 3),
+                mean_latency_s=(
                     None
                     if (reading is None or reading.mean_latency_s is None)
                     else round(reading.mean_latency_s, 3)
                 ),
-                "mean_work_tokens": (
+                mean_work_tokens=(
                     None
                     if (reading is None or reading.mean_work_tokens is None)
                     else round(reading.mean_work_tokens, 1)
                 ),
-                "ceiling": self.ceiling,
-                "pause_remaining_s": pause_rem,
-                "retry_after_s": (
+                ceiling=self.ceiling,
+                pause_remaining_s=pause_rem,
+                retry_after_s=(
                     None
-                    if (retry_after_s is None or not math.isfinite(retry_after_s))
+                    if (retry_after_s is None or not math.isfinite(retry_after_s) or retry_after_s < 0.0)
                     else round(retry_after_s, 3)
                 ),
-            }
+            )
         )
 
     # ------------------------------------------------------------------ public event interface
 
     def on_start(self, now: float) -> int:
-        """Record wire dispatch; returns cohort epoch (or -1 for post-startup fill burst)."""
+        """Record wire dispatch; returns cohort epoch (or -1 for post-startup fill / over-limit trial)."""
         now = self._advance(now)
         if self._in_flight == 0:
             self._win.had_old_inflight = False
         startup_ramp = isinstance(self._phase, _Ramp) and self._phase.startup
-        at_full = startup_ramp or (not self._win.had_old_inflight) or (self._in_flight >= self._limit - 1)
+        # Require `in_flight < limit` so an over-limit half-open breaker trial never poisons `dispatched`.
+        at_full = (self._in_flight < self._limit) and (
+            startup_ramp or (not self._win.had_old_inflight) or (self._in_flight == self._limit - 1)
+        )
         self._in_flight += 1
         self._ov.consume_pace_on_start(now, self._limit)
         if at_full:
@@ -511,14 +652,24 @@ class EventAuto:
 
     def on_cancel(self, now: float, epoch: object) -> None:
         """Record local cancellation / stale retirement before completion (neutral to capacity)."""
-        self._advance(now)
+        now = self._advance(now)
+        in_flight_before = self._in_flight
         if self._in_flight > 0:
             self._in_flight -= 1
+        # Keep draining probe_down's starvation clock fresh until concurrency drops below limit.
+        if isinstance(self._phase, _Probe) and in_flight_before >= self._limit:
+            self._phase.opened_at = now
+        # Cancelling a cohort start returns `dispatched` so an up-probe whose sole cohort request
+        # was cancelled can still escape starvation cleanly.
+        if epoch == self._win.epoch and self._win.dispatched > 0:
+            self._win.dispatched -= 1
 
     def note_input_bound(self, now: float) -> int:
         """Invalidate client/source/sink-starved evidence; escape starved probes cleanly."""
         now = self._advance(now)
-        if self._maybe_escape_starved_probe(now, require_zero_dispatched=False):
+        if self._maybe_escape_starved_probe(
+            now, in_flight_ref=self._in_flight, require_zero_dispatched=False
+        ):
             return self._limit
         self._win.reset(in_flight=self._in_flight)
         return self._limit
@@ -576,52 +727,57 @@ class EventAuto:
         is_retry: bool = False,
     ) -> int:
         """Record one attempt outcome via `AttemptEvent` or positional/keyword arguments."""
-        if isinstance(now_or_event, AttemptEvent):
-            now = now_or_event.now
-            epoch = now_or_event.epoch
-            latency_s = now_or_event.latency_s
-            outcome = now_or_event.outcome
-            prompt_tokens = now_or_event.prompt_tokens
-            completion_tokens = now_or_event.completion_tokens
-            retry_after_s = now_or_event.retry_after_s
-            is_retry = now_or_event.is_retry
-        else:
-            now = now_or_event
+        ev = (
+            now_or_event
+            if isinstance(now_or_event, AttemptEvent)
+            else AttemptEvent(
+                now=now_or_event,
+                epoch=epoch,
+                latency_s=latency_s,
+                outcome=outcome,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                retry_after_s=retry_after_s,
+                is_retry=is_retry,
+            )
+        )
 
-        now = self._advance(now)
-        had_flight = self._in_flight > 0
-        if had_flight:
-            self._in_flight -= 1
+        now = self._advance(ev.now)
+        if self._in_flight == 0:
+            return self._limit
+        in_flight_before = self._in_flight
+        self._in_flight -= 1
+        # Keep draining probe_down's starvation clock fresh whenever pre-decrement occupancy was >= limit.
+        if isinstance(self._phase, _Probe) and in_flight_before >= self._limit:
+            self._phase.opened_at = now
 
-        if outcome == "client_error":
-            self._maybe_escape_starved_probe(now)
+        if ev.outcome == "client_error":
+            self._maybe_escape_starved_probe(now, in_flight_ref=in_flight_before)
             return self._limit
-        if outcome == "rate_limited":
-            self._on_overload(now, retry_after_s, is_429=True)
+        if ev.outcome == "rate_limited":
+            self._on_overload(now, ev.retry_after_s, is_429=True)
             return self._limit
-        if outcome == "server_error":
-            if not is_retry:
+        if ev.outcome == "server_error":
+            if not ev.is_retry:
                 self._ov.consec_fresh_5xx += 1
                 if self._ov.consec_fresh_5xx >= ERR_BURST and now >= self._ov.backoff_until:
                     self._on_overload(now, retry_after_s=None, is_429=False)
                     return self._limit
-            self._maybe_escape_starved_probe(now)
+            self._maybe_escape_starved_probe(now, in_flight_ref=in_flight_before)
             return self._limit
 
         self._ov.consec_fresh_5xx = 0
-        if not had_flight:
-            return self._limit
         if self._win.dispatched == 0:
-            self._maybe_escape_starved_probe(now)
+            self._maybe_escape_starved_probe(now, in_flight_ref=in_flight_before)
             return self._limit
-        if self._in_flight + 1 > self._limit:
+        if in_flight_before > self._limit:
             return self._limit
 
         self._win.record_success(
-            is_cohort=(epoch == self._win.epoch),
-            latency_s=latency_s,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            is_cohort=(ev.epoch == self._win.epoch),
+            latency_s=ev.latency_s,
+            prompt_tokens=ev.prompt_tokens,
+            completion_tokens=ev.completion_tokens,
         )
         self._maybe_evaluate(now)
         return self._limit
@@ -656,14 +812,15 @@ class EventAuto:
         next_direction: Literal["up", "down"],
         windows_seen: int = 0,
     ) -> None:
+        clamped = max(self.min_limit, min(self.max_limit, limit))
         self._phase = _Steady(
-            base_limit=limit,
+            base_limit=clamped,
             base=base,
             next_direction=next_direction,
             windows_seen=windows_seen,
         )
-        if limit != self._limit:
-            self._set_limit(limit)
+        if clamped != self._limit:
+            self._set_limit(clamped)
         else:
             self._win.reset(in_flight=self._in_flight)
 
@@ -684,12 +841,18 @@ class EventAuto:
         self._last_reason = "trial:up" if direction == "up" else "trial:down"
         self._set_limit(new_limit)
 
-    def _maybe_escape_starved_probe(self, now: float, *, require_zero_dispatched: bool = True) -> bool:
+    def _maybe_escape_starved_probe(
+        self,
+        now: float,
+        *,
+        in_flight_ref: int,
+        require_zero_dispatched: bool = True,
+    ) -> bool:
         if not isinstance(self._phase, _Probe):
             return False
-        # An over-subscribed draining probe_down (in_flight >= limit) is NOT starved: do not start
-        # the starvation clock until concurrency drops below limit.
-        if self._in_flight >= self._limit:
+        # An over-subscribed draining probe_down (in_flight_ref >= limit) is NOT starved:
+        # do not start the starvation clock until concurrency drops strictly below limit.
+        if in_flight_ref >= self._limit:
             self._phase.opened_at = now
             return False
         if require_zero_dispatched and self._win.dispatched > 0:
@@ -712,8 +875,7 @@ class EventAuto:
         ra = min(60.0, raw_ra) if raw_ra is not None else 0.0
         ov = self._ov
 
-        # Always apply drain pause on a fresh 429 not already inside an active overload drain pause
-        # (post-429 dispatch pacing `_ov.pace_until` never suppresses a genuine overload pause).
+        # Always apply drain pause on a fresh 429 not already inside an active overload drain pause.
         if is_429 and now >= ov.drain_pause_until:
             pause = (ra if ra > 0.0 else PAUSE_S) * self._rng.uniform(1.0, 1.15)
             nxt_pause = _safe_deadline(now, pause)
@@ -731,11 +893,16 @@ class EventAuto:
         obs_conc = self._in_flight + 1
         ref_wall = obs_conc if obs_conc >= max(1, self._limit // 2) else self._limit
         wall = min(self.max_limit, max(self.min_limit + 1, min(self._limit, ref_wall)))
-        ov.ceiling = wall if ov.ceiling is None else min(ov.ceiling, wall)
-        ov.ceiling_from_5xx = (not is_429) and (ov.ceiling == wall)
-        ceil_dl = _safe_deadline(now, CEIL_HOLD_S * self._rng.uniform(0.85, 1.15))
-        if ceil_dl is not None:
-            ov.ceiling_until = ceil_dl
+        # Exclusive ceiling `limit < ceiling` only exists when `max_limit > min_limit`.
+        if self.max_limit > self.min_limit:
+            ov.ceiling = wall if ov.ceiling is None else min(ov.ceiling, wall)
+            ov.ceiling_from_5xx = (not is_429) and (ov.ceiling == wall)
+            ceil_dl = _safe_deadline(now, CEIL_HOLD_S * self._rng.uniform(0.85, 1.15))
+            if ceil_dl is not None:
+                ov.ceiling_until = ceil_dl
+        else:
+            ov.ceiling = None
+            ov.ceiling_from_5xx = False
 
         new_limit = _dn(wall, 0.70, self.min_limit)
         if isinstance(self._phase, _Ramp) and self._phase.base_limit is not None:
@@ -745,7 +912,12 @@ class EventAuto:
             ov.pace_tokens = new_limit
         bo_dl = _safe_deadline(now, max(PAUSE_S, ra))
         if bo_dl is not None:
-            ov.backoff_until = bo_dl
+            # Ensure backoff_until >= drain_pause_until so jittered drain pauses cannot
+            # allow a second 429 from the same pre-cut wave to double-cut while still paused.
+            if is_429 and math.isfinite(ov.drain_pause_until):
+                ov.backoff_until = max(bo_dl, ov.drain_pause_until)
+            else:
+                ov.backoff_until = bo_dl
         ov.consec_fresh_5xx = 0
         self._last_reason = "cut:bp" if is_429 else "cut:5xx"
         self._enter_steady(new_limit, base=None, next_direction="up")
@@ -773,6 +945,7 @@ class EventAuto:
             self._win.reset(in_flight=self._in_flight)
             return
 
+        self._active_metric = reading.metric
         old_limit = self._limit
         from_phase = self._phase.name
         if reading.avg_inflight / self._limit < UTIL_MIN:
@@ -821,8 +994,6 @@ class EventAuto:
                             self._last_reason = "trial:up"
                             self._set_limit(self._ramp_step(bl, ratio_log, cap))
                     else:
-                        # Drop ramp-era baseline so steady measures a fresh unpoisoned baseline
-                        # before probing down (prevents startup burst-fill inflation sticking high).
                         self._last_reason = "revert"
                         self._enter_steady(bl, None, "down", windows_seen=0)
 

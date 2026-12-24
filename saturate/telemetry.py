@@ -126,18 +126,22 @@ def tick_record(
 def cut_reasons(telemetry: Telemetry) -> dict[str, int]:
     """How many times the window was reduced, by the controller's stated reason (`cut:*`).
 
-    Counts discrete `decisions` when present (so multiple cuts inside one tick or a cut
-    followed by a breaker trip in the same tick are never lost); falls back to headline
-    tick `reason` for legacy tick-driven controllers."""
-    dec_cuts = Counter(
-        str(d["reason"])
-        for t in telemetry
-        for d in (t.get("decisions") or ())
-        if str(d.get("reason", "")).startswith("cut:")
-    )
-    if dec_cuts or any(t.get("decisions") for t in telemetry):
-        return dict(dec_cuts)
-    return dict(Counter(t["reason"] for t in telemetry if str(t.get("reason", "")).startswith("cut:")))
+    Per tick: counts discrete `cut:*` entries in `t["decisions"]` when present, and falls back
+    to `t["reason"]` when a tick has no `decisions` (preserving headline-only cuts such as
+    `cut:signal` and legacy tick-driven controllers)."""
+    counts: Counter[str] = Counter()
+    for t in telemetry:
+        decs = t.get("decisions") or ()
+        if decs:
+            for d in decs:
+                r = str(d.get("reason", ""))
+                if r.startswith("cut:"):
+                    counts[r] += 1
+        else:
+            r = str(t.get("reason", ""))
+            if r.startswith("cut:"):
+                counts[r] += 1
+    return dict(counts)
 
 
 def bound_by_counts(telemetry: Telemetry) -> dict[str, int]:

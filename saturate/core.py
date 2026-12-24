@@ -182,6 +182,10 @@ class _LimiterWireEvents:
                 raise transport._Reacquire
             ev = self._wake
             now = time.monotonic()
+            if is_retry and math.isfinite(remaining):
+                rem_left = remaining - (now - t0)
+                if rem_left <= 0.0:
+                    raise transport._BudgetExpired
             lim = self._read_limit()
             paused_until = self._read_paused_until()
             pause_wait = paused_until - now
@@ -239,6 +243,11 @@ class _LimiterWireEvents:
                 self._call_ctrl("on_complete", self._ctrl.on_complete, ev),
                 "on_complete",
             )
+            prop_limit = self._read_limit()
+            if new_limit != prop_limit:
+                raise FatalTransportError(
+                    f"controller.on_complete returned {new_limit} but controller.limit is {prop_limit}"
+                )
             self._limiter._capacity.total_tokens = new_limit
             if new_limit != prev_limit:
                 raw_r = self._call_ctrl("last_reason", lambda: getattr(self._ctrl, "last_reason", "hold"))
@@ -318,6 +327,10 @@ class _Slot:
     def complete(self, attempt: Attempt) -> None:
         """Report the exact outcome for this slot (required for direct `EventController` embedders
         so concurrent/retrying slots never mispair outcomes) and update tick telemetry."""
+        if self._l._wire_events is not None and not self._l._track_active and not self._has_direct_epoch:
+            raise RuntimeError(
+                "slot.complete() must be called exactly once while holding an acquired slot"
+            )
         if attempt.outcome is not None:
             ev_out: Literal["success", "rate_limited", "server_error", "client_error"] = attempt.outcome
         elif attempt.ok:
@@ -326,7 +339,6 @@ class _Slot:
             ev_out = "rate_limited"
         else:
             ev_out = "client_error"
-        # Ensure tick err_429/err_5xx see derived outcome even for legacy Attempt(pressure=True)
         obs_att = (
             attempt
             if attempt.outcome is not None or attempt.ok or not attempt.pressure
@@ -338,11 +350,15 @@ class _Slot:
             ep = self._direct_epoch
             self._direct_epoch = None
             self._has_direct_epoch = False
-            reported = attempt.tokens_reported if attempt.tokens_reported is not None else attempt.tokens > 0
             comp = attempt.completion_tokens
             prompt = attempt.prompt_tokens
             if comp == 0 and prompt == 0 and attempt.tokens > 0:
                 comp = attempt.tokens
+            reported = (
+                attempt.tokens_reported
+                if attempt.tokens_reported is not None
+                else (attempt.tokens > 0 or comp > 0 or prompt > 0)
+            )
             self._l._wire_events.complete(
                 ep,
                 attempt.latency_s or 0.0,
@@ -504,18 +520,25 @@ class AdaptiveLimiter:
             return self.limit
         prev_limit = self.limit
         res = self._wire_events._call_ctrl("on_signal", hook, time.monotonic(), signals)
-        if res is not None:
-            new_limit = self._wire_events._validate_limit(res, "on_signal")
-            self._capacity.total_tokens = new_limit
-            if new_limit != prev_limit:
-                raw_r = self._wire_events._call_ctrl(
-                    "last_reason", lambda: getattr(self.controller, "last_reason", "hold")
-                )
-                self._wire_events._record_reason(str(raw_r))
-            if self._wire_events._live_wire < new_limit or new_limit > prev_limit:
-                self._wire_events._pulse()
-            return new_limit
-        return self.limit
+        try:
+            if res is not None:
+                new_limit = self._wire_events._validate_limit(res, "on_signal")
+                prop_limit = self._wire_events._read_limit()
+                if new_limit != prop_limit:
+                    raise FatalTransportError(
+                        f"controller.on_signal returned {new_limit} but controller.limit is {prop_limit}"
+                    )
+                self._capacity.total_tokens = new_limit
+                if new_limit != prev_limit:
+                    raw_r = self._wire_events._call_ctrl(
+                        "last_reason", lambda: getattr(self.controller, "last_reason", "hold")
+                    )
+                    self._wire_events._record_reason(str(raw_r))
+                return new_limit
+            return self.limit
+        finally:
+            # Always pulse so pause-only signals (clearing paused_until while returning None) wake waiters.
+            self._wire_events._pulse()
 
     @property
     def inflight(self) -> int:
@@ -564,15 +587,19 @@ class AdaptiveLimiter:
             counts.successes += 1
             if not attempt.retried:
                 counts.clean_successes += 1
-            self.tokens_total += attempt.tokens
-            reported = attempt.tokens_reported if attempt.tokens_reported is not None else attempt.tokens > 0
-            if reported:
-                counts.token_successes += 1
             comp = attempt.completion_tokens
             prompt = attempt.prompt_tokens
-            # Direct embedders passing legacy `tokens=N` without separate prompt/completion counts.
             if comp == 0 and prompt == 0 and attempt.tokens > 0:
                 comp = attempt.tokens
+            total_tok = attempt.tokens if attempt.tokens > 0 else (prompt + comp)
+            self.tokens_total += total_tok
+            reported = (
+                attempt.tokens_reported
+                if attempt.tokens_reported is not None
+                else (total_tok > 0)
+            )
+            if reported:
+                counts.token_successes += 1
             if comp > 0:
                 counts.completion_tokens += comp
                 counts.comp_token_successes += 1
@@ -581,7 +608,11 @@ class AdaptiveLimiter:
                 counts.prompt_token_successes += 1
             if reported and comp == 0 and prompt == 0:
                 counts.explicit_zero_token_successes += 1
-            if attempt.latency_s is not None:
+            if (
+                attempt.latency_s is not None
+                and math.isfinite(attempt.latency_s)
+                and attempt.latency_s >= 0.0
+            ):
                 counts.latencies.append(attempt.latency_s)
         if attempt.pressure:
             counts.backpressure += 1
@@ -710,6 +741,9 @@ class AdaptiveLimiter:
         self._last_breaker_opens = self._breaker.opens if self._breaker is not None else 0
         self._breaker_was_open = self._breaker.is_open if self._breaker is not None else False
         self._task = asyncio.create_task(self._loop())
+        if self._wire_events is not None:
+            we_ref = self._wire_events
+            self._task.add_done_callback(lambda _t, _we=we_ref: _we._pulse())
         return self
 
     def _has_unflushed_tail(self) -> bool:
@@ -877,14 +911,15 @@ class AdaptiveLimiter:
             drain_p = getattr(event_ctrl, "drain_paused_s", None)
             if callable(drain_p):
                 try:
-                    tick_paused_s = float(drain_p(now))
+                    raw_p = float(drain_p(now))
                 except TypeError:
-                    tick_paused_s = float(drain_p())
+                    raw_p = float(drain_p())
+                tick_paused_s = raw_p if (math.isfinite(raw_p) and raw_p >= 0.0) else 0.0
             drain_d = getattr(event_ctrl, "drain_decisions", None)
             if callable(drain_d):
                 for d in drain_d():
                     d_copy = dict(d)
-                    if "t" in d_copy and isinstance(d_copy["t"], (int, float)):
+                    if "t" in d_copy and isinstance(d_copy["t"], (int, float)) and math.isfinite(d_copy["t"]):
                         d_copy["t"] = round(max(0.0, float(d_copy["t"]) - self._t0), 2)
                     tick_decisions.append(d_copy)
             raw_phase = getattr(event_ctrl, "phase", None)
@@ -893,7 +928,6 @@ class AdaptiveLimiter:
             tick_ceiling = (
                 int(raw_ceil) if isinstance(raw_ceil, int) and not isinstance(raw_ceil, bool) else None
             )
-            # Derive tick headline reason cleanly from drained decisions or limit change (no private peek).
             dec_reasons = [str(d["reason"]) for d in tick_decisions if d.get("reason")]
             cut_in_decs = [r for r in dec_reasons if r.startswith("cut:")]
             if cut_in_decs:
@@ -906,7 +940,10 @@ class AdaptiveLimiter:
                 reason = self._tick_event_reason or "hold"
             self._tick_event_reason = None
             self._prev_tick_limit = new_limit
-            if counts.comp_token_successes > 0 or counts.prompt_token_successes > 0:
+            ctrl_metric = getattr(event_ctrl, "active_metric", None)
+            if isinstance(ctrl_metric, str) and ctrl_metric:
+                self._event_metric = ctrl_metric
+            elif counts.comp_token_successes > 0 or counts.prompt_token_successes > 0:
                 self._event_metric = "weighted_tokens"
             elif counts.successes > 0:
                 self._event_metric = "rows"

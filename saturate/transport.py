@@ -319,8 +319,8 @@ class Breaker:
     never count. Bounded by one shared `max_open_s` deadline per outage."""
 
     def __init__(self, threshold: int = 8, probe_interval: float = 1.0, max_open_s: float = 600.0):
-        if isinstance(threshold, bool) or threshold < 1:
-            raise ValueError(f"Breaker.threshold must be >= 1, got {threshold!r}")
+        if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 1:
+            raise ValueError(f"Breaker.threshold must be an int >= 1, got {threshold!r}")
         if isinstance(probe_interval, bool) or not math.isfinite(probe_interval) or probe_interval < 0:
             raise ValueError(f"Breaker.probe_interval must be finite and >= 0, got {probe_interval!r}")
         if isinstance(max_open_s, bool) or math.isnan(max_open_s) or max_open_s < 0:

@@ -372,8 +372,8 @@ def test_stray_completion_overlimit_drain_starve_and_decision_telemetry():
 
     c2 = EventAuto(min_limit=1, max_limit=32, initial=8, seed=0)
     c2._open_probe("up", 8, (500.0, "weighted_tokens"), 10, 10.0)
-    assert c2._maybe_escape_starved_probe(10.0 + STARVE_PROBE_S - 0.1) is False
-    assert c2._maybe_escape_starved_probe(10.0 + STARVE_PROBE_S) is True
+    assert c2._maybe_escape_starved_probe(10.0 + STARVE_PROBE_S - 0.1, in_flight_ref=0) is False
+    assert c2._maybe_escape_starved_probe(10.0 + STARVE_PROBE_S, in_flight_ref=0) is True
     assert c2.limit == 8 and isinstance(c2._phase, _Steady)
 
     # Draining probe_down (in_flight >= limit) must NOT falsely escape!
@@ -381,7 +381,7 @@ def test_stray_completion_overlimit_drain_starve_and_decision_telemetry():
     for _ in range(10):
         c3.on_start(0.0)
     c3._open_probe("down", 10, (500.0, "weighted_tokens"), 8, 1.0)
-    assert c3._maybe_escape_starved_probe(15.0) is False
+    assert c3._maybe_escape_starved_probe(15.0, in_flight_ref=10) is False
     assert isinstance(c3._phase, _Probe) and c3.limit == 8
 
     # Decision trace & exact per-tick drain_paused_s(now)
@@ -418,3 +418,104 @@ def test_fast_429_during_pacing_still_pauses_and_sustained_input_bound_escapes_p
     assert c2.note_input_bound(4.0) == 10 and isinstance(c2._phase, _Probe)
     assert c2.note_input_bound(6.0) == 8 and isinstance(c2._phase, _Steady)
     assert c2.last_reason == "trial:inconclusive"
+
+
+def test_cleanroom_audit_regressions():
+    """Targeted regression tests for every bug found in the 4-agent clean-room audit."""
+    from saturate.controller_v2 import AttemptEvent, Decision
+    from saturate.telemetry import cut_reasons
+    from saturate.transport import Breaker
+
+    # 1. Draining probe_down (5 -> 4) at in_flight=4 for 7s must NOT abort when completion frees 4 -> 3!
+    c = EventAuto(min_limit=1, max_limit=16, initial=5, seed=0)
+    eps = [c.on_start(0.0) for _ in range(5)]
+    c.on_complete(10.0, eps[0], 10.0, "success", completion_tokens=100)  # in_flight 5 -> 4
+    c._open_probe("down", 5, (500.0, "weighted_tokens"), 4, 10.0)  # limit=4 == in_flight=4!
+    c.on_complete(17.0, eps[1], 17.0, "success", completion_tokens=100)  # in_flight 4 -> 3 after 7s!
+    assert isinstance(c._phase, _Probe) and c.limit == 4, "draining probe_down falsely aborted!"
+
+    # 2. Cancelled cohort start on up-probe returns dispatched -> 0 so starvation escape still works!
+    c_up = EventAuto(min_limit=1, max_limit=16, initial=4, seed=0)
+    c_up._open_probe("up", 4, (500.0, "weighted_tokens"), 6, 0.0)
+    c_up._win.had_old_inflight = False
+    ep_cohort = c_up.on_start(0.5)
+    assert c_up._win.dispatched == 1
+    c_up.on_cancel(0.6, ep_cohort)
+    assert c_up._win.dispatched == 0
+
+    # 3. Over-limit breaker trial (in_flight >= limit) does NOT increment dispatched!
+    c_tr = EventAuto(min_limit=1, max_limit=16, initial=4, seed=0)
+    for _ in range(4):
+        c_tr.on_start(0.0)
+    c_tr._win.reset(in_flight=4)
+    ep_over = c_tr.on_start(0.5)  # in_flight=4 >= limit=4 -> over-limit trial
+    assert ep_over == -1 and c_tr._win.dispatched == 0
+
+    # 4. Asymmetric jitter: backoff_until is ALWAYS >= drain_pause_until on 429!
+    c_j = EventAuto(min_limit=1, max_limit=64, initial=16, seed=0)
+    ep_j = c_j.on_start(0.0)
+    c_j.on_complete(10.0, ep_j, 0.5, "rate_limited", retry_after_s=20.0)
+    assert c_j._ov.backoff_until >= c_j._ov.drain_pause_until
+
+    # 5. Zero-latency completion falls back to "rows" (never doubles weighted-token rate)!
+    c_z = EventAuto(min_limit=1, max_limit=16, initial=4, seed=0)
+    ez = [c_z.on_start(0.0) for _ in range(4)]
+    c_z.on_complete(1.2, ez[0], 1.2, "success", completion_tokens=100)
+    c_z.on_complete(1.2, ez[1], 0.0, "success", completion_tokens=100)  # zero latency!
+    r_z = c_z._win.reading()
+    assert r_z is not None and r_z.metric == "rows"
+
+    # 6. Stray in_flight == 0 error outcomes are complete no-ops (matches Lean onComplete)!
+    c_s = EventAuto(min_limit=1, max_limit=16, initial=8, seed=0)
+    assert c_s.on_complete(1.0, 0, 0.1, "rate_limited") == 8
+    assert c_s.ceiling is None and c_s.paused_until == float("-inf")
+
+    # 7. AttemptEvent & Decision boundary validation (parse, don't validate!)
+    with pytest.raises(ValueError, match="outcome"):
+        AttemptEvent(now=1.0, epoch=0, latency_s=0.1, outcome="bogus")  # type: ignore[arg-type]
+    ev_big = AttemptEvent(now=1.0, epoch=0, latency_s=0.1, completion_tokens=10**400)
+    assert ev_big.completion_tokens == 10**12
+    with pytest.raises(ValueError, match="finite"):
+        Decision(
+            t=float("nan"),
+            old_limit=4,
+            new_limit=4,
+            reason="hold",
+            from_phase="steady",
+            phase="steady",
+            rate=None,
+            base_rate=None,
+            ratio=None,
+            metric=None,
+            avg_inflight=None,
+            cohort_completions=0,
+            window_busy_s=0.0,
+            mean_latency_s=None,
+            mean_work_tokens=None,
+            ceiling=None,
+            pause_remaining_s=0.0,
+            retry_after_s=None,
+        )
+
+    # 8. Fixed-range min_limit == max_limit never sets invalid exclusive ceiling == limit!
+    c_fix = EventAuto(min_limit=4, max_limit=4, initial=4, seed=0)
+    ef = c_fix.on_start(0.0)
+    c_fix.on_complete(1.0, ef, 0.5, "rate_limited")
+    assert c_fix.ceiling is None
+    c_fix.check_invariants()
+
+    # 9. cut_reasons() preserves headline-only cut:signal ticks even when another tick has decisions!
+    cr = cut_reasons(
+        [
+            {"reason": "cut:signal", "decisions": []},
+            {"reason": "trial:up", "decisions": [{"reason": "trial:up"}]},
+            {"reason": "cut:bp", "decisions": [{"reason": "cut:bp"}, {"reason": "cut:bp"}]},
+        ]
+    )
+    assert cr == {"cut:signal": 1, "cut:bp": 2}
+
+    # 10. Breaker rejects NaN / float thresholds!
+    with pytest.raises(ValueError):
+        Breaker(threshold=float("nan"))  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Breaker(threshold=2.5)  # type: ignore[arg-type]

@@ -72,7 +72,8 @@ async def drain(
     stats = stats if stats is not None else Stats()
     is_results = isinstance(results, Results)
     on_release: Callable[[int], None] | None = results.release if is_results else None
-    writer = _Writer(sink, stats, fail_fast=fail_fast, on_release=on_release)
+    on_reject: Callable[[], None] | None = results.note_rejected if is_results else None
+    writer = _Writer(sink, stats, fail_fast=fail_fast, on_release=on_release, on_reject=on_reject)
     caller_error: BaseException | None = None
     holding: Done | None = None  # taken from `results`, not yet with the writer
     try:
@@ -200,8 +201,10 @@ class _Writer:
         *,
         fail_fast: int = 0,
         on_release: Callable[[int], None] | None = None,
+        on_reject: Callable[[], None] | None = None,
     ):
         self.sink, self.stats = sink, stats
+        self._on_reject = on_reject
         self.hooks = sink_hooks(sink)
         if (self.hooks.append_error is None) != (self.hooks.error_ids is None):
             got = "append_error" if self.hooks.append_error is not None else "error_ids"
@@ -376,6 +379,8 @@ class _Writer:
             try:
                 self._append_to_sink(done.id, payload)
             except RowRejected as e:
+                if self._on_reject is not None:
+                    self._on_reject()
                 self._handle_failure(done.id, cap_error(f"parse output not storable: {e}"), "schema")
                 continue
             self.stats.rows_processed += 1

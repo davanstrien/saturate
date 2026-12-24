@@ -37,6 +37,8 @@ from tests.des_sim import ServerSpec, SimulatedServer, TraceItem, _concave, run_
 from tests.stub_server import StubServer
 
 CONTRACT_TICK_KEYS = {
+    "run_id",
+    "ts",
     "t",
     "dt_s",
     "limit",
@@ -46,6 +48,7 @@ CONTRACT_TICK_KEYS = {
     "breaker_open",
     "bp",
     "ok",
+    "failed",
     "retries",
     "input_bound",
     "tok_s",
@@ -58,8 +61,11 @@ CONTRACT_TICK_KEYS = {
     "paused_s",
     "errors_429",
     "errors_5xx",
+    "errors_4xx",
+    "errors_timeout",
     "latency_s",
     "latency_p90_s",
+    "latency_p99_s",
     "oldest_active_s",
     "bound_by",
     "source_s",

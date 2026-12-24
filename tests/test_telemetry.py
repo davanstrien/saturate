@@ -297,8 +297,13 @@ def test_telemetry_jsonl_parses_cleanly_with_pyarrow_strict_schema(tmp_path, mon
     # PyArrow strict JSONL parser (stricter than DuckDB read_json_auto on schema conflicts!)
     table = paj.read_json(str(tfile))
     assert table.num_rows == len(raw_lines)
+    assert pa.types.is_string(table.schema.field("run_id").type)
+    assert pa.types.is_floating(table.schema.field("ts").type)
     assert pa.types.is_floating(table.schema.field("t").type)
     assert pa.types.is_integer(table.schema.field("limit").type)
+    assert pa.types.is_integer(table.schema.field("failed").type)
+    assert pa.types.is_integer(table.schema.field("errors_4xx").type)
+    assert pa.types.is_integer(table.schema.field("errors_timeout").type)
     assert pa.types.is_list(table.schema.field("decisions").type)
     dec_field = table.schema.field("decisions").type.value_type
     assert pa.types.is_struct(dec_field)
@@ -309,6 +314,11 @@ def test_telemetry_jsonl_parses_cleanly_with_pyarrow_strict_schema(tmp_path, mon
     (sfile,) = list(out.glob("__saturate/completions/stats-*.json"))
     s_obj = json.loads(sfile.read_text())
     json.dumps(s_obj, allow_nan=False)
+    assert s_obj["run_id"] and all(json.loads(ln)["run_id"] == s_obj["run_id"] for ln in raw_lines)
+    assert s_obj["saturate_version"]
     assert s_obj["controller"] == "EventAuto(min=1,max=32,initial=4)"
     assert s_obj["decisions_total"] >= 1
     assert s_obj["cut_reasons"].get("cut:bp", 0) >= 1
+    assert s_obj["errors_429"] >= 2
+    assert s_obj["limit_mean"] is not None and s_obj["limit_mean"] >= 1.0
+    assert s_obj["latency_p50_s"] <= s_obj["latency_p90_s"] <= s_obj["latency_p99_s"]

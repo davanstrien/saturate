@@ -21,6 +21,8 @@ class Stats:
     and failed rows; `error_counts` groups failures by cause.
     """
 
+    run_id: str = ""  # unique per-run identifier shared with telemetry ticks
+    saturate_version: str = ""  # saturate package version that executed the run
     rows_total: int = 0
     rows_done_prior: int = 0
     rows_errored_prior: int = 0
@@ -31,13 +33,21 @@ class Stats:
     completion_tokens: int = 0
     elapsed_s: float = 0.0
     final_limit: int = 0  # the window at the end (maybe mid-trial); Auto(initial=final_limit) starts near it
+    limit_mean: float | None = None  # time-weighted mean concurrency limit across ticks
+    inflight_mean: float | None = None  # time-weighted mean in-flight count across ticks
+    paused_s: float = 0.0  # total overload-drain pause seconds across ticks
     controller: str = ""  # compact controller fingerprint (e.g. "EventAuto(min=1,max=512,initial=16)")
-    latency_p50_s: float | None = None  # end-of-run p50 request latency in seconds
-    latency_p90_s: float | None = None  # end-of-run p90 request latency in seconds
+    latency_p50_s: float | None = None  # run-wide p50 successful attempt latency in seconds
+    latency_p90_s: float | None = None  # run-wide p90 successful attempt latency in seconds
+    latency_p99_s: float | None = None  # run-wide p99 successful attempt latency in seconds
     decisions_total: int = 0  # discrete controller evaluation/cut/pause decisions recorded across the run
     input_bound: bool = False
     breaker_opens: int = 0
     retries: int = 0  # retry attempts over the run (a row that failed three times and then succeeded: 3)
+    errors_429: int = 0  # total HTTP 429 attempts observed across ticks
+    errors_5xx: int = 0  # total saturation 5xx/transport (non-timeout) attempts observed across ticks
+    errors_4xx: int = 0  # total non-429/408 client-error HTTP attempts observed across ticks
+    errors_timeout: int = 0  # total timeout / HTTP 408 attempts observed across ticks
     hints: list[str] = dataclasses.field(default_factory=list)
     # window reductions by controller reason
     cut_reasons: dict[str, int] = dataclasses.field(default_factory=dict)
@@ -68,4 +78,4 @@ class Stats:
         d = dataclasses.asdict(self)
         d["tokens_per_sec"] = self.tokens_per_sec
         d["rows_per_sec"] = self.rows_per_sec
-        return json.dumps(d)
+        return json.dumps(d, allow_nan=False)

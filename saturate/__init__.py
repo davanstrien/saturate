@@ -18,7 +18,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -551,6 +551,17 @@ def _describe_controller(ctrl: object) -> str:
     return cls
 
 
+def _weighted_tick_mean(ticks: Sequence[Mapping[str, Any]], key: str) -> float | None:
+    present = [t for t in ticks if key in t]
+    if not present:
+        return None
+    weighted = [(float(t[key]), float(t.get("dt_s", 0.0))) for t in present]
+    pos = [(v, dt) for v, dt in weighted if dt > 0.0]
+    if pos:
+        return round(sum((v * dt for v, dt in pos), 0.0) / sum((dt for _, dt in pos), 0.0), 2)
+    return round(sum((v for v, _ in weighted), 0.0) / len(weighted), 2)
+
+
 def _done_line(stats: Stats) -> str:
     """Human-facing one-line summary logged at the end of pump()."""
     parts = [
@@ -693,18 +704,34 @@ async def _pump(
             "written, and a re-run resumes them"
         )
     stats.elapsed_s = round(time.monotonic() - t0, 2)
+    stats.run_id = str(getattr(limiter, "run_id", "") or "")
+    stats.saturate_version = __version__
     stats.final_limit = limiter.limit
     ctrl_obj = getattr(limiter, "controller", None)
     stats.controller = _describe_controller(ctrl_obj) if ctrl_obj is not None else ""
-    lat50 = getattr(limiter, "latency_s", None)
-    lat90 = getattr(limiter, "latency_p90_s", None)
+    run_pct = getattr(limiter, "run_latency_percentiles", None)
+    if callable(run_pct):
+        lat50, lat90, lat99 = run_pct()
+    else:
+        lat50 = getattr(limiter, "latency_s", None)
+        lat90 = getattr(limiter, "latency_p90_s", None)
+        lat99 = getattr(limiter, "latency_p99_s", None)
     stats.latency_p50_s = None if lat50 is None else round(float(lat50), 3)
     stats.latency_p90_s = None if lat90 is None else round(float(lat90), 3)
-    stats.decisions_total = sum(len(t.get("decisions", ())) for t in limiter.ticks)
+    stats.latency_p99_s = None if lat99 is None else round(float(lat99), 3)
+    ticks = limiter.ticks
+    stats.limit_mean = _weighted_tick_mean(ticks, "limit")
+    stats.inflight_mean = _weighted_tick_mean(ticks, "inflight")
+    stats.paused_s = round(sum(float(t.get("paused_s", 0.0)) for t in ticks), 3)
+    stats.errors_429 = sum(int(t.get("errors_429", 0)) for t in ticks)
+    stats.errors_5xx = sum(int(t.get("errors_5xx", 0)) for t in ticks)
+    stats.errors_4xx = sum(int(t.get("errors_4xx", 0)) for t in ticks)
+    stats.errors_timeout = sum(int(t.get("errors_timeout", 0)) for t in ticks)
+    stats.decisions_total = sum(len(t.get("decisions", ())) for t in ticks)
     stats.retries = getattr(limiter, "retries_total", 0)  # an embedder's own limiter may count none
-    stats.bound_by = bound_by_counts(limiter.ticks)
-    stats.input_bound = any(t.get("input_bound") for t in limiter.ticks)  # CONTRACT §7: from the ticks
-    stats.cut_reasons = cut_reasons(limiter.ticks)
+    stats.bound_by = bound_by_counts(ticks)
+    stats.input_bound = any(t.get("input_bound") for t in ticks)  # CONTRACT §7: from the ticks
+    stats.cut_reasons = cut_reasons(ticks)
     await flush_telemetry()
     stats.hints = advise_input(limiter.ticks, prepare_workers)
     truncated = stats.finish_reasons.get("length", 0)

@@ -100,8 +100,14 @@ def run_virtual(coro_fn: Callable[[VirtualClock], Coroutine[Any, Any, _T]], *, s
     rng = random.Random(seed)
     fake_time = types.SimpleNamespace(monotonic=clock.monotonic, time=clock.time)
     orig_core_time = core_mod.time
+    orig_core_run_id = core_mod._new_run_id
     orig_transport_time = transport_mod.time
     orig_next_wait = transport_mod.next_wait
+    run_seq = [0]
+
+    def _seeded_run_id() -> str:
+        run_seq[0] += 1
+        return f"des-{seed}-{run_seq[0]}"
 
     def _seeded_next_wait(
         delay: float,
@@ -111,6 +117,7 @@ def run_virtual(coro_fn: Callable[[VirtualClock], Coroutine[Any, Any, _T]], *, s
         return orig_next_wait(delay, retry_after, uniform=rng.uniform if uniform is None else uniform)
 
     cast(Any, core_mod).time = fake_time
+    cast(Any, core_mod)._new_run_id = _seeded_run_id
     cast(Any, transport_mod).time = fake_time
     cast(Any, transport_mod).next_wait = _seeded_next_wait
     try:
@@ -118,6 +125,7 @@ def run_virtual(coro_fn: Callable[[VirtualClock], Coroutine[Any, Any, _T]], *, s
             return runner.run(coro_fn(clock))
     finally:
         cast(Any, core_mod).time = orig_core_time
+        cast(Any, core_mod)._new_run_id = orig_core_run_id
         cast(Any, transport_mod).time = orig_transport_time
         cast(Any, transport_mod).next_wait = orig_next_wait
 

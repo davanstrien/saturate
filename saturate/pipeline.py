@@ -86,6 +86,7 @@ class Results:
     def __init__(self, run: _Run):
         self._run = run
         self._defer_release = False
+        self._loop = asyncio.get_running_loop()
 
     def defer_release(self) -> None:
         """Hand backlog permit release to a downstream consumer (e.g. `drain()`)."""
@@ -99,6 +100,12 @@ class Results:
         """Release `n` deferred backlog permits on the event loop."""
         for _ in range(n):
             self._run.backlog.release()
+
+    def note_rejected(self) -> None:
+        """Record a sink-rejected row on the producer's limiter from the writer thread."""
+        note_failed = getattr(self._run.limiter, "note_failed", None)
+        if callable(note_failed) and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(note_failed)
 
     @property
     def failed(self) -> bool:
@@ -175,6 +182,10 @@ class _Run:
     def publish(self, done: Done) -> None:
         """Put a finished row in `results`. No await: once a row is parsed it is never lost to
         a cancellation before it is published."""
+        if done.error is not None:
+            note_failed = getattr(self.limiter, "note_failed", None)
+            if note_failed is not None:
+                note_failed()
         self.results.put_nowait(done)
 
 

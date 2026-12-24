@@ -17,9 +17,11 @@ import contextlib
 import dataclasses
 import logging
 import math
+import random
 import statistics
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from decimal import Decimal
@@ -61,9 +63,31 @@ class _TickCounts:
     token_successes: int = 0  # successes that reported any token count (even 0)
     backpressure: int = 0  # rows, not attempts: each row reports its pressure once
     retries: int = 0
+    failed: int = 0  # permanent row failures committed during this tick
     err_429: int = 0
     err_5xx: int = 0
+    err_4xx: int = 0
+    err_timeout: int = 0
     latencies: list[float] = dataclasses.field(default_factory=list)
+
+
+_RUN_LATENCY_RESERVOIR = 4096
+
+
+def _new_run_id() -> str:
+    return f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+
+
+def _is_timeout_kind(error_kind: str | None) -> bool:
+    if error_kind is None:
+        return False
+    low = error_kind.lower()
+    return low == "http 408" or "timeout" in low or "timedout" in low
+
+
+def _percentile(ordered: list[float], q: float) -> float:
+    idx = min(len(ordered) - 1, max(0, int(q * len(ordered) + 0.999999) - 1))
+    return ordered[idx]
 
 
 @dataclasses.dataclass(slots=True)
@@ -478,6 +502,10 @@ class AdaptiveLimiter:
         self.prep_workers = 0  # threads running to_request; 0 = on the event loop itself
         self._admitted: dict[_Slot, float] = {}  # admission time of every request in flight
         self._latencies: deque[float] = deque(maxlen=128)  # successful attempts only; recent is what matters
+        self._run_latencies: list[float] = []  # bounded run-wide reservoir (exact <= 4096 successes)
+        self._run_lat_seen: int = 0
+        self._run_lat_rng = random.Random(0)
+        self.run_id: str = ""
         self._task: asyncio.Task | None = None
         self._closing = False  # __aexit__ has begun: the controller loop is being stopped
         self._t0 = self._t_last = time.monotonic()
@@ -620,6 +648,7 @@ class AdaptiveLimiter:
                 and attempt.latency_s >= 0.0
             ):
                 counts.latencies.append(attempt.latency_s)
+                self._record_run_latency(attempt.latency_s)
         if attempt.pressure:
             counts.backpressure += 1
         if attempt.retry:
@@ -628,7 +657,25 @@ class AdaptiveLimiter:
         if attempt.outcome == "rate_limited":
             counts.err_429 += 1
         elif attempt.outcome == "server_error":
-            counts.err_5xx += 1
+            if _is_timeout_kind(attempt.error_kind):
+                counts.err_timeout += 1
+            else:
+                counts.err_5xx += 1
+        elif attempt.outcome == "client_error":
+            counts.err_4xx += 1
+
+    def _record_run_latency(self, latency_s: float) -> None:
+        self._run_lat_seen += 1
+        if len(self._run_latencies) < _RUN_LATENCY_RESERVOIR:
+            self._run_latencies.append(latency_s)
+        else:
+            j = self._run_lat_rng.randrange(self._run_lat_seen)
+            if j < _RUN_LATENCY_RESERVOIR:
+                self._run_latencies[j] = latency_s
+
+    def note_failed(self) -> None:
+        """Record one permanent row failure in this tick's telemetry."""
+        self._counts.failed += 1
 
     def note_source_wait(self, seconds: float) -> None:
         """Time the source iterator took to yield a row."""
@@ -693,9 +740,26 @@ class AdaptiveLimiter:
         """p90 duration of recent successful attempts (None before the first)."""
         if not self._latencies:
             return None
-        ordered = sorted(self._latencies)
-        idx = min(len(ordered) - 1, max(0, int(0.9 * len(ordered) + 0.999999) - 1))
-        return ordered[idx]
+        return _percentile(sorted(self._latencies), 0.9)
+
+    @property
+    def latency_p99_s(self) -> float | None:
+        """p99 duration of recent successful attempts (None before the first)."""
+        if not self._latencies:
+            return None
+        return _percentile(sorted(self._latencies), 0.99)
+
+    def run_latency_percentiles(self) -> tuple[float | None, float | None, float | None]:
+        """Run-wide (p50, p90, p99) over the bounded 4096-success reservoir (exact for <= 4096)."""
+        samples = self._run_latencies if self._run_latencies else list(self._latencies)
+        if not samples:
+            return None, None, None
+        ordered = sorted(samples)
+        return (
+            statistics.median(ordered),
+            _percentile(ordered, 0.9),
+            _percentile(ordered, 0.99),
+        )
 
     @property
     def oldest_s(self) -> float | None:
@@ -728,6 +792,7 @@ class AdaptiveLimiter:
                     self._owns_event_ctrl = False
                 raise
         self._t0 = self._t_last = time.monotonic()
+        self.run_id = _new_run_id()
         self._closing = False  # entered again after an earlier exit: supervise the new loop
         self._counts = _TickCounts()  # fresh run: discard any unticked counts from a prior exit
         self.ticks = []
@@ -738,6 +803,9 @@ class AdaptiveLimiter:
         self._prep_n = 0
         self._source_n = 0
         self._latencies.clear()
+        self._run_latencies.clear()
+        self._run_lat_seen = 0
+        self._run_lat_rng = random.Random(0)
         self._last_tokens = self.tokens_total
         self._token_metric = "rows"  # fresh run: don't carry token-reporting state across runs
         self._event_metric = "rows"
@@ -754,7 +822,17 @@ class AdaptiveLimiter:
 
     def _has_unflushed_tail(self) -> bool:
         c = self._counts
-        if c.successes or c.backpressure or c.retries or c.err_429 or c.err_5xx or c.latencies:
+        if (
+            c.successes
+            or c.failed
+            or c.backpressure
+            or c.retries
+            or c.err_429
+            or c.err_5xx
+            or c.err_4xx
+            or c.err_timeout
+            or c.latencies
+        ):
             return True
         if self._tick_event_reason is not None:
             return True
@@ -854,6 +932,7 @@ class AdaptiveLimiter:
             obs_tok_s = None
         latency_s = self.latency_s
         latency_p90_s = self.latency_p90_s
+        latency_p99_s = self.latency_p99_s
         oldest_active_s = self.oldest_active_s if self._track_active else None
         obs = Obs(
             inflight=self.inflight,
@@ -1009,12 +1088,16 @@ class AdaptiveLimiter:
             prep_workers=self.prep_workers,
             loop_lag_s=loop_lag_s,
             retries=counts.retries,
+            run_id=self.run_id,
+            ts=time.time(),
             next_limit=int(new_limit),
             dt_s=dt,
             active=self.active if self._track_active else None,
             breaker_open=breaker_paused,
+            failed=counts.failed,
             source_n=self._source_n,
             latency_p90_s=latency_p90_s,
+            latency_p99_s=latency_p99_s,
             oldest_active_s=oldest_active_s,
             prompt_tok_s=prompt_tok_s,
             completion_tok_s=comp_tok_s,
@@ -1024,6 +1107,8 @@ class AdaptiveLimiter:
             paused_s=tick_paused_s,
             errors_429=counts.err_429,
             errors_5xx=counts.err_5xx,
+            errors_4xx=counts.err_4xx,
+            errors_timeout=counts.err_timeout,
             decisions=tick_decisions,
         )
         self.ticks.append(rec)

@@ -268,23 +268,103 @@ def test_seam_b_telemetry_conservation_invariants(
     ticks = [json.loads(line) for line in tfile.read_text().splitlines() if line.strip()]
     assert len(ticks) >= 1
 
-    # Conservation Law 1: sum(tick.ok) == stats.rows_processed (no dropped tail!)
+    # Conservation Law 1: sum(tick.ok) == stats.rows_processed, sum(tick.failed) == stats.rows_failed
     assert sum(t["ok"] for t in ticks) == stats.rows_processed
-    # Conservation Law 2: 0 <= paused_s <= dt_s + tiny clock jitter on EVERY tick
-    for t in ticks:
+    assert sum(t["failed"] for t in ticks) == stats.rows_failed
+    # Conservation Law 2: bounded paused_s, monotonic wall ts, and matching run_id on EVERY tick
+    assert stats.run_id and all(t["run_id"] == stats.run_id for t in ticks)
+    assert stats.saturate_version
+    for i, t in enumerate(ticks):
         assert 0.0 <= t["paused_s"] <= t["dt_s"] + 0.05, t
+        assert t["ts"] > 1_700_000_000.0
+        if i > 0:
+            assert t["ts"] >= ticks[i - 1]["ts"] - 0.05
         # Conservation Law 3: every decision timestamp <= its enclosing tick timestamp
         for d in t["decisions"]:
             assert d["t"] <= t["t"] + 0.02, (d, t)
-    # Conservation Law 4: decisions_total matches exact sum of drained decisions
+    # Conservation Law 4: exact Stats rollups match sums of ticks
     all_decs = [d for t in ticks for d in t["decisions"]]
     assert len(all_decs) == stats.decisions_total
-    # Conservation Law 5: non-null latencies even on short <1 tick runs
-    assert stats.latency_p50_s is not None and stats.latency_p90_s is not None
+    assert stats.errors_429 == sum(t["errors_429"] for t in ticks)
+    assert stats.errors_5xx == sum(t["errors_5xx"] for t in ticks)
+    assert stats.errors_4xx == sum(t["errors_4xx"] for t in ticks)
+    assert stats.errors_timeout == sum(t["errors_timeout"] for t in ticks)
+    assert stats.paused_s == pytest.approx(round(sum(t["paused_s"] for t in ticks), 3))
+    assert stats.limit_mean is not None and 1.0 <= stats.limit_mean <= 32.0
+    assert stats.inflight_mean is not None and stats.inflight_mean >= 0.0
+    # Conservation Law 5: monotonic non-null run-wide latencies even on short <1 tick runs
+    assert (
+        stats.latency_p50_s is not None
+        and stats.latency_p90_s is not None
+        and stats.latency_p99_s is not None
+    )
+    assert stats.latency_p50_s <= stats.latency_p90_s <= stats.latency_p99_s
     # Conservation Law 6: strict PyArrow columnar JSONL parseability (when pyarrow installed)
     paj = pytest.importorskip("pyarrow.json")
     tbl = paj.read_json(str(tfile))
     assert tbl.num_rows == len(ticks)
+
+
+def test_seam_b_failed_and_error_class_conservation(tmp_path: Path, monkeypatch) -> None:
+    """Mid-run poison 400s, parse() exceptions, and sink RowRejected ALL conserve
+    `sum(tick.failed) == stats.rows_failed` and classify `errors_4xx` / `errors_timeout`."""
+    monkeypatch.setattr("saturate.core.TICK_S", 0.05)
+    monkeypatch.setattr("saturate.controller_v2.MIN_WINDOW_S", 0.05)
+    monkeypatch.setattr("saturate.transport.BACKOFF_BASE_S", 0.02)
+
+    pa = pytest.importorskip("pyarrow")
+    from saturate import ParquetSink
+
+    schema = pa.schema([("val", pa.int64())])
+
+    def status_for(body: dict[str, Any]) -> int:
+        txt = body["messages"][0]["content"]
+        if txt == "bad400":
+            return 400
+        if txt == "bad408":
+            return 408
+        return 200
+
+    def parse(row: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+        if row["text"] == "badparse":
+            raise ValueError("boom parse")
+        if row["text"] == "badschema":
+            return {"val": "not-an-int"}  # triggers ParquetSink RowRejected!
+        return {"val": 1}
+
+    rows = [
+        {"id": "ok1", "text": "ok"},
+        {"id": "ok2", "text": "ok"},
+        {"id": "p400", "text": "bad400"},
+        {"id": "p408", "text": "bad408"},
+        {"id": "pparse", "text": "badparse"},
+        {"id": "pschema", "text": "badschema"},
+        {"id": "ok3", "text": "ok"},
+        {"id": "ok4", "text": "ok"},
+    ]
+    out = tmp_path / "fail_conservation"
+    with StubServer(latency_s=0.01, status_for=status_for) as stub:
+        stats = pump(
+            rows,
+            lambda r: {"messages": [{"role": "user", "content": r["text"]}]},
+            parse,
+            stub.endpoint,
+            ParquetSink(out, schema=schema),
+            window=EventAuto(min_limit=1, max_limit=8, initial=4, seed=0),
+            id_key="id",
+            retry_budget_s=0.05,
+        )
+
+    assert stats.rows_processed == 4
+    assert stats.rows_failed == 4
+    (tfile,) = list(out.glob("__saturate/telemetry/telemetry-shard0-*.jsonl"))
+    ticks = [json.loads(line) for line in tfile.read_text().splitlines() if line.strip()]
+    assert sum(t["failed"] for t in ticks) == stats.rows_failed == 4
+    assert stats.errors_4xx == sum(t["errors_4xx"] for t in ticks) >= 1
+    assert stats.errors_timeout == sum(t["errors_timeout"] for t in ticks) >= 1
+    # HTTP 200 succeeded on 4 ok + badparse + badschema = 6!
+    assert sum(t["ok"] for t in ticks) == 6
+    json.loads(stats.to_json())  # allow_nan=False verified
 
 
 # --- Seam C: Shared EventController Protocol conformance harness

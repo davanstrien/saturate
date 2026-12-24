@@ -544,6 +544,7 @@ class Attempt:
     retried: bool = False  # True when this completion followed at least one retry/probe attempt
     outcome: Literal["success", "rate_limited", "server_error", "client_error"] | None = None
     retry_after_s: float | None = None
+    error_kind: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -882,7 +883,13 @@ async def call_endpoint(
                 else:
                     fail_outcome = "client_error"
 
-                observe(Attempt(pressure=result.pressure and not pressured, outcome=fail_outcome))
+                observe(
+                    Attempt(
+                        pressure=result.pressure and not pressured,
+                        outcome=fail_outcome,
+                        error_kind=result.kind,
+                    )
+                )
                 pressured = pressured or result.pressure
 
                 bad_ra_trial = excessive_retry_after(result, is_trial=slot.is_trial)

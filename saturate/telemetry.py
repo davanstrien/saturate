@@ -10,6 +10,8 @@ from typing import Any, TypedDict
 class Tick(TypedDict):
     """One controller tick as it is recorded: the keys of a telemetry line (CONTRACT §6)."""
 
+    run_id: str  # unique per-run identifier shared with Stats
+    ts: float  # wall-clock Unix epoch seconds when the tick closed
     t: float  # seconds since the run began
     dt_s: float  # actual tick duration in seconds
     limit: int
@@ -19,6 +21,7 @@ class Tick(TypedDict):
     breaker_open: bool
     bp: int
     ok: int
+    failed: int
     retries: int
     input_bound: bool
     tok_s: float | None
@@ -31,8 +34,11 @@ class Tick(TypedDict):
     paused_s: float
     errors_429: int
     errors_5xx: int
+    errors_4xx: int
+    errors_timeout: int
     latency_s: float | None
     latency_p90_s: float | None
+    latency_p99_s: float | None
     oldest_active_s: float | None
     bound_by: str | None
     source_s: float
@@ -69,12 +75,16 @@ def tick_record(
     loop_lag_s: float = 0.0,
     retries: int = 0,
     *,
+    run_id: str = "",
+    ts: float = 0.0,
     next_limit: int | None = None,
     dt_s: float = 0.0,
     active: int | None = None,
     breaker_open: bool = False,
+    failed: int = 0,
     source_n: int = 0,
     latency_p90_s: float | None = None,
+    latency_p99_s: float | None = None,
     oldest_active_s: float | None = None,
     prompt_tok_s: float | None = None,
     completion_tok_s: float | None = None,
@@ -84,9 +94,13 @@ def tick_record(
     paused_s: float = 0.0,
     errors_429: int = 0,
     errors_5xx: int = 0,
+    errors_4xx: int = 0,
+    errors_timeout: int = 0,
     decisions: list[dict[str, Any]] | None = None,
 ) -> Tick:
     return {
+        "run_id": run_id,
+        "ts": round(ts, 3),
         "t": round(t, 2),
         "dt_s": round(dt_s, 3),
         "limit": limit,
@@ -96,6 +110,7 @@ def tick_record(
         "breaker_open": breaker_open,
         "bp": bp,
         "ok": ok,
+        "failed": failed,
         "retries": retries,
         "input_bound": input_bound,
         "tok_s": None if tok_s is None else round(tok_s, 1),
@@ -108,8 +123,11 @@ def tick_record(
         "paused_s": round(paused_s, 3),
         "errors_429": errors_429,
         "errors_5xx": errors_5xx,
+        "errors_4xx": errors_4xx,
+        "errors_timeout": errors_timeout,
         "latency_s": None if latency_s is None else round(latency_s, 3),
         "latency_p90_s": None if latency_p90_s is None else round(latency_p90_s, 3),
+        "latency_p99_s": None if latency_p99_s is None else round(latency_p99_s, 3),
         "oldest_active_s": None if oldest_active_s is None else round(oldest_active_s, 3),
         "bound_by": bound_by,
         "source_s": round(source_s, 3),

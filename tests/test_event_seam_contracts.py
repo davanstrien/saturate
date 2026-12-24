@@ -377,7 +377,8 @@ def test_quantitative_hardcap_walkdown_prevents_l6_overshoot(
     """On ANY flat hard-capped server (like vLLM `--max-num-seqs 32`), EventAuto must walk down
     near the true cap (`final_limit <= 2.2 * max_seqs`) instead of getting stuck at 4x overshoot."""
     rng = random.Random(seed)
-    n_rows = max(600, max_seqs * 40)
+    # Give >=45 full server batches and >=55s virtual time so walk-down has room to converge
+    n_rows = max(45 * max_seqs, min(2200, int(55.0 * max_seqs / base_lat)))
     spec = ServerSpec(
         name=f"hardcap_{max_seqs}",
         max_seqs=max_seqs,
@@ -443,3 +444,83 @@ def test_quantitative_slow_server_does_not_falsely_abort_healthy_probes(
     false_inconc = [d for d in all_decs if d["reason"] == "trial:inconclusive"]
     assert not false_inconc, f"healthy slow-server probes falsely aborted: {false_inconc}"
     assert max(tk["limit"] for tk in res.ticks) >= int(0.75 * max_seqs)
+
+
+@settings(max_examples=8, deadline=None)
+@given(
+    rate_limit=st.sampled_from([6, 12, 20]),
+    retry_after=st.sampled_from([None, 0.5, 1.5]),
+    seed=st.integers(min_value=0, max_value=50),
+)
+def test_quantitative_429_quota_control_and_per_tick_paused_s_bound(
+    rate_limit: int, retry_after: float | None, seed: int
+) -> None:
+    """Quantitative Oracle 3: On rate-limited servers (bare or Retry-After 429), EventAuto
+    must suffer 0 failures, keep 429 overhead low, and satisfy 0 <= paused_s <= dt_s on every tick."""
+    rng = random.Random(seed)
+    n_rows = 160
+    spec = ServerSpec(
+        name=f"rl_{rate_limit}",
+        max_seqs=64,
+        speed_fn=lambda n: min(n, 64) / 0.5,
+        rate_limit=rate_limit,
+        retry_after_s=retry_after,
+    )
+    trace = [
+        TraceItem(
+            idx=i,
+            work=rng.uniform(0.85, 1.15),
+            prompt_tokens=64,
+            completion_tokens=64,
+            tokens_reported=True,
+        )
+        for i in range(n_rows)
+    ]
+    ctrl = EventAuto(min_limit=1, max_limit=64, initial=24, seed=seed)
+    res = run_trace(spec, trace, window=ctrl, arm="rl", read_timeout=60.0, seed=seed)
+    assert res.ok == n_rows and res.failed == 0
+    ctrl.check_invariants()
+    total_429 = sum(tk["errors_429"] for tk in res.ticks)
+    target(total_429 / n_rows, label="429_rate_per_row")
+    assert total_429 <= n_rows, f"runaway 429 storm: {total_429} for {n_rows} rows"
+    for tk in res.ticks:
+        assert 0.0 <= tk["paused_s"] <= tk["dt_s"] + 0.05, tk
+
+
+@settings(max_examples=6, deadline=None)
+@given(
+    outage_dur=st.sampled_from([4.0, 8.0, 12.0]),
+    seed=st.integers(min_value=0, max_value=50),
+)
+def test_quantitative_outage_recovery_single_note_pause_and_zero_loss(
+    outage_dur: float, seed: int
+) -> None:
+    """Quantitative Oracle 4: Mid-run outage must invoke note_pause() at most once per breaker
+    opening (never spammed on every open tick), recover cleanly, and lose 0 rows."""
+    rng = random.Random(seed)
+    n_rows = 140
+    spec = ServerSpec(
+        name=f"outage_{outage_dur}",
+        max_seqs=32,
+        speed_fn=lambda n: min(n, 32) / 0.5,
+        outages=((3.0, 3.0 + outage_dur),),
+    )
+    trace = [
+        TraceItem(
+            idx=i,
+            work=rng.uniform(0.85, 1.15),
+            prompt_tokens=64,
+            completion_tokens=64,
+            tokens_reported=True,
+        )
+        for i in range(n_rows)
+    ]
+    ctrl = EventAuto(min_limit=1, max_limit=64, initial=16, seed=seed)
+    res = run_trace(spec, trace, window=ctrl, arm="outage", read_timeout=60.0, seed=seed)
+    assert res.ok == n_rows and res.failed == 0
+    ctrl.check_invariants()
+    breaker_decs = [
+        d for tk in res.ticks for d in tk["decisions"] if d["reason"] == "hold:breaker"
+    ]
+    # Deduplicated: at most 1 hold:breaker decision per outage opening (never 1 per 2s open tick!)
+    assert len(breaker_decs) <= 2, f"spammed hold:breaker decisions during single outage: {breaker_decs}"

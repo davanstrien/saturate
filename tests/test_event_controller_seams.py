@@ -161,7 +161,7 @@ def test_p0_2_breaker_open_wakes_wire_pause_waiter_immediately():
 
     class LongPauseCtrl(EventAuto):
         def force_pause(self, secs: float) -> None:
-            self._overload_pause_until = time.monotonic() + secs
+            self._ov.drain_pause_until = time.monotonic() + secs
 
     async def _run() -> None:
         ctrl = LongPauseCtrl(min_limit=1, max_limit=8, initial=4, seed=3)
@@ -427,13 +427,8 @@ def test_p1_5_starved_probe_escapes_without_wedging():
             c.on_complete(t, ep, 0.25, "success", prompt_tokens=10, completion_tokens=50)
         if c.phase == "probe_up":
             break
-    c._phase = "probe_up"
-    c._base_limit = 8
-    c._base = (1000.0, "tokens")
-    c._limit = 10
-    c._epoch_had_old = True
-    c._epoch_dispatched = 0
-    c._epoch_opened = t
+    c._open_probe("up", 8, (1000.0, "weighted_tokens"), 10, t)
+    c._win.had_old_inflight = True
     c._in_flight = 4
 
     for _ in range(15):
@@ -450,11 +445,7 @@ def test_p1_5_starved_probe_escapes_without_wedging():
 
 def test_p1_5_note_input_bound_escapes_starved_probe():
     c = EventAuto(min_limit=1, max_limit=64, initial=8, seed=0)
-    c._phase = "probe_up"
-    c._base_limit = 8
-    c._base = (1000.0, "tokens")
-    c._limit = 10
-    c._epoch_opened = 1.0
+    c._open_probe("up", 8, (1000.0, "weighted_tokens"), 10, 1.0)
     c._last_t = 1.0
     lim = c.note_input_bound(8.0)
     assert lim == 8

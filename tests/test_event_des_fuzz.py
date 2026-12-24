@@ -73,21 +73,9 @@ class LedgerEventAuto(EventAuto):
         self.note_pause_calls = 0
 
     def _assert_invariants(self) -> None:
-        assert self.min_limit <= self._limit <= self.max_limit, (
-            self.min_limit,
-            self._limit,
-            self.max_limit,
-        )
+        self.check_invariants()
         assert self._in_flight == self.live_starts >= 0, (self._in_flight, self.live_starts)
         assert self.total_starts == self.total_completes + self.total_cancels + self.live_starts
-        assert math.isfinite(self._busy_s) and self._busy_s >= 0.0
-        assert math.isfinite(self._area) and self._area >= 0.0
-        assert math.isfinite(self._work_tok) and self._work_tok >= 0.0
-        assert math.isfinite(self._work_lat) and self._work_lat >= 0.0
-        if self._base is not None:
-            assert math.isfinite(self._base[0]) and self._base[0] > 0.0
-        assert not math.isnan(self.paused_until)
-        assert not (math.isinf(self.paused_until) and self.paused_until > 0.0)
 
     def on_start(self, now: float) -> int:
         if self._check_admission and (self._breaker_ref is None or not self._breaker_ref.is_open):
@@ -423,6 +411,9 @@ class RealStackEventAutoMachine(RuleBasedStateMachine):
         for i, tk in enumerate(ticks):
             assert self.ctrl.min_limit <= tk["limit"] <= self.ctrl.max_limit
             assert self.ctrl.min_limit <= tk["next_limit"] <= self.ctrl.max_limit
+            assert 0.0 <= tk["paused_s"] <= tk["dt_s"] + 0.05, tk
+            for d in tk["decisions"]:
+                assert d["t"] <= tk["t"] + 0.02, (d, tk)
             if i + 1 < len(ticks):
                 assert tk["next_limit"] == ticks[i + 1]["limit"], (tk, ticks[i + 1])
 
@@ -540,14 +531,8 @@ class DirectEventAutoMachine(RuleBasedStateMachine):
     @invariant()
     def direct_invariants(self) -> None:
         c = self.ctrl
-        assert c.min_limit <= c.limit <= c.max_limit
+        c.check_invariants()
         assert c.in_flight == len(self.live)
-        assert math.isfinite(c._busy_s) and c._busy_s >= 0.0
-        assert math.isfinite(c._area) and c._area >= 0.0
-        assert math.isfinite(c._work_tok) and c._work_tok >= 0.0
-        assert math.isfinite(c._work_lat) and c._work_lat >= 0.0
-        assert not math.isnan(c.paused_until)
-        assert not (math.isinf(c.paused_until) and c.paused_until > 0.0)
 
 
 TestDirectEventAuto = DirectEventAutoMachine.TestCase

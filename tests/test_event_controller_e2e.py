@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 from pathlib import Path
 from typing import Any
 
@@ -347,6 +346,6 @@ def test_virtual_des_full_adaptive_client_breaker_and_event_auto():
         assert client.breaker.opens >= 1
         assert any(t["breaker_open"] for t in client.limiter.ticks)
         assert server.status_429 < 60
-        assert math.isfinite(ctrl._busy_s)
+        ctrl.check_invariants()
 
     run_virtual(_go, seed=0)

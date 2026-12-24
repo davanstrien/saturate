@@ -381,14 +381,21 @@ class _OverloadState:
     def paused_until(self) -> float:
         return max(self.drain_pause_until, self.pace_until)
 
-    def active_ceiling(self, now: float | None) -> int | None:
+    def peek_ceiling(self, now: float | None) -> int | None:
+        """Pure (non-mutating) read of the active exclusive ceiling at `now`."""
         if self.ceiling is not None and now is not None and now >= self.ceiling_until:
+            return None
+        return self.ceiling
+
+    def expire_ceiling(self, now: float) -> int | None:
+        """Clear an expired ceiling in-place (called only by explicit state transitions)."""
+        if self.ceiling is not None and now >= self.ceiling_until:
             self.ceiling = None
             self.ceiling_from_5xx = False
         return self.ceiling
 
     def cap(self, now: float, min_limit: int, max_limit: int) -> int:
-        ceil = self.active_ceiling(now)
+        ceil = self.expire_ceiling(now)
         return max_limit if ceil is None else max(min_limit, min(max_limit, ceil - 1))
 
     def consume_pace_on_start(self, now: float, limit: int) -> None:
@@ -537,7 +544,7 @@ class EventAuto:
 
     @property
     def ceiling(self) -> int | None:
-        return self._ov.active_ceiling(self._last_t)
+        return self._ov.peek_ceiling(self._last_t)
 
     @property
     def last_reason(self) -> str:
@@ -875,19 +882,23 @@ class EventAuto:
         ra = min(60.0, raw_ra) if raw_ra is not None else 0.0
         ov = self._ov
 
-        # Always apply drain pause on a fresh 429 not already inside an active overload drain pause.
+        in_backoff = now < ov.backoff_until
+        # Always apply drain pause on a fresh 429 not already inside an active overload drain pause,
+        # and lift backoff_until so a second 429 from the same wave cannot double-cut while paused.
         if is_429 and now >= ov.drain_pause_until:
             pause = (ra if ra > 0.0 else PAUSE_S) * self._rng.uniform(1.0, 1.15)
             nxt_pause = _safe_deadline(now, pause)
             if nxt_pause is not None:
                 ov.drain_pause_until = max(ov.drain_pause_until, nxt_pause)
+                ov.backoff_until = max(ov.backoff_until, ov.drain_pause_until)
             if ov.pace_tokens == 0:
                 ov.pace_tokens = self._limit
 
-        if now < ov.backoff_until:
+        if in_backoff:
             self._win.reset(in_flight=self._in_flight)
             return
 
+        ov.expire_ceiling(now)
         old_limit = self._limit
         from_phase = self._phase.name
         obs_conc = self._in_flight + 1

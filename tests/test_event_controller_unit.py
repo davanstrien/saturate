@@ -519,3 +519,24 @@ def test_cleanroom_audit_regressions():
         Breaker(threshold=float("nan"))  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         Breaker(threshold=2.5)  # type: ignore[arg-type]
+
+    # 11. 5xx cut followed by coalesced 429 lifts backoff_until >= drain_pause_until (no double-cut!)
+    c_mix = EventAuto(min_limit=1, max_limit=64, initial=16, seed=0)
+    em = [c_mix.on_start(0.0) for _ in range(5)]
+    for i in range(ERR_BURST):
+        c_mix.on_complete(0.1, em[i], 0.1, "server_error", is_retry=False)
+    lim_5xx = c_mix.limit
+    # 429 arrives inside 5xx backoff -> extends drain_pause_until AND backoff_until!
+    c_mix.on_complete(1.0, em[3], 1.0, "rate_limited")
+    assert c_mix.limit == lim_5xx
+    assert c_mix._ov.backoff_until >= c_mix._ov.drain_pause_until
+    # Second 429 at t=2.15 (inside drain_pause_until!) must NOT double-cut!
+    assert c_mix.on_complete(2.15, em[4], 2.15, "rate_limited") == lim_5xx
+
+    # 12. Pure ceiling read does NOT mutate stored ceiling state!
+    c_pure = EventAuto(min_limit=1, max_limit=64, initial=16, seed=0)
+    c_pure._ov.ceiling = 16
+    c_pure._ov.ceiling_until = 5.0
+    c_pure._last_t = 10.0
+    assert c_pure.ceiling is None
+    assert c_pure._ov.ceiling == 16  # pure read left stored state untouched until transition!

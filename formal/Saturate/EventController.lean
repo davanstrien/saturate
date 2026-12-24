@@ -10,7 +10,7 @@ and `onComplete`-level draining protection (zero Mathlib, zero `sorry`, standard
 
 Abstraction boundary (see `formal/README.md`):
 - Timestamps and rates are modeled in scaled natural numbers (`Nat`); IEEE-754 float rounding
-  and `NaN`/`±inf` guards are verified separately by Z3 CrossHair & Hypothesis fuzzers.
+  and `NaN`/`±inf` guards are verified separately by Hypothesis fuzzers & seam oracles.
 - Half-open breaker trials (`is_trial=True` in `saturate/core.py`) intentionally bypass
   `canAcquire` to avoid recovery deadlock behind hanging pre-outage requests; `onStart` guards
   `atFull` with `inFlight < limit` so over-limit trials never increment `dispatched`.
@@ -263,30 +263,41 @@ def applyDrainPause (cfg : Config) (ov : OverloadState) (limit now rawRa pauseJi
   if is429 ∧ now ≥ ov.drainPauseUntil then
     let basePause := if ra > 0 then ra else cfg.pauseS
     let pause := basePause + pauseJitter
+    let newDrain := max ov.drainPauseUntil (now + pause)
     { ov with
-        drainPauseUntil := max ov.drainPauseUntil (now + pause)
+        drainPauseUntil := newDrain
+        backoffUntil := max ov.backoffUntil newDrain
         paceTokens := if ov.paceTokens = 0 then limit else ov.paceTokens }
   else ov
 
-private theorem applyDrainPause_preserves (cfg : Config) (ov : OverloadState)
+private theorem applyDrainPause_ceiling (cfg : Config) (ov : OverloadState)
     (limit now rawRa jitter : Nat) (is429 : Bool) :
-    (applyDrainPause cfg ov limit now rawRa jitter is429).backoffUntil = ov.backoffUntil ∧
-      (applyDrainPause cfg ov limit now rawRa jitter is429).ceiling = ov.ceiling := by
+    (applyDrainPause cfg ov limit now rawRa jitter is429).ceiling = ov.ceiling := by
   unfold applyDrainPause
   by_cases h : is429 ∧ now ≥ ov.drainPauseUntil <;> simp [h]
 
+private theorem applyDrainPause_backoff_ge (cfg : Config) (ov : OverloadState)
+    (limit now rawRa jitter : Nat) (is429 : Bool) :
+    ov.backoffUntil ≤ (applyDrainPause cfg ov limit now rawRa jitter is429).backoffUntil := by
+  unfold applyDrainPause
+  by_cases h : is429 ∧ now ≥ ov.drainPauseUntil
+  · simp only [h]; exact Nat.le_max_left _ _
+  · simp only [h, ↓reduceIte]; exact Nat.le_refl _
+
 def onOverload (cfg : Config) (s : State) (now rawRa pauseJitter : Nat) (is429 : Bool) : State :=
   let ra := min 60 rawRa
+  let inBackoff := now < s.ov.backoffUntil
   let ov1 := applyDrainPause cfg s.ov s.limit now rawRa pauseJitter is429
-  if now < ov1.backoffUntil then
+  if inBackoff then
     { s with ov := ov1, dispatched := 0 }
   else
+    let ovExp := expireCeiling ov1 now
     let obsConc := s.inFlight + 1
     let refWall := if obsConc ≥ max 1 (s.limit / 2) then obsConc else s.limit
     let wall := min cfg.maxLimit (max (cfg.minLimit + 1) (min s.limit refWall))
     let (newCeilOpt, from5xx) :=
       if cfg.maxLimit > cfg.minLimit then
-        let c := match ov1.ceiling with | none => wall | some oldC => min oldC wall
+        let c := match ovExp.ceiling with | none => wall | some oldC => min oldC wall
         (some c, (!is429) && decide (c = wall))
       else
         (none, false)
@@ -297,13 +308,13 @@ def onOverload (cfg : Config) (s : State) (now rawRa pauseJitter : Nat) (is429 :
       | _ => baseCut
     let newLim := clampLimit cfg rampCapped
     let boRaw := now + max cfg.pauseS ra
-    let boFinal := if is429 then max boRaw ov1.drainPauseUntil else boRaw
+    let boFinal := if is429 then max boRaw ovExp.drainPauseUntil else boRaw
     let ov2 : OverloadState :=
-      { ov1 with
+      { ovExp with
           ceiling := newCeilOpt
           ceilingUntil := now + cfg.ceilHoldS
           ceilingFrom5xx := from5xx
-          paceTokens := if is429 then newLim else ov1.paceTokens
+          paceTokens := if is429 then newLim else ovExp.paceTokens
           backoffUntil := boFinal
           consecFresh5xx := 0 }
     enterSteady cfg { s with ov := ov2 } newLim none .up 0
@@ -620,24 +631,25 @@ theorem valid_preserved_notePause (cfg : Config) (s : State) (now : Nat) (hv : V
 theorem valid_preserved_onOverload (cfg : Config) (s : State) (now rawRa jitter : Nat) (is429 : Bool)
     (hv : ValidState cfg s) : ValidState cfg (onOverload cfg s now rawRa jitter is429) := by
   unfold onOverload
-  have hpr := applyDrainPause_preserves cfg s.ov s.limit now rawRa jitter is429
+  have hce := applyDrainPause_ceiling cfg s.ov s.limit now rawRa jitter is429
   have hov1_ceil :
       match (applyDrainPause cfg s.ov s.limit now rawRa jitter is429).ceiling with
       | none => True | some c => cfg.minLimit < c ∧ c ≤ cfg.maxLimit := by
-    rw [hpr.2]; exact hv.ceilingValid
-  by_cases hbo : now < (applyDrainPause cfg s.ov s.limit now rawRa jitter is429).backoffUntil
+    rw [hce]; exact hv.ceilingValid
+  by_cases hbo : now < s.ov.backoffUntil
   · simp only [hbo, ↓reduceIte]
     exact ⟨hv.limitLo, hv.limitHi, hv.conservation, hov1_ceil, hv.phaseValid⟩
   · simp only [hbo, ↓reduceIte]
+    have hexp_ceil := expireCeiling_valid cfg (applyDrainPause cfg s.ov s.limit now rawRa jitter is429) now hov1_ceil
     by_cases hgt : cfg.maxLimit > cfg.minLimit
     · simp only [hgt, ↓reduceIte]
       refine enterSteady_valid cfg _ _ none .up 0 hv.conservation ?_ trivial
       dsimp only
-      cases hce : (applyDrainPause cfg s.ov s.limit now rawRa jitter is429).ceiling with
+      cases hce2 : (expireCeiling (applyDrainPause cfg s.ov s.limit now rawRa jitter is429) now).ceiling with
       | none =>
         dsimp only; omega
       | some oldC =>
-        rw [hce] at hov1_ceil
+        rw [hce2] at hexp_ceil
         dsimp only; omega
     · simp only [hgt, ↓reduceIte]
       exact enterSteady_valid cfg _ _ none .up 0 hv.conservation trivial trivial
@@ -881,33 +893,42 @@ theorem fresh_error_cut_only_unconditional (cfg : Config) (s : State) (now ra ji
           · simp [enterSteady]
           · rfl
 
-/-- Asymmetric-jitter safety: after a 429 overload cut, `backoffUntil` ALWAYS covers `drainPauseUntil`,
-preventing a second 429 from the same pre-cut wave from double-cutting while still paused. -/
+/-- Unconditional 429 drain-pause invariant: on BOTH the cut branch AND the coalesced early-return
+branch, `backoffUntil` ALWAYS covers `drainPauseUntil`, closing the 5xx->429 double-cut window. -/
 theorem overload_backoff_covers_drain_pause (cfg : Config) (s : State) (now rawRa jitter : Nat)
-    (hReady : ¬ now < s.ov.backoffUntil) :
+    (hPrior : s.ov.drainPauseUntil ≤ s.ov.backoffUntil) :
     (onOverload cfg s now rawRa jitter true).ov.drainPauseUntil ≤
       (onOverload cfg s now rawRa jitter true).ov.backoffUntil := by
   unfold onOverload
-  have hpr := applyDrainPause_preserves cfg s.ov s.limit now rawRa jitter true
-  have hnotlt : ¬ now < (applyDrainPause cfg s.ov s.limit now rawRa jitter true).backoffUntil := by
-    rw [hpr.1]; exact hReady
-  simp only [hnotlt, ↓reduceIte, enterSteady]
-  exact Nat.le_max_right _ _
+  have hcov : (applyDrainPause cfg s.ov s.limit now rawRa jitter true).drainPauseUntil ≤
+      (applyDrainPause cfg s.ov s.limit now rawRa jitter true).backoffUntil := by
+    unfold applyDrainPause
+    by_cases h : now ≥ s.ov.drainPauseUntil
+    · simp only [h, true_and, ↓reduceIte]; exact Nat.le_max_right _ _
+    · simp only [h, and_false, ↓reduceIte]; exact hPrior
+  by_cases hbo : now < s.ov.backoffUntil
+  · simp only [hbo, ↓reduceIte]; exact hcov
+  · simp only [hbo, ↓reduceIte, enterSteady]
+    unfold expireCeiling
+    cases hce : (applyDrainPause cfg s.ov s.limit now rawRa jitter true).ceiling with
+    | none => exact Nat.le_max_right _ _
+    | some _ =>
+      by_cases hexp : now ≥ (applyDrainPause cfg s.ov s.limit now rawRa jitter true).ceilingUntil <;>
+        simp only [hexp, ↓reduceIte] <;> exact Nat.le_max_right _ _
 
 /-- Coalesced overload: a second overload inside `backoffUntil` NEVER double-cuts `limit`,
-and preserves `phase`, `ceiling`, and `backoffUntil`. -/
+and preserves `phase` and `ceiling` (while monotonically maintaining `backoffUntil`). -/
 theorem coalesced_overload_preserves_state (cfg : Config) (s : State) (now rawRa jitter : Nat)
     (is429 : Bool) (hBackoff : now < s.ov.backoffUntil) :
     (onOverload cfg s now rawRa jitter is429).limit = s.limit ∧
       (onOverload cfg s now rawRa jitter is429).phase = s.phase ∧
       (onOverload cfg s now rawRa jitter is429).ov.ceiling = s.ov.ceiling ∧
-      (onOverload cfg s now rawRa jitter is429).ov.backoffUntil = s.ov.backoffUntil := by
+      s.ov.backoffUntil ≤ (onOverload cfg s now rawRa jitter is429).ov.backoffUntil := by
   unfold onOverload
-  have hpr := applyDrainPause_preserves cfg s.ov s.limit now rawRa jitter is429
-  have hlt : now < (applyDrainPause cfg s.ov s.limit now rawRa jitter is429).backoffUntil := by
-    rw [hpr.1]; exact hBackoff
-  simp only [hlt, ↓reduceIte]
-  exact ⟨trivial, trivial, hpr.2, hpr.1⟩
+  have hge := applyDrainPause_backoff_ge cfg s.ov s.limit now rawRa jitter is429
+  have hce := applyDrainPause_ceiling cfg s.ov s.limit now rawRa jitter is429
+  simp only [hBackoff, ↓reduceIte]
+  exact ⟨trivial, trivial, hce, hge⟩
 
 /-- End-to-end draining `probe_down` safety stated directly on `onComplete`: when a completion
 arrives while `s.inFlight ≥ s.limit` (including the exact boundary `s.inFlight = s.limit` that

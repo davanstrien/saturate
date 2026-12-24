@@ -270,11 +270,17 @@ class _LimiterWireEvents:
         note_pause = getattr(self._ctrl, "note_pause", None)
         try:
             if callable(note_pause):
-                new_limit = self._validate_limit(
-                    self._call_ctrl("note_pause", note_pause, time.monotonic()),
-                    "note_pause",
-                )
-                self._limiter._capacity.total_tokens = new_limit
+                res = self._call_ctrl("note_pause", note_pause, time.monotonic())
+                if res is not None:
+                    new_limit = self._validate_limit(res, "note_pause")
+                    prop_limit = self._read_limit()
+                    if new_limit != prop_limit:
+                        raise FatalTransportError(
+                            f"controller.note_pause returned {new_limit} but controller.limit is {prop_limit}"
+                        )
+                    self._limiter._capacity.total_tokens = new_limit
+                else:
+                    self._limiter._capacity.total_tokens = self._read_limit()
             self._record_reason("hold:breaker")
         finally:
             self._pulse()
@@ -823,8 +829,12 @@ class AdaptiveLimiter:
         total_tok_s = tick_tokens / dt
         self._last_tokens, self._t_last = self.tokens_total, now
         loop_lag_s = max(0.0, (0.0 if observe_only else dt - TICK_S), self._wait["parse"])
-        # Always compare end-of-tick inflight against current limit (not stale start-of-tick limit).
-        bound_by, input_bound = self._bound_by(dt, loop_lag_s, limit_ref=self.limit)
+        # Always compare end-of-tick inflight against current limit; observation-only shutdown
+        # tail ticks do not invent a bottleneck verdict from an empty drain interval.
+        if observe_only:
+            bound_by, input_bound = None, False
+        else:
+            bound_by, input_bound = self._bound_by(dt, loop_lag_s, limit_ref=self.limit)
         if counts.successes > 0:
             if counts.comp_token_successes == counts.successes:
                 self._token_metric = "completion"
@@ -895,10 +905,17 @@ class AdaptiveLimiter:
                     note_ib = getattr(event_ctrl, "note_input_bound", None)
                     if callable(note_ib):
                         prev_lim_ib = self.limit
-                        ib_lim = we._validate_limit(
-                            we._call_ctrl("note_input_bound", note_ib, now),
-                            "note_input_bound",
-                        )
+                        res_ib = we._call_ctrl("note_input_bound", note_ib, now)
+                        if res_ib is not None:
+                            ib_lim = we._validate_limit(res_ib, "note_input_bound")
+                            prop_ib = we._read_limit()
+                            if ib_lim != prop_ib:
+                                raise FatalTransportError(
+                                    f"controller.note_input_bound returned {ib_lim} "
+                                    f"but controller.limit is {prop_ib}"
+                                )
+                        else:
+                            ib_lim = we._read_limit()
                         self._capacity.total_tokens = ib_lim
                         if ib_lim != prev_lim_ib:
                             raw_r = we._call_ctrl(

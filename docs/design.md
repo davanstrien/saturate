@@ -123,7 +123,9 @@ Terms used below:
   `oldest_active_s < tick`). Any active fresh first attempt keeps the tick unparked.
 
 **The search is a knee-seeking hill climber.** Holding a window, `Auto` waits for an evidence
-window (`limit` completions and at least two samples, discarding sample 0). Then it opens a
+window (`limit` eligible completions and at least two samples; during a trial, a positive-completion
+sample 0 is skipped so prior-window spillover cannot distort the trial reading, while silent wave
+buildup ticks and steady-state ticks are preserved). Then it opens a
 *trial* by multiplying the window by the next factor in `MOVES` (`2.0, 4.0, 0.5, 1.5, 0.75, 1.25,
 0.875`, cycling). Once three ticks and two p50 latencies at the trial window have passed (or
 earlier if a clean widening trial already exceeds the stronger `EFFICIENCY_IMPROVE = 1.10` bar),

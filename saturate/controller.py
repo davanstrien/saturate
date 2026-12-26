@@ -257,6 +257,18 @@ AUTO_SETTINGS = (
 )
 
 
+def _evidence_slice(state: State) -> tuple[Sample, ...]:
+    """Eligible samples for throughput estimation.
+
+    In a Trial, sample 0 may carry completions from the prior window if it completed rows, so
+    skip it (and require `limit` completions in the remaining slice). Never drop a silent tick
+    (completions == 0) or a Steady sample where the limit did not change — dropping a wave's
+    silent trough shrinks the denominator and inflates throughput."""
+    if isinstance(state.phase, Trial) and state.samples and state.samples[0].completions > 0:
+        return state.samples[1:]
+    return state.samples
+
+
 class Auto:
     """Knee-seeking hill-climbing concurrency controller.
 
@@ -389,15 +401,16 @@ class Auto:
         return new, reason, self.settle(state, obs, Steady() if not in_trial else then)
 
     def evidence(self, state: State, limit: int) -> Reading | None:
-        """dt-weighted mean throughput over post-sample-0 ticks once `limit` completions and at
-        least two samples are in (sample 0 describes the old window / cold start). Requires
-        completions within the most recent MAX_SAMPLES ticks so a stale burst cannot qualify a
-        silent window."""
-        if len(state.samples) < 2 or sum(x.completions for x in state.samples) < limit:
+        """dt-weighted mean throughput over `_evidence_slice(state)` once at least two samples
+        and `limit` eligible completions are in. Requires completions within the most recent
+        MAX_SAMPLES eligible ticks so a stale burst cannot qualify a silent window."""
+        if len(state.samples) < 2:
             return None
-        if not any(x.completions for x in state.samples[-MAX_SAMPLES:]):
+        used = _evidence_slice(state)
+        if not used or sum(x.completions for x in used) < limit:
             return None
-        used = state.samples[1:]
+        if not any(x.completions for x in used[-MAX_SAMPLES:]):
+            return None
         total_dt = sum(x.dt_s for x in used)
         if total_dt <= 0:
             return None
@@ -414,16 +427,33 @@ class Auto:
 # --- pure per-tick transition --------------------------------------------------------------------
 
 
-def _keep_samples(samples: tuple[Sample, ...], limit: int) -> tuple[Sample, ...]:
-    """Keep at least MAX_SAMPLES recent ticks, and enough ticks to hold `limit` completions
-    (capped at MAX_EVIDENCE_TICKS) so slow requests do not starve evidence()."""
+def _keep_samples(samples: tuple[Sample, ...], limit: int, *, in_trial: bool = False) -> tuple[Sample, ...]:
+    """Keep at least MAX_SAMPLES recent eligible ticks and enough ticks to hold `limit`
+    completions (capped at MAX_EVIDENCE_TICKS) in O(n) time.
+
+    Only trims an atomic prefix ending at a positive-completion tick so leading silent buildup
+    ticks of a slow synchronized wave are never stripped away (preventing false 2x aliasing)."""
     if len(samples) <= MAX_SAMPLES:
         return samples
     start = max(0, len(samples) - MAX_EVIDENCE_TICKS)
+    n = len(samples)
     total = sum(x.completions for x in samples[start:])
-    while len(samples) - start > MAX_SAMPLES and total - samples[start].completions >= limit:
-        total -= samples[start].completions
-        start += 1
+    while n - start > MAX_SAMPLES:
+        k = start
+        while k < n and samples[k].completions == 0:
+            k += 1
+        next_start = k + 1
+        if next_start >= n:
+            break
+        skip_one = in_trial and samples[next_start].completions > 0
+        rem_start = next_start + (1 if skip_one else 0)
+        if n - rem_start < MAX_SAMPLES:
+            break
+        rem_total = total - samples[k].completions - (samples[next_start].completions if skip_one else 0)
+        if rem_total < limit:
+            break
+        total -= samples[k].completions
+        start = next_start
     return samples[start:]
 
 
@@ -484,15 +514,25 @@ def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> tuple[State, boo
         else:
             # Track continuous underuse/input-bound starvation separately from completions so
             # slow zero-completion or bursty input-bound ticks never wedge a Trial forever.
+            # Pause trial settling & tick count on underused/input-bound ticks so pre-starvation
+            # samples cannot settle and judge a trial while starved.
             usable_trial_tick = row_full and not obs.input_bound
-            underused_s = 0.0 if usable_trial_tick else state.phase.underused_s + tick
-            phase = replace(
-                state.phase,
-                ticks=state.phase.ticks + 1,
-                latency_s=lat50,
-                inconclusive_latency_s=lat90,
-                underused_s=underused_s,
-            )
+            if usable_trial_tick:
+                phase = replace(
+                    state.phase,
+                    ticks=state.phase.ticks + 1,
+                    latency_s=lat50,
+                    inconclusive_latency_s=lat90,
+                    underused_s=0.0,
+                )
+            else:
+                phase = replace(
+                    state.phase,
+                    opened=state.phase.opened + tick,
+                    latency_s=lat50,
+                    inconclusive_latency_s=lat90,
+                    underused_s=state.phase.underused_s + tick,
+                )
         state = replace(state, phase=phase)
 
     if isinstance(state.phase, Settling):
@@ -526,7 +566,10 @@ def _observe(auto: Auto, state: State, obs: Obs, limit: int) -> tuple[State, boo
             metric=_obs_metric(obs),
             clean_completions=clean,
         )
-        state = replace(state, samples=_keep_samples(state.samples + (sample,), limit))
+        state = replace(
+            state,
+            samples=_keep_samples(state.samples + (sample,), limit, in_trial=isinstance(state.phase, Trial)),
+        )
     return state, parked_tick, row_full, wire_full
 
 
@@ -578,7 +621,7 @@ def _judge_trial(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
         if lat_ratio >= 1.0 + auto.EFFICIENCY_SLOPE * (trial.widen - 1.0):
             need = max(need, auto.EFFICIENCY_IMPROVE)
 
-    clean_total = sum(x.clean_completions for x in state.samples[1:]) if len(state.samples) >= 2 else 0
+    clean_total = sum(x.clean_completions for x in _evidence_slice(state)) if len(state.samples) >= 2 else 0
     has_clean = clean_total > 0
     # Before settled_by(), queue latency hasn't finished climbing yet, so require the stronger
     # EFFICIENCY_IMPROVE bar to early-keep (real ramps easily clear 1.10; noise on a flat server
@@ -610,7 +653,7 @@ def _open_trial(auto: Auto, state: State, obs: Obs, limit: int, wire_full: bool)
         waiting = replace(phase, waits=phase.waits + 1)
         return limit, "hold:plateau", replace(state, phase=waiting, samples=())
 
-    clean_total = sum(x.clean_completions for x in state.samples[1:])
+    clean_total = sum(x.clean_completions for x in _evidence_slice(state))
     can_widen = wire_full and clean_total > 0
 
     # Check eligibility BEFORE drawing jitter so a fresh 0 draw is never discarded on hold:underused.
@@ -702,8 +745,10 @@ def step(auto: Auto, state: State, obs: Obs, limit: int) -> Decision:
     if parked_tick:
         return limit, "hold:parked", state
 
-    # 7. Open trial: judge once settled or on clear clean gain.
+    # 7. Open trial: judge once settled or on clear clean gain (only on a fresh full tick).
     if isinstance(state.phase, Trial):
+        if not row_full:
+            return limit, "hold:ack", state
         return _judge_trial(auto, state, obs, limit)
 
     # 8. Underused row window: source/backlog sets the pace.

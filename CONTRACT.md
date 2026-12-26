@@ -76,7 +76,9 @@ out/
 - **Legacy pre-0.5 layouts rejected loudly:** pre-0.5 `_manifest/` directories and Parquet parts
   containing an inline `error` column raise `ValueError` on resume, initial flush validation,
   `read_output()`, `read_errors()` (with default `unresolved_only=True`, or when no sidecars
-  exist yet), and `existing_ids()`. Finish or read pre-0.5 directories with `saturate 0.4.x`, or
+  exist yet; with `unresolved_only=False` and existing sidecars, `read_errors()` inspects at most
+  one Parquet part footer as a fast legacy-format guard rather than scanning every part), and
+  `existing_ids()`. Finish or read pre-0.5 directories with `saturate 0.4.x`, or
   write `0.5.0` output to a fresh directory.
 - **Fixed required schema (`ParquetSink`):** `schema=` is mandatory — `ParquetSink` never infers
   or evolves schemas. Accepted forms:

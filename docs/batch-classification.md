@@ -49,8 +49,10 @@ Saved on disk              label   label   no row   error sidecar
 ```
 
 The script exits nonzero if any id in the requested sample lacks a successful label, even if
-this run had no new failures. Inspect unresolved errors with `read_errors()` (or read
-`saturate-reviews-v1/__saturate/errors/err-*.jsonl` directly):
+this run had no new failures. (If every row fails before any succeeds — e.g. wrong model name or
+bad credentials — `fail_fast` aborts with zero error sidecars written so fixing the bug and
+re-running retries them automatically without `--retry-errors`.) Inspect unresolved errors with
+`read_errors()` (or read `saturate-reviews-v1/__saturate/errors/err-*.jsonl` directly):
 
 ```bash
 uv run python -c '

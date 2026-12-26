@@ -396,41 +396,93 @@ def sumTokDt : List Sample → Nat
   | [] => 0
   | s :: rest => s.tokS.getD 0 * s.dt + sumTokDt rest
 
-def trimSamples (xs : List Sample) (limit : Nat) : List Sample :=
+def isTrialPhase : Phase → Bool
+  | .trial _ => true
+  | _ => false
+
+def evidenceSliceList (inTrial : Bool) (xs : List Sample) : List Sample :=
   match xs with
+  | s :: rest => if inTrial && decide (s.completions > 0) then rest else xs
   | [] => []
-  | _ :: rest =>
-    if xs.length > MAX_SAMPLES ∧ sumCompletions rest ≥ limit then
-      trimSamples rest limit
-    else
-      xs
+
+def evidenceSlice (st : State) : List Sample :=
+  evidenceSliceList (isTrialPhase st.phase) st.samples
+
+def dropThroughFirstPos : List Sample → Option (List Sample)
+  | [] => none
+  | s :: rest => if s.completions > 0 then some rest else dropThroughFirstPos rest
+
+theorem dropThroughFirstPos_lt {xs ys : List Sample} (h : dropThroughFirstPos xs = some ys) :
+    ys.length < xs.length := by
+  induction xs with
+  | nil => simp [dropThroughFirstPos] at h
+  | cons x rest ih =>
+    unfold dropThroughFirstPos at h
+    split at h
+    · injection h with hy; subst hy; simp
+    · exact Nat.lt_trans (ih h) (Nat.lt_succ_self _)
+
+theorem dropThroughFirstPos_drop {xs ys : List Sample} (h : dropThroughFirstPos xs = some ys) :
+    ∃ k, 0 < k ∧ k ≤ xs.length ∧ ys = xs.drop k := by
+  induction xs with
+  | nil => simp [dropThroughFirstPos] at h
+  | cons x rest ih =>
+    unfold dropThroughFirstPos at h
+    split at h
+    · injection h with hy; subst hy; exact ⟨1, by omega, by simp, rfl⟩
+    · obtain ⟨k, hk0, hkle, hy⟩ := ih h
+      exact ⟨k + 1, by omega, by simp; omega, by simpa [List.drop_succ_cons] using hy⟩
+
+theorem evidenceSliceList_mem {inTrial : Bool} {xs : List Sample} {x : Sample}
+    (hx : x ∈ evidenceSliceList inTrial xs) : x ∈ xs := by
+  cases xs with
+  | nil => simp [evidenceSliceList] at hx
+  | cons s rest =>
+    simp only [evidenceSliceList] at hx
+    split at hx
+    · exact List.mem_cons_of_mem s hx
+    · exact hx
+
+def trimSamples (xs : List Sample) (limit : Nat) (inTrial : Bool) : List Sample :=
+  if xs.length > MAX_SAMPLES then
+    match h : dropThroughFirstPos xs with
+    | some rest =>
+      let rem := evidenceSliceList inTrial rest
+      if rem.length ≥ MAX_SAMPLES ∧ sumCompletions rem ≥ limit then
+        have : rest.length < xs.length := dropThroughFirstPos_lt h
+        trimSamples rest limit inTrial
+      else xs
+    | none => xs
+  else xs
+termination_by xs.length
 
 /-- `_keep_samples` in `saturate/controller.py`: keep evidence down to at most
-`MAX_EVIDENCE_TICKS` ticks, retaining at least `MAX_SAMPLES` recent ticks and enough older
-completions to cover `limit`. -/
-def keepSamples (samples : List Sample) (limit : Nat) : List Sample :=
+`MAX_EVIDENCE_TICKS` ticks, trimming only atomic prefixes ending at a positive-completion tick
+so leading silent buildup ticks of slow synchronized waves are never stripped away. -/
+def keepSamples (samples : List Sample) (limit : Nat) (inTrial : Bool) : List Sample :=
   let start := if samples.length > MAX_EVIDENCE_TICKS then samples.length - MAX_EVIDENCE_TICKS else 0
-  trimSamples (samples.drop start) limit
+  trimSamples (samples.drop start) limit inTrial
 
 def recentSamples (samples : List Sample) : List Sample :=
   samples.drop (samples.length - MAX_SAMPLES)
 
 /-- `Auto.evidence` in `saturate/controller.py`, returning an abstract `Reading` whose
-`completions`/`dt` are the exact dt-weighted totals over `samples[1:]`. -/
+`completions`/`dt` are the exact dt-weighted totals over `_evidence_slice(state)`. -/
 def evidence (st : State) (limit : Nat) : Option Reading :=
   if st.samples.length < 2 then none
-  else if sumCompletions st.samples < limit then none
-  else if !(recentSamples st.samples).any (fun s => decide (s.completions > 0)) then none
   else
-    let used := st.samples.drop 1
-    let totalDt := sumDt used
-    if totalDt == 0 then none
+    let used := evidenceSlice st
+    if used.isEmpty || sumCompletions used < limit then none
+    else if !(recentSamples used).any (fun s => decide (s.completions > 0)) then none
     else
-      let completions := sumCompletions used
-      let firstMetric := (used.head?).map (fun s => s.metric) |>.getD .rows
-      let sameTok := firstMetric != .rows && used.all (fun x => x.tokS.isSome && x.metric == firstMetric)
-      let tok := if sameTok then some (sumTokDt used) else none
-      some { tokDt := tok, completions := completions, dt := totalDt, metric := if sameTok then firstMetric else .rows }
+      let totalDt := sumDt used
+      if totalDt == 0 then none
+      else
+        let completions := sumCompletions used
+        let firstMetric := (used.head?).map (fun s => s.metric) |>.getD .rows
+        let sameTok := firstMetric != .rows && used.all (fun x => x.tokS.isSome && x.metric == firstMetric)
+        let tok := if sameTok then some (sumTokDt used) else none
+        some { tokDt := tok, completions := completions, dt := totalDt, metric := if sameTok then firstMetric else .rows }
 
 theorem exists_positive_of_sumCompletions_pos (xs : List Sample)
     (h : sumCompletions xs > 0) : ∃ s ∈ xs, s.completions > 0 := by
@@ -446,7 +498,7 @@ theorem exists_positive_of_sumCompletions_pos (xs : List Sample)
 
 theorem evidence_some_eq_completions (st : State) (limit : Nat) (r : Reading)
     (hev : evidence st limit = some r) :
-    r.completions = sumCompletions (st.samples.drop 1) := by
+    r.completions = sumCompletions (evidenceSlice st) := by
   unfold evidence at hev
   split at hev
   · contradiction
@@ -468,24 +520,30 @@ theorem evidence_some_nothing_false (st : State) (limit : Nat) (r : Reading)
     ∃ s ∈ st.samples, s.completions > 0 := by
   have hcomp := evidence_some_eq_completions st limit r hev
   unfold Reading.nothing at hnothing
-  have hpos : sumCompletions (st.samples.drop 1) > 0 := by
+  have hpos : sumCompletions (evidenceSlice st) > 0 := by
     rw [← hcomp]
     have : r.completions ≠ 0 := by simpa using hnothing
     omega
   obtain ⟨s, hs, hspos⟩ := exists_positive_of_sumCompletions_pos _ hpos
-  exact ⟨s, List.mem_of_mem_drop hs, hspos⟩
+  exact ⟨s, evidenceSliceList_mem hs, hspos⟩
 
-theorem keepSamples_length_le (samples : List Sample) (limit : Nat) :
-    (keepSamples samples limit).length ≤ MAX_EVIDENCE_TICKS := by
-  have htrim : ∀ (xs : List Sample) (l : Nat), (trimSamples xs l).length ≤ xs.length := by
-    intro xs l
-    induction xs with
-    | nil => simp [trimSamples]
-    | cons x rest ih =>
-      unfold trimSamples
+theorem trimSamples_length_le (xs : List Sample) (limit : Nat) (inTrial : Bool) :
+    (trimSamples xs limit inTrial).length ≤ xs.length := by
+  unfold trimSamples
+  split
+  · split
+    next rest h =>
+      dsimp only
       split
-      · exact Nat.le_succ_of_le ih
+      · have hlt : rest.length < xs.length := dropThroughFirstPos_lt h
+        exact Nat.le_trans (trimSamples_length_le rest limit inTrial) (Nat.le_of_lt hlt)
       · exact Nat.le_refl _
+    · exact Nat.le_refl _
+  · exact Nat.le_refl _
+termination_by xs.length
+
+theorem keepSamples_length_le (samples : List Sample) (limit : Nat) (inTrial : Bool) :
+    (keepSamples samples limit inTrial).length ≤ MAX_EVIDENCE_TICKS := by
   unfold keepSamples
   let start := if samples.length > MAX_EVIDENCE_TICKS then samples.length - MAX_EVIDENCE_TICKS else 0
   have hdropLen : (samples.drop start).length ≤ MAX_EVIDENCE_TICKS := by
@@ -493,7 +551,7 @@ theorem keepSamples_length_le (samples : List Sample) (limit : Nat) :
     by_cases h : samples.length > MAX_EVIDENCE_TICKS
     · simp [h]; omega
     · simp [h]; omega
-  exact Nat.le_trans (htrim _ _) hdropLen
+  exact Nat.le_trans (trimSamples_length_le _ _ _) hdropLen
 
 /-! ### `_observe` -/
 
@@ -529,7 +587,7 @@ def finishObserve (obs : Obs) (limit : Nat) (st : State)
     (parked rowFull : Bool) : State :=
   let st1 : State := { st with stallArmed := stallArmedAfter st obs, silent := silentAfter st obs limit parked }
   if (!obs.inputBound) && (!parked) && rowFull then
-    { st1 with samples := keepSamples (st1.samples ++ [sampleOf obs st1.clock]) limit }
+    { st1 with samples := keepSamples (st1.samples ++ [sampleOf obs st1.clock]) limit (isTrialPhase st1.phase) }
   else st1
 
 def observeBase (st : State) (obs : Obs) : State :=
@@ -562,8 +620,10 @@ def trialNext (obs : Obs) (t : Trial) (parked rowFull : Bool) : Trial :=
     { t with opened := t.opened + tick, latency := lat50, inconclusiveLatency := lat90 }
   else
     let usable := rowFull && !obs.inputBound
-    let underused := if usable then 0 else t.underused + tick
-    { t with ticks := t.ticks + 1, latency := lat50, inconclusiveLatency := lat90, underused := underused }
+    if usable then
+      { t with ticks := t.ticks + 1, latency := lat50, inconclusiveLatency := lat90, underused := 0 }
+    else
+      { t with opened := t.opened + tick, latency := lat50, inconclusiveLatency := lat90, underused := t.underused + tick }
 
 def updateTrialPhase (obs : Obs) (st : State) (parked rowFull : Bool) : State :=
   match st.phase with
@@ -686,7 +746,7 @@ def judgeNeed (cfg : Config) (obs : Obs) (limit : Nat) (t : Trial) : Nat × Nat 
     else (cfg.improveNum, cfg.improveDen)
   else (cfg.improveNum, cfg.improveDen)
 
-def judgeHasClean (st : State) : Bool := decide (sumClean (st.samples.drop 1) > 0)
+def judgeHasClean (st : State) : Bool := decide (sumClean (evidenceSlice st) > 0)
 
 def judgeSettled (st : State) (t : Trial) : Bool :=
   decide (t.ticks ≥ 3) && decide (st.clock ≥ settledBy t)
@@ -829,7 +889,7 @@ def openTrial (cfg : Config) (roll : Nat) (st : State) (obs : Obs) (limit : Nat)
           let waiting := { phase with waits := phase.waits + 1 }
           (limit, .holdPlateau, { st with phase := .steady waiting, samples := [] })
         else
-          let cleanTotal := sumClean (st.samples.drop 1)
+          let cleanTotal := sumClean (evidenceSlice st)
           let canWiden := wireFull && decide (cleanTotal > 0)
           if openTrialUnderusedGuard cfg st limit canWiden then
             (limit, .holdUnderused, st)
@@ -902,7 +962,9 @@ def dispatch (cfg : Config) (roll : Nat) (st1 : State) (obs : Obs) (limit : Nat)
           (limit, .holdParked, st1)
         else
           match st1.phase with
-          | .trial _ => judgeTrial cfg st1 obs limit rowFull
+          | .trial _ =>
+            if !rowFull then (limit, .holdAck, st1)
+            else judgeTrial cfg st1 obs limit rowFull
           | .steady _ =>
             if !rowFull then (limit, .holdUnderused, st1)
             else openTrial cfg roll st1 obs limit wireFull
@@ -1047,26 +1109,28 @@ theorem releaseCeiling_valid (cfg : Config) (st : State) (obs : Obs) (limit : Na
     · rw [ite_eq_right hrel]
       exact hb
 
-theorem trimSamples_mem : ∀ (xs : List Sample) (limit : Nat) (x : Sample),
-    x ∈ trimSamples xs limit → x ∈ xs := by
-  intro xs limit x
-  induction xs with
-  | nil =>
-    intro hx
-    simp [trimSamples] at hx
-  | cons a rest ih =>
-    intro hx
-    unfold trimSamples at hx
-    by_cases h : (a :: rest).length > MAX_SAMPLES ∧ sumCompletions rest ≥ limit
-    · rw [ite_eq_left h] at hx
-      exact List.mem_cons_of_mem a (ih hx)
-    · rw [ite_eq_right h] at hx
-      exact hx
+theorem trimSamples_mem (xs : List Sample) (limit : Nat) (inTrial : Bool) (x : Sample)
+    (hx : x ∈ trimSamples xs limit inTrial) : x ∈ xs := by
+  unfold trimSamples at hx
+  split at hx
+  · split at hx
+    next rest h =>
+      dsimp only at hx
+      split at hx
+      · have hlt : rest.length < xs.length := dropThroughFirstPos_lt h
+        have hmem := trimSamples_mem rest limit inTrial x hx
+        obtain ⟨k, _, _, hdrop⟩ := dropThroughFirstPos_drop h
+        rw [hdrop] at hmem
+        exact List.mem_of_mem_drop hmem
+      · exact hx
+    · exact hx
+  · exact hx
+termination_by xs.length
 
-theorem keepSamples_mem (samples : List Sample) (limit : Nat) (x : Sample)
-    (hx : x ∈ keepSamples samples limit) : x ∈ samples := by
+theorem keepSamples_mem (samples : List Sample) (limit : Nat) (inTrial : Bool) (x : Sample)
+    (hx : x ∈ keepSamples samples limit inTrial) : x ∈ samples := by
   unfold keepSamples at hx
-  exact List.mem_of_mem_drop (trimSamples_mem _ _ _ hx)
+  exact List.mem_of_mem_drop (trimSamples_mem _ _ _ _ hx)
 
 theorem bool_or_left_true (a b : Bool) (h : a = true) : (a || b) = true := by simp [h]
 theorem bool_or_right_true (a b : Bool) (h : b = true) : (a || b) = true := by simp [h]
@@ -1081,7 +1145,12 @@ theorem trialNext_trialValid (cfg : Config) (t : Trial) (limit : Nat)
     TrialValid cfg (trialNext obs t parked rowFull) limit := by
   unfold TrialValid at h ⊢
   unfold trialNext
-  cases parked <;> dsimp only <;> exact h
+  cases parked
+  · dsimp only
+    by_cases hu : (rowFull && !obs.inputBound) = true
+    · rw [ite_eq_left hu]; exact h
+    · rw [ite_eq_right hu]; exact h
+  · dsimp only; exact h
 
 theorem updateTrialPhase_valid (cfg : Config) (st : State) (obs : Obs) (limit : Nat)
     (parked rowFull : Bool) (h : ValidState cfg st limit) :
@@ -1119,10 +1188,10 @@ theorem finishObserve_valid (cfg : Config) (st : State) (obs : Obs) (limit : Nat
   · rw [ite_eq_left hcond]
     unfold ValidState at h ⊢
     rcases h with ⟨hwf, hlow, hhigh, hceil, hlen, hstall, hphase⟩
-    have hstall_new : ∀ (s : Sample), s ∈ keepSamples (st.samples ++ [sampleOf obs st.clock]) limit →
+    have hstall_new : ∀ (s : Sample), s ∈ keepSamples (st.samples ++ [sampleOf obs st.clock]) limit (isTrialPhase st.phase) →
         s.completions > 0 → (st.stallArmed || decide (obs.successes > 0)) = true := by
       intro s hs hpos
-      have hmem := keepSamples_mem _ _ _ hs
+      have hmem := keepSamples_mem _ _ _ _ hs
       rw [List.mem_append] at hmem
       rcases hmem with hmem_old | hmem_new
       · have hst := hstall s hmem_old hpos
@@ -1134,7 +1203,7 @@ theorem finishObserve_valid (cfg : Config) (st : State) (obs : Obs) (limit : Nat
     refine ⟨hwf, hlow, hhigh, ?_, ?_, ?_, ?_⟩
     · unfold ActiveCeilingValid at hceil ⊢
       exact hceil
-    · exact keepSamples_length_le _ _
+    · exact keepSamples_length_le _ _ _
     · exact hstall_new
     · cases hp : st.phase with
       | steady s =>
@@ -1870,7 +1939,9 @@ theorem valid_state_preserved_by_step (cfg : Config) (roll : Nat) (st : State) (
       split
       · exact hv
       first
-      | exact judgeTrial_valid cfg s obs limit row hv
+      | split
+        · exact hv
+        · exact judgeTrial_valid cfg s obs limit row hv
       | split
         · exact hv
         · exact openTrial_valid cfg roll s obs limit wire hv
@@ -1908,32 +1979,49 @@ private theorem sum_append_one (xs : List Sample) (x : Sample) :
     sumCompletions (xs ++ [x]) = sumCompletions xs + x.completions := by
   induction xs <;> simp_all [sumCompletions, Nat.add_assoc]
 
-/-- After n productive ticks every retained suffix contains at least the contributions
-of its most recent min(n, length) ticks. Trimming can shorten the window only if it
-still covers the limit (or hits the hard cap, which requires the rate assumption). -/
+/-- After n productive ticks in a Trial every retained suffix contains at least the contributions
+of its most recent min(n, length) ticks, and `evidenceSliceList true xs` covers `min limit (k * (n - 1))`. -/
 private structure Credit (xs : List Sample) (n k limit : Nat) : Prop where
   suffix : ∀ j ≤ xs.length, k * min n (xs.length - j) ≤ sumCompletions (xs.drop j)
-  total : min limit (k * n) ≤ sumCompletions xs
+  total : min limit (k * (n - 1)) ≤ sumCompletions (evidenceSliceList true xs)
   size : min 2 n ≤ xs.length
 
 private theorem credit_trim {xs : List Sample} {n k limit : Nat} (h : Credit xs n k limit) :
-    Credit (trimSamples xs limit) n k limit := by
-  induction xs with
-  | nil => exact h
-  | cons x xs ih =>
-    rw [trimSamples]
-    split
-    next cond =>
-      apply ih
-      refine ⟨?_, Nat.le_trans (Nat.min_le_left _ _) cond.2, ?_⟩
-      · intro j hj
-        simpa [List.drop_succ_cons] using h.suffix (j+1) (by simp [hj])
-      · simp [MAX_SAMPLES] at cond; omega
+    Credit (trimSamples xs limit true) n k limit := by
+  unfold trimSamples
+  split
+  · split
+    next rest hdrop =>
+      dsimp only
+      split
+      next cond =>
+        have hlt : rest.length < xs.length := dropThroughFirstPos_lt hdrop
+        obtain ⟨m, _, hml, hrest⟩ := dropThroughFirstPos_drop hdrop
+        have hsub : Credit rest n k limit := by
+          refine ⟨?_, Nat.le_trans (Nat.min_le_left _ _) cond.2, ?_⟩
+          · intro j hj
+            rw [hrest, List.drop_drop, List.length_drop]
+            rw [hrest, List.length_drop] at hj
+            have hs := h.suffix (m + j) (by omega)
+            have : xs.length - m - j = xs.length - (m + j) := by omega
+            rw [this]
+            exact hs
+          · have hlen : (evidenceSliceList true rest).length ≤ rest.length := by
+              cases rest with
+              | nil => simp [evidenceSliceList]
+              | cons a b => simp only [evidenceSliceList]; split <;> simp
+            have hge := cond.1
+            unfold MAX_SAMPLES at hge
+            omega
+        exact credit_trim hsub
+      · exact h
     · exact h
+  · exact h
+termination_by xs.length
 
 private theorem credit_next {xs : List Sample} {n k limit : Nat} (h : Credit xs n k limit)
-    (rate : limit ≤ k * MAX_EVIDENCE_TICKS) (x : Sample) (hx : k ≤ x.completions) :
-    Credit (keepSamples (xs ++ [x]) limit) (n+1) k limit := by
+    (rate : limit ≤ k * (MAX_EVIDENCE_TICKS - 1)) (x : Sample) (hx : k ≤ x.completions) :
+    Credit (keepSamples (xs ++ [x]) limit true) (n+1) k limit := by
   have ha : Credit (xs ++ [x]) (n+1) k limit := by
     constructor
     · intro j hj
@@ -1945,8 +2033,21 @@ private theorem credit_next {xs : List Sample} {n k limit : Nat} (h : Credit xs 
         exact Nat.add_le_add (h.suffix j le) hx
       · have : (xs ++ [x]).length - j = 0 := by simp; omega
         rw [this]; simp
-    · rw [sum_append_one, Nat.mul_succ]
-      have := h.total; omega
+    · cases xs with
+      | nil =>
+        have hn0 : n = 0 := by have := h.size; simp at this; omega
+        subst hn0; simp
+      | cons a rest =>
+        have heq : evidenceSliceList true ((a :: rest) ++ [x]) = evidenceSliceList true (a :: rest) ++ [x] := by
+          rw [List.cons_append]; simp only [evidenceSliceList]; split <;> simp
+        rw [heq, sum_append_one]
+        have ht := h.total
+        cases n with
+        | zero => simp
+        | succ m =>
+          simp only [Nat.add_sub_cancel] at ht ⊢
+          rw [Nat.mul_succ]
+          omega
     · have := h.size; simp; omega
   unfold keepSamples
   apply credit_trim
@@ -1961,53 +2062,102 @@ private theorem credit_next {xs : List Sample} {n k limit : Nat} (h : Credit xs 
       rw [List.drop_drop, List.length_drop, Nat.sub_sub]
       rw [List.length_drop] at hj
       exact ha.suffix _ (by omega)
-    · have hs := ha.suffix d hd
-      rw [len] at hs
-      cases Nat.le_total (n+1) MAX_EVIDENCE_TICKS with
-      | inl le => rw [Nat.min_eq_left le] at hs; exact Nat.le_trans (Nat.min_le_right _ _) hs
-      | inr ge => rw [Nat.min_eq_right ge] at hs; exact Nat.le_trans (Nat.min_le_left _ _) (Nat.le_trans rate hs)
+    · have hdrop1_le : sumCompletions ((ys.drop d).drop 1) ≤ sumCompletions (evidenceSliceList true (ys.drop d)) := by
+        cases hys : ys.drop d with
+        | nil => simp [evidenceSliceList]
+        | cons a rest => simp only [evidenceSliceList, List.drop_succ_cons, List.drop_zero]; split <;> simp [sumCompletions]
+      rw [List.drop_drop] at hdrop1_le
+      have hs := ha.suffix (d + 1) (by unfold MAX_EVIDENCE_TICKS at len; omega)
+      have len1 : ys.length - (d + 1) = MAX_EVIDENCE_TICKS - 1 := by omega
+      rw [len1] at hs
+      have hle : k * min n (MAX_EVIDENCE_TICKS - 1) ≤ sumCompletions (evidenceSliceList true (ys.drop d)) := by
+        have hm : min n (MAX_EVIDENCE_TICKS - 1) ≤ min (n + 1) (MAX_EVIDENCE_TICKS - 1) := by omega
+        exact Nat.le_trans (Nat.mul_le_mul_left k hm) (Nat.le_trans hs hdrop1_le)
+      cases Nat.le_total n (MAX_EVIDENCE_TICKS - 1) with
+      | inl le =>
+        rw [Nat.min_eq_left le] at hle
+        simpa using Nat.le_trans (Nat.min_le_right _ _) hle
+      | inr ge =>
+        rw [Nat.min_eq_right ge] at hle
+        simpa using Nat.le_trans (Nat.min_le_left _ _) (Nat.le_trans rate hle)
     · rw [List.length_drop, len]; unfold MAX_EVIDENCE_TICKS; omega
   · simpa using ha
 
 private theorem drop_last_mem (xs : List Sample) (x : Sample) (j : Nat) (hj : j ≤ xs.length) :
     x ∈ (xs ++ [x]).drop j := by simp [List.drop_append_of_le_length hj]
 
-private theorem trim_last (xs : List Sample) (x : Sample) (limit : Nat) :
-    ∃ ys, trimSamples (xs ++ [x]) limit = ys ++ [x] := by
-  induction xs with
-  | nil => exact ⟨[], by simp [trimSamples, MAX_SAMPLES]⟩
-  | cons y xs ih =>
-    rw [List.cons_append, trimSamples]; split
-    · exact ih
-    · exact ⟨y :: xs, rfl⟩
+private theorem trim_last (xs : List Sample) (x : Sample) (limit : Nat) (inTrial : Bool) :
+    ∃ ys, trimSamples (xs ++ [x]) limit inTrial = ys ++ [x] := by
+  unfold trimSamples
+  split
+  · split
+    next rest hdrop =>
+      dsimp only
+      split
+      next cond =>
+        have hlt : rest.length < (xs ++ [x]).length := dropThroughFirstPos_lt hdrop
+        obtain ⟨k, _, hkle, hrest⟩ := dropThroughFirstPos_drop hdrop
+        have hne : rest ≠ [] := by
+          intro hnil
+          rw [hnil] at cond
+          simp [evidenceSliceList, MAX_SAMPLES] at cond
+        have hkle2 : k ≤ xs.length := by
+          by_cases hgt : k > xs.length
+          · have heq : k = xs.length + 1 := by simp at hkle; omega
+            rw [heq, show xs.length + 1 = (xs ++ [x]).length by simp, List.drop_length] at hrest
+            exact absurd hrest hne
+          · omega
+        rw [List.drop_append_of_le_length hkle2] at hrest
+        rw [hrest]
+        have : (xs.drop k ++ [x]).length < (xs ++ [x]).length := by rw [← hrest]; exact hlt
+        exact trim_last (xs.drop k) x limit inTrial
+      · exact ⟨xs, rfl⟩
+    · exact ⟨xs, rfl⟩
+  · exact ⟨xs, rfl⟩
+termination_by (xs ++ [x]).length
 
-private theorem accumulated_evidence (st : State) (xs : List Sample) (x : Sample) (limit : Nat)
-    (he : st.samples = keepSamples (xs ++ [x]) limit) (hx : 0 < x.completions) (ht : 0 < x.dt)
-    (size : 2 ≤ st.samples.length) (total : limit ≤ sumCompletions st.samples) :
+private theorem accumulated_evidence (st : State) (xs : List Sample) (x : Sample) (limit : Nat) (t : Trial)
+    (hp : st.phase = .trial t)
+    (he : st.samples = keepSamples (xs ++ [x]) limit true) (hx : 0 < x.completions) (ht : 0 < x.dt)
+    (size : 2 ≤ st.samples.length) (total : limit ≤ sumCompletions (evidenceSlice st)) :
     ∃ r, evidence st limit = some r := by
   have last : ∃ ys, st.samples = ys ++ [x] := by
     rw [he, keepSamples]
     let d := if (xs ++ [x]).length > MAX_EVIDENCE_TICKS then (xs ++ [x]).length - MAX_EVIDENCE_TICKS else 0
     have le : d ≤ xs.length := by simp [d, MAX_EVIDENCE_TICKS]; split <;> omega
     rw [List.drop_append_of_le_length le]
-    exact trim_last _ _ _
+    exact trim_last _ _ _ _
   obtain ⟨ys, hy⟩ := last
-  have recent : (recentSamples st.samples).any (fun s => decide (s.completions > 0)) = true := by
+  have hys_ne : ys ≠ [] := by
+    intro h0; rw [h0] at hy; rw [hy] at size; simp at size
+  have hused_last : ∃ zs, evidenceSlice st = zs ++ [x] := by
+    unfold evidenceSlice
+    rw [hp, hy]
+    simp only [isTrialPhase]
+    cases ys with
+    | nil => exact absurd rfl hys_ne
+    | cons a rest =>
+      rw [List.cons_append]
+      simp only [evidenceSliceList]
+      split
+      · exact ⟨rest, rfl⟩
+      · exact ⟨a :: rest, rfl⟩
+  obtain ⟨zs, hzs⟩ := hused_last
+  have hne_used : (evidenceSlice st).isEmpty = false := by rw [hzs]; simp
+  have recent : (recentSamples (evidenceSlice st)).any (fun s => decide (s.completions > 0)) = true := by
     apply List.any_eq_true.mpr
     refine ⟨x, ?_, by simp [hx]⟩
-    rw [recentSamples, hy]; apply drop_last_mem; simp [MAX_SAMPLES]
-  have pos : ∀ zs : List Sample, x ∈ zs → 0 < sumDt zs := by
-    intro zs; induction zs with
+    rw [recentSamples, hzs]; apply drop_last_mem; simp [MAX_SAMPLES]
+  have pos : ∀ ws : List Sample, x ∈ ws → 0 < sumDt ws := by
+    intro ws; induction ws with
     | nil => simp
-    | cons z zs ih =>
+    | cons z ws ih =>
       rw [List.mem_cons, sumDt]
       rintro (rfl | hm)
       · omega
       · have := ih hm; omega
-  have dt := pos (st.samples.drop 1) (by
-    rw [hy]; apply drop_last_mem; rw [hy] at size; simp at size; omega)
-  simp only [List.drop_one] at dt
-  simp [evidence, Nat.not_lt.mpr size, Nat.not_lt.mpr total, recent, Nat.ne_of_gt dt]
+  have dt := pos (evidenceSlice st) (by rw [hzs]; simp)
+  simp [evidence, Nat.not_lt.mpr size, hne_used, Nat.not_lt.mpr total, recent, Nat.ne_of_gt dt]
 
 private theorem observe_trial (cfg : Config) (st : State) (obs : Obs) (limit : Nat) (t : Trial)
     (hp : st.phase = .trial t) (hpark : isParked obs = false) :
@@ -2015,7 +2165,7 @@ private theorem observe_trial (cfg : Config) (st : State) (obs : Obs) (limit : N
       s.phase = .trial (trialNext obs t false (rowFullAt obs limit)) ∧
       s.clock = st.clock + obs.tick ∧
       (rowFullAt obs limit = true → obs.inputBound = false →
-        s.samples = keepSamples (st.samples ++ [sampleOf obs s.clock]) limit) := by
+        s.samples = keepSamples (st.samples ++ [sampleOf obs s.clock]) limit true) := by
   let a := releaseCeiling cfg limit (observeBase st obs)
   have ha : a.phase = .trial t ∧ a.clock = st.clock + obs.tick ∧ a.samples = st.samples := by
     unfold a releaseCeiling
@@ -2027,7 +2177,7 @@ private theorem observe_trial (cfg : Config) (st : State) (obs : Obs) (limit : N
     unfold a at hphase
     simp only [observe, observePre, hpark, updateTrialPhase, hphase, b]; rfl
   · unfold finishObserve
-    simp only [b, ha.2.1, ha.2.2]
+    simp only [b, ha.2.1, ha.2.2, isTrialPhase]
     cases rowFullAt obs limit <;> cases obs.inputBound <;> simp
 
 /-- Includes a cut request at the floor: even without changing the limit it ends the trial. -/
@@ -2042,7 +2192,7 @@ private theorem trial_dispatch (cfg : Config) (roll : Nat) (s : State) (obs : Ob
     (dispatch cfg roll s obs limit false row wire).1 = limit ∧
     (dispatch cfg roll s obs limit false row wire).2.2 = s ∧
     ((row = false ∨ obs.inputBound = true) → t.underused < inconcHorizon obs t) ∧
-    (obs.inputBound = false → t.ticks ≥ 3 → s.clock ≥ settledBy t → evidence s limit = none) := by
+    (row = true → obs.inputBound = false → t.ticks ≥ 3 → s.clock ≥ settledBy t → evidence s limit = none) := by
   unfold dispatch at *
   simp only [hp] at noExit ⊢
   split at noExit
@@ -2070,16 +2220,22 @@ private theorem trial_dispatch (cfg : Config) (roll : Nat) (s : State) (obs : Ob
         by_cases ho : obs.inputBound = true
         · rw [ite_eq_left ho]; exact ⟨rfl, rfl, hinc, by simp [ho]⟩
         · rw [ite_eq_right ho] at noExit ⊢
-          cases he : evidence s limit with
-          | none => exact ⟨rfl, rfl, hinc, by simp⟩
-          | some r =>
-            simp only [he, judgeWithReading] at noExit
-            split at noExit
-            next early =>
-              refine ⟨by simp [judgeWithReading, early], by simp [judgeWithReading, early], hinc, ?_⟩
-              intro _ ht hc
-              simp [judgeEarlyExit, judgeSettled, ht, hc] at early
-            · split at noExit <;> simp [TrialExit, settle] at noExit
+          cases row with
+          | true =>
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at noExit ⊢
+            cases he : evidence s limit with
+            | none => exact ⟨rfl, rfl, hinc, by simp⟩
+            | some r =>
+              simp only [he, judgeWithReading] at noExit
+              split at noExit
+              next early =>
+                refine ⟨by simp [judgeWithReading, early], by simp [judgeWithReading, early], hinc, ?_⟩
+                intro _ _ ht hc
+                simp [judgeEarlyExit, judgeSettled, ht, hc] at early
+              · split at noExit <;> simp [TrialExit, settle] at noExit
+          | false =>
+            simp only [Bool.not_false, ↓reduceIte] at noExit ⊢
+            exact ⟨trivial, trivial, fun _ => hinc (Or.inl rfl), by simp⟩
 
 /-- A finite stream of actual steps, stopped at the first exit. k = 0 selects continuous
 underuse (including input starvation); positive k selects a lower bound on completions
@@ -2099,22 +2255,23 @@ theorem trial_termination_no_wedge (cfg : Config) (bound k : Nat)
       (if k = 0 then (full = false ∨ o.inputBound = true) ∧ inconcHorizon o next ≤ bound
        else full = true ∧ o.inputBound = false ∧ k ≤ o.successes ∧
          settledBy next ≤ (st 0).clock + bound ∧ 3 ≤ bound ∧
-         limit ≤ k * MAX_EVIDENCE_TICKS ∧ limit ≤ k * bound)) :
+         limit ≤ k * (MAX_EVIDENCE_TICKS - 1) ∧ limit ≤ k * (bound - 1))) :
     ∃ i, i < bound ∧ TrialExit (step cfg (roll i) (st i) (obs i) (window i)) := by
   apply Classical.byContradiction
   intro never
   have inv (n : Nat) (hn : n ≤ bound) : n < bound ∧ ∃ t, (st n).phase = .trial t ∧
-      n ≤ t.ticks ∧ (st 0).clock + n ≤ (st n).clock ∧
-      (if k = 0 then n ≤ t.underused else Credit (st n).samples n k (window n)) := by
+      (st 0).clock + n ≤ (st n).clock ∧
+      (if k = 0 then n ≤ t.underused else n ≤ t.ticks ∧ Credit (st n).samples n k (window n)) := by
     induction n with
     | zero =>
-      refine ⟨positive, t₀, start, Nat.zero_le _, Nat.le_refl _, ?_⟩
+      refine ⟨positive, t₀, start, Nat.le_refl _, ?_⟩
       split
       · omega
-      · constructor <;> simp
+      · refine ⟨Nat.zero_le _, ?_⟩
+        constructor <;> simp
     | succ i ih =>
       let limit := window i
-      obtain ⟨hi, t, hp, ticks, clock, hist⟩ := ih (by omega)
+      obtain ⟨hi, t, hp, clock, hist⟩ := ih (by omega)
       obtain ⟨tick, park, mode⟩ := progress i hi t hp
       obtain ⟨s, wire, he, phase, time, samples⟩ := observe_trial cfg (st i) (obs i) (window i) t hp park
       have noExit : ¬TrialExit (step cfg (roll i) (st i) (obs i) (window i)) := fun ex => never ⟨i, hi, ex⟩
@@ -2123,11 +2280,11 @@ theorem trial_termination_no_wedge (cfg : Config) (bound k : Nat)
       obtain ⟨held, same, under, busy⟩ := trial_dispatch _ _ _ _ _ _ _ _ phase noExit
       rw [same] at tr
       let next := trialNext (obs i) t false (rowFullAt (obs i) limit)
-      have ticks' : i+1 ≤ next.ticks := Nat.succ_le_succ ticks
       have clock' : (st 0).clock + (i+1) ≤ s.clock := by omega
       rw [tr, win, held]
-      suffices i+1 < bound ∧ (if k = 0 then i+1 ≤ next.underused else Credit s.samples (i+1) k limit) from
-        ⟨this.1, next, phase, ticks', clock', this.2⟩
+      suffices i+1 < bound ∧
+          (if k = 0 then i+1 ≤ next.underused else i+1 ≤ next.ticks ∧ Credit s.samples (i+1) k limit) from
+        ⟨this.1, next, phase, clock', this.2⟩
       by_cases hk : k = 0
       · rw [ite_eq_left hk] at hist mode ⊢
         have inc : next.underused = t.underused + (obs i).tick := by
@@ -2137,19 +2294,27 @@ theorem trial_termination_no_wedge (cfg : Config) (bound k : Nat)
         have lt : next.underused < bound := Nat.lt_of_lt_of_le (under mode.1) mode.2
         omega
       · rw [ite_eq_right hk] at hist mode ⊢
+        obtain ⟨ticks, cprev⟩ := hist
         obtain ⟨full, input, count, settleTime, three, rate, enough⟩ := mode
+        have ticks' : i+1 ≤ next.ticks := by
+          have : next.ticks = t.ticks + 1 := by simp [next, trialNext, limit, full, input]
+          omega
         have hs := samples full input
         have credit : Credit s.samples (i+1) k limit := by
-          rw [hs]; exact credit_next hist rate _ count
-        refine ⟨?_, credit⟩
+          rw [hs]; exact credit_next cprev rate _ count
+        refine ⟨?_, ticks', credit⟩
         apply Nat.lt_of_le_of_ne hn
         intro eq
         rw [← eq] at three settleTime enough
         have size := credit.size
         have total := credit.total
-        obtain ⟨r, hr⟩ := accumulated_evidence s _ _ _ hs (Nat.lt_of_lt_of_le (by omega : 0 < k) count)
-          tick (by omega) (by omega)
-        rw [busy input (Nat.le_trans three ticks') (Nat.le_trans settleTime clock')] at hr
+        have htot : limit ≤ sumCompletions (evidenceSlice s) := by
+          unfold evidenceSlice isTrialPhase
+          rw [phase]
+          exact Nat.le_trans (Nat.le_min.mpr ⟨Nat.le_refl _, enough⟩) total
+        obtain ⟨r, hr⟩ := accumulated_evidence s _ _ _ _ phase hs (Nat.lt_of_lt_of_le (by omega : 0 < k) count)
+          tick (by omega) htot
+        rw [busy full input (Nat.le_trans three ticks') (Nat.le_trans settleTime clock')] at hr
         contradiction
 
   exact Nat.lt_irrefl _ (inv bound (Nat.le_refl _)).1

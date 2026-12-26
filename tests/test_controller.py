@@ -368,7 +368,7 @@ def test_input_bound_ticks_are_not_evidence():
     traj, reasons = drive(ctrl, limit, [starved] * 6 + [resumed])
     assert reasons == ["hold:input_bound"] * 6 + ["trial:up"] and traj[-1] == 32, (traj, reasons)
     assert isinstance(ctrl.state.phase, Trial), ctrl.state.phase
-    assert ctrl.state.phase.ref.tok_s == 2000.0, ctrl.state.phase
+    assert ctrl.state.phase.ref.tok_s == 1800.0, ctrl.state.phase
 
 
 def test_partially_used_window_is_not_evidence():
@@ -381,7 +381,7 @@ def test_partially_used_window_is_not_evidence():
     traj, reasons = drive(ctrl, limit, [thin] * 6 + [resumed])
     assert reasons == ["hold:underused"] * 6 + ["trial:up"] and traj[-1] == 32, (traj, reasons)
     assert isinstance(ctrl.state.phase, Trial), ctrl.state.phase
-    assert ctrl.state.phase.ref.tok_s == 2000.0, ctrl.state.phase
+    assert ctrl.state.phase.ref.tok_s == 1800.0, ctrl.state.phase
 
 
 def test_cold_start_neither_grows_nor_stalls():
@@ -1156,26 +1156,126 @@ def test_reading_metric_identity_and_mismatch_fallback():
 def test_evidence_is_dt_weighted_across_variable_ticks():
     """Variable tick durations weight throughput by dt_s rather than unweighted tick count."""
     ctrl = Auto(initial=6)
-    # sample 0 (dropped), then a 1 s tick at 100 tok/s + a 9 s tick at 10 tok/s -> (100+90)/10 = 19.0
+    # In Steady, all samples contribute: (50*2 + 100*1 + 10*9) / (2+1+9) = 290/12.
     ctrl.decide(healthy(6, successes=2, tok_s=50.0, tick_s=2.0), 6)
     ctrl.decide(healthy(6, successes=2, tok_s=100.0, tick_s=1.0), 6)
     ctrl.decide(healthy(6, successes=2, tok_s=10.0, tick_s=9.0), 6)
     assert isinstance(ctrl.state.phase, Trial)
-    assert ctrl.state.phase.ref.tok_s == pytest.approx(19.0)
-    assert ctrl.state.phase.ref.rows_s == pytest.approx(4.0 / 10.0)
+    assert ctrl.state.phase.ref.tok_s == pytest.approx(290.0 / 12.0)
+    assert ctrl.state.phase.ref.rows_s == pytest.approx(6.0 / 12.0)
 
 
 def test_evidence_needs_positive_duration_and_falls_back_to_rows_for_mixed_token_metrics():
     from saturate.controller import Reading, Sample, State
 
     ctrl = Auto()
+    tr = Trial(origin=1, ref=Reading(10.0, 1.0, "prompt"), opened=0.0, widen=2.0, move=0, backoff=1)
     cold = Sample(2.0, None, 1.0, 2)
-    instant = Sample(2.0, None, 0.0, 1, dt_s=0.0)
-    prompt = Sample(2.5, 10.0, 2.0, 1, dt_s=0.5, metric="prompt")
+    instant = Sample(2.0, None, 0.0, 2, dt_s=0.0)
+    prompt = Sample(2.5, 10.0, 4.0, 2, dt_s=0.5, metric="prompt")
     completion = Sample(3.0, 50.0, 4.0, 2, dt_s=0.5, metric="completion")
-    assert ctrl.evidence(State(samples=(cold, instant)), 2) is None
-    assert ctrl.evidence(State(samples=(cold, prompt)), 2) == Reading(10.0, 2.0, "prompt")
-    assert ctrl.evidence(State(samples=(cold, prompt, completion)), 2) == Reading(None, 3.0, "rows")
+    # In Trial with positive-completion sample 0, sample 0 is skipped and used=samples[1:] must qualify.
+    assert ctrl.evidence(State(phase=tr, samples=(cold, instant)), 2) is None
+    assert ctrl.evidence(State(phase=tr, samples=(cold, prompt)), 2) == Reading(10.0, 4.0, "prompt")
+    assert ctrl.evidence(State(phase=tr, samples=(cold, prompt, completion)), 2) == Reading(None, 4.0, "rows")
+
+
+def test_sample_zero_qualification_aligns_with_used_slice():
+    """Steady counts and averages all samples (63 + 1 at limit=64 -> exact 16.0 rows/s, not 0.5);
+    inside a Trial where sample 0 had completions, samples[1:] itself must hold >= limit completions
+    so 128 + 0 + 0 cannot qualify as 0.0 and trigger a fake revert."""
+    ctrl = Auto(initial=64, max_limit=256, seed=0)
+    ctrl.decide(healthy(64, successes=63, tok_s=63 * 50.0, latency_s=2.0), 64)
+    new = ctrl.decide(healthy(64, successes=1, tok_s=50.0, latency_s=2.0), 64)
+    assert new == 128 and isinstance(ctrl.state.phase, Trial)
+    assert ctrl.state.phase.ref.rows_s == pytest.approx(16.0)
+    assert ctrl.state.phase.ref.tok_s == pytest.approx(1600.0)
+
+    # Inside a Trial, tick 0 completing 128 followed by silent ticks must NOT qualify as 0.0.
+    ctrl_t = Auto(initial=64, max_limit=256, seed=0)
+    lim = open_trial(ctrl_t, 64, healthy(64, successes=64, tok_s=6400.0, latency_s=0.1))
+    assert lim == 128
+    traj, reasons = drive(
+        ctrl_t,
+        lim,
+        [
+            healthy(128, successes=128, tok_s=25600.0, latency_s=0.1),
+            healthy(128, successes=0, tok_s=0.0, latency_s=0.1),
+            healthy(128, successes=0, tok_s=0.0, latency_s=0.1),
+        ],
+    )
+    assert traj == [128, 128, 128] and reasons == ["hold:ack", "hold:ack", "hold:ack"]
+
+
+def test_synchronized_wave_does_not_alias_as_fake_2x_gain():
+    """A flat 1.6 rows/s engine emitting synchronized bursts (64 every 40 s, 128 every 80 s)
+    must measure exact 1.6 rows/s at both windows and revert 128 -> 64 instead of trimming
+    leading silent ticks down to 30 s and manufacturing a fake 2x gain."""
+    ctrl = Auto(initial=64, max_limit=512, seed=0)
+    limit = 64
+    phase_tick = 1
+    last_lim = limit
+    reverted = False
+    for _ in range(130):
+        if limit != last_lim:
+            phase_tick = 1
+            last_lim = limit
+        period = round((limit / 1.6) / TICK_S)
+        burst = limit if (phase_tick % period == 0) else 0
+        lat = limit / 1.6
+        obs = healthy(
+            limit,
+            successes=burst,
+            tok_s=(burst * 100.0) / TICK_S,
+            latency_s=lat,
+            latency_p90_s=lat,
+            active=limit,
+            peak_active=limit,
+            oldest_active_s=min(lat, phase_tick * TICK_S),
+        )
+        new_lim = ctrl.decide(obs, limit)
+        if ctrl.last_reason == "trial:up":
+            assert isinstance(ctrl.state.phase, Trial)
+            assert ctrl.state.phase.ref.rows_s == pytest.approx(1.6)
+        assert ctrl.last_reason != "hold:kept", (limit, new_lim, ctrl.state)
+        if ctrl.last_reason == "revert":
+            assert (limit, new_lim) == (128, 64)
+            limit = new_lim
+            reverted = True
+            break
+        limit = new_lim
+        phase_tick += 1
+    assert reverted and limit == 64
+
+
+def test_underused_ticks_pause_trial_settling_and_block_stale_verdicts():
+    """Underused ticks inside an open Trial must pause settling (do not advance trial.ticks or
+    settle clock) and never judge the trial on stale pre-starvation samples."""
+    ctrl = Auto(initial=16, max_limit=64, seed=0)
+    lim = open_trial(ctrl, 16, healthy(16, successes=16, tok_s=1000.0, latency_s=2.0))
+    assert lim == 32 and isinstance(ctrl.state.phase, Trial)
+    # Two full ticks at +7% (< 1.10 early-keep bar, settled_by = 4 + 8 = 12 s).
+    for _ in range(2):
+        lim = ctrl.decide(healthy(32, successes=32, tok_s=1070.0, latency_s=2.0), lim)
+        assert ctrl.last_reason == "hold:ack"
+    assert isinstance(ctrl.state.phase, Trial)
+    ticks_before = ctrl.state.phase.ticks
+    opened_before = ctrl.state.phase.opened
+    # Two underused ticks (below inconclusive horizon of 6 s): neither ticks nor settling advance,
+    # and no stale hold:kept verdict fires!
+    for i in range(1, 3):
+        lim = ctrl.decide(
+            healthy(32, inflight=4, active=4, peak_active=4, successes=0, tok_s=0.0, latency_s=2.0), lim
+        )
+        assert (lim, ctrl.last_reason) == (32, "hold:ack")
+        assert isinstance(ctrl.state.phase, Trial)
+        assert ctrl.state.phase.ticks == ticks_before
+        assert ctrl.state.phase.opened == pytest.approx(opened_before + i * TICK_S)
+    # A third consecutive underused tick reaches horizon=6s and exits trial:inconclusive cleanly.
+    lim = ctrl.decide(
+        healthy(32, inflight=4, active=4, peak_active=4, successes=0, tok_s=0.0, latency_s=2.0), lim
+    )
+    assert (lim, ctrl.last_reason) == (16, "trial:inconclusive")
 
 
 def test_p90_stall_patience_prevents_bimodal_false_stall_and_cuts_real_hang():

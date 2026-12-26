@@ -169,9 +169,11 @@ Any object satisfying the 3-method `Sink` protocol works directly with `pump()` 
 with zero inheritance and zero `pyarrow`/`fsspec` dependency.
 
 **Critical threading & lifecycle rules:**
-- Do **not** spawn threads or add locks inside a custom sink — `saturate` serializes all sink
+- Do **not** spawn threads or add locks inside a custom sink — `saturate` serializes core sink
   calls in time (`success_ids()`/`error_ids()`/`begin_run` complete before the dedicated writer
-  thread runs `append`/`append_error`/`flush`). For SQLite, simply pass `check_same_thread=False`.
+  thread runs `append`/`append_error`/`flush`; if you also implement the optional periodic
+  `write_telemetry` hook, keep it independent of buffered row state since it runs on a separate
+  worker thread). For SQLite, simply pass `check_same_thread=False`.
 - `pump()` calls `flush()`, **never** `close()` — you own opening and closing database
   connections or external clients (use a `with` block or `try`/`finally`).
 - `append(id, row)` receives payload-only clean successes (no `"id"` or `"error"` keys). Raise

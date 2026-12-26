@@ -718,12 +718,11 @@ async def call_endpoint(
 
             a0 = time.monotonic()
             local_trial_cap = False
-            local_closed_cap_s: float | None = None
-            local_trial_cap_s: float | None = None
+            local_cap_s: float | None = None
             attempt_is_retry = sent_once
 
             def _before_post() -> float | None:
-                nonlocal sent_once, a0, local_trial_cap, local_closed_cap_s, local_trial_cap_s, remaining
+                nonlocal sent_once, a0, local_trial_cap, local_cap_s, remaining
                 prep_elapsed = time.monotonic() - a0
                 trial_left: float | None = None
                 if slot.is_trial:
@@ -740,16 +739,18 @@ async def call_endpoint(
                         raise _BudgetExpired
                     observe(Attempt(retry=True))  # CONTRACT §6: emitted only once dispatch starts
                     a0 = time.monotonic()
+                    read_lim = client.timeouts.read
+                    caps_read = read_lim is None or read_lim <= 0 or remaining < read_lim
                     if trial_left is not None:
                         if not math.isinf(remaining) and remaining < trial_left:
                             local_trial_cap = True
-                            local_trial_cap_s = remaining
+                            if caps_read:
+                                local_cap_s = remaining
                             return remaining
                         return trial_left
                     if not math.isinf(remaining):
-                        read_lim = client.timeouts.read
-                        if read_lim is None or read_lim <= 0 or remaining < read_lim:
-                            local_closed_cap_s = remaining
+                        if caps_read:
+                            local_cap_s = remaining
                         return remaining
                     return None
                 sent_once = True
@@ -781,15 +782,17 @@ async def call_endpoint(
             except _BudgetExpired:
                 return fail_out()
             except (TimeoutError, TimedOut) as e:
+                elapsed = time.monotonic() - a0
                 result = transport_failure(e)
+                timed_out_at_cap = (
+                    isinstance(e, TimedOut)
+                    and local_cap_s is not None
+                    and (local_cap_s < min_phase or elapsed >= local_cap_s)
+                )
                 if local_trial_cap:
-                    local_timeout = isinstance(e, TimeoutError) or (
-                        local_trial_cap_s is not None and local_trial_cap_s < min_phase
-                    )
-                elif local_closed_cap_s is not None:
-                    local_timeout = isinstance(e, _LocalCapExpired) or (
-                        isinstance(e, TimedOut) and local_closed_cap_s < min_phase
-                    )
+                    local_timeout = isinstance(e, TimeoutError) or timed_out_at_cap
+                elif local_cap_s is not None:
+                    local_timeout = isinstance(e, _LocalCapExpired) or timed_out_at_cap
             except TransportError as e:
                 result = transport_failure(e)
             elapsed = time.monotonic() - a0
@@ -810,9 +813,9 @@ async def call_endpoint(
                 )
                 return result, None
 
-            # A retrying row whose own shorter `remaining` budget timed out during a half-open
-            # probe must NOT blame the server (or push back next_probe_at): fail the row cleanly
-            # and release the probe lock so a fresh row can test recovery immediately.
+            # A retrying row whose own shorter `remaining` budget timed out (closed retry or
+            # half-open probe) must NOT blame the server, emit pressure, or push back
+            # next_probe_at: fail the row cleanly and release any probe lock immediately.
             if local_timeout:
                 errors.append(result.error)
                 last_trial_error = None

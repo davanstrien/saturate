@@ -1724,3 +1724,149 @@ def test_half_open_retry_capped_timedout_does_not_blame_server(monkeypatch):
     # If slot.failed() had been wrongly called, _next_probe_at would be ~now + 60s.
     assert breaker._next_probe_at <= time.monotonic() + 1.0
     assert observed.pressure == 0
+
+
+@pytest.mark.internals
+def test_real_httpclient_mid_budget_capped_read_timeout_is_local(monkeypatch):
+    """Real HttpClient (aiohttp) loopback check: when remaining (0.25 s) sits strictly between
+    min_phase (connect/pool/write=0.1 s) and read (10 s), a slow server reply hitting our own
+    remaining cap — whether aiohttp's capped sock_read (TimedOut) or _send()'s outer cm
+    (_LocalCapExpired) fires first — must NOT report server pressure, increment breaker, or
+    spin-loop on a half-open probe."""
+    import socket
+
+    import aiohttp.web
+
+    monkeypatch.setattr(transport, "next_wait", lambda delay, ra=None, uniform=None: (ra or 0.01, delay * 2))
+
+    async def run_case(half_open: bool) -> None:
+        calls = 0
+
+        async def handler(request: aiohttp.web.Request) -> aiohttp.web.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                if half_open:
+                    return aiohttp.web.Response(status=503, text="down")
+                return aiohttp.web.Response(status=429, headers={"Retry-After": "0.02"}, text="quota")
+            await asyncio.sleep(2.0)  # exceeds remaining (~0.25s) while well under read (10s)
+            return aiohttp.web.json_response({"ok": True})
+
+        app = aiohttp.web.Application()
+        app.router.add_post("/v1/chat", handler)
+        runner = aiohttp.web.AppRunner(app)
+        await runner.setup()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(64)
+        port = sock.getsockname()[1]
+        site = aiohttp.web.SockSite(runner, sock)
+        await site.start()
+        try:
+            breaker = Breaker(threshold=1 if half_open else 8, probe_interval=60.0, max_open_s=600.0)
+            if half_open:
+                orig_sleep = breaker.sleep
+
+                async def allow_immediate_probe(seconds: float) -> None:
+                    await orig_sleep(seconds)
+                    breaker._next_probe_at = 0.0
+
+                monkeypatch.setattr(breaker, "sleep", allow_immediate_probe)
+            observed = _Observed()
+            async with HttpClient(
+                timeouts=Timeouts(read=10.0, connect=0.1, pool=0.1, write=0.1), proxy=False
+            ) as client:
+                resp, fail = await call_endpoint(
+                    client,
+                    f"http://127.0.0.1:{port}",
+                    make_json_request("/v1/chat", {"x": 1}),
+                    breaker,
+                    observed,
+                    budget_s=0.28,
+                )
+            assert resp is None and fail is not None
+            assert fail.kind in ("transport: TimeoutError", "transport: TimedOut"), fail
+            assert calls == 2, f"expected 2 wire calls (no spin-loop), got {calls}"
+            if half_open:
+                assert breaker.is_open
+                assert not breaker._probe_lock.locked()
+                assert breaker._next_probe_at <= time.monotonic() + 1.0
+                assert observed.pressure == 1  # only the initial 503, never the local-cap probe timeout
+            else:
+                assert observed.pressure == 0
+                assert breaker.consecutive == 0
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(run_case(half_open=False))
+    asyncio.run(run_case(half_open=True))
+
+
+@pytest.mark.internals
+def test_mid_budget_timedout_at_elapsed_cap_vs_early_connect_timeout(monkeypatch):
+    """Deterministic check for remaining between min_phase (30 s) and read (1800 s):
+    TimedOut after elapsed >= local_cap_s (when aiohttp's capped sock_read races ahead of cm)
+    is a local cap (0 pressure / 0 breaker), while TimedOut at elapsed < local_cap_s (e.g.
+    connect=30 s) still reports pressure & breaker."""
+    from types import SimpleNamespace
+
+    from saturate.http import TimedOut
+
+    monkeypatch.setattr(transport, "next_wait", lambda delay, ra=None, uniform=None: (0.01, delay * 2))
+    now = 100.0
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    class MidBudgetClient:
+        timeouts = Timeouts(read=1800.0, connect=30.0, pool=30.0, write=30.0)
+
+        def __init__(self, advance_s: float) -> None:
+            self.calls = 0
+            self.advance_s = advance_s
+
+        async def post(self, url, form=None, json=None, timeouts=None, headers=None):
+            nonlocal now
+            self.calls += 1
+            if self.calls == 1:
+                return _Resp(429, {"retry-after": "0.01"})
+            now += self.advance_s
+            raise TimedOut("POST timed out (SocketTimeoutError)")
+
+    # Hit capped sock_read after 100s elapsed >= remaining (99.99s): local cap -> no blame.
+    b_local = Breaker()
+    monkeypatch.setattr(b_local, "sleep", fake_sleep)
+    obs_local = _Observed()
+    c_local = MidBudgetClient(advance_s=100.0)
+    resp, fail = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, c_local),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            b_local,
+            obs_local,
+            budget_s=100.0,
+        )
+    )
+    assert resp is None and fail is not None and fail.kind == "transport: TimedOut"
+    assert c_local.calls == 2 and obs_local.pressure == 0 and b_local.consecutive == 0
+
+    # Hit connect/pool timeout after 30s elapsed < remaining (99.99s): genuine timeout -> blame.
+    b_real = Breaker()
+    monkeypatch.setattr(b_real, "sleep", fake_sleep)
+    obs_real = _Observed()
+    c_real = MidBudgetClient(advance_s=30.0)
+    resp2, fail2 = asyncio.run(
+        call_endpoint(
+            cast(HttpClient, c_real),
+            "http://x",
+            make_json_request("/chat/completions", {}),
+            b_real,
+            obs_real,
+            budget_s=100.0,
+        )
+    )
+    assert resp2 is None and fail2 is not None and fail2.kind == "transport: TimedOut"
+    assert c_real.calls >= 2 and obs_real.pressure == 1 and b_real.consecutive >= 1
